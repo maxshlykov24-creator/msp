@@ -4,6 +4,7 @@ import { completedDealEditError } from "../plugins/auth.js";
 import type { FastifyInstance } from "fastify";
 import {
   financialDealError,
+  canonicalCertificateNumber,
   cartLineTotal,
   addCommentSchema,
   recalculateDealTotals,
@@ -269,97 +270,102 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
     const { ref } = req.params as { ref: string };
     const parsed = updateDealSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ message: parsed.error.issues[0]?.message ?? "Некорректные данные" });
-    const existing = await openDeal(ref, req.user.role);
-    if (!existing) return reply.code(404).send({ message: "Заявка не найдена" });
-    const editError = completedDealEditError(existing.stage, req.user.role, parsed.data.reason);
-    if (editError) return reply.code(editError.status).send({ message: editError.message });
-    if (existing.msOrderId || existing.msDemandId) {
-      const financialFields = ["items", "checkDiscount", "saryBonus", "atelierAmount", "deliveryAmount", "tips", "tipsPayouts", "changePayouts", "returnPayouts", "linkedDealNumber"] as const;
-      if (financialFields.some(key => key in parsed.data && JSON.stringify((parsed.data as Partial<Deal>)[key]) !== JSON.stringify(existing[key]))) {
-        return reply.code(409).send({ message: "Товары, скидки и выплаты уже проведены в МойСклад. Для изменения нужна отдельная корректировка или возврат." });
-      }
-    }
-    Object.assign(parsed.data, recalculateDealTotals(existing, parsed.data));
-    const merged = { ...existing, ...parsed.data };
-    if (parsed.data.payments) {
-      for (const payment of existing.payments) {
-        const next = parsed.data.payments.find(p => p.id === payment.id);
-        if (!next || next.amount !== payment.amount || next.methodId !== payment.methodId || next.certificateNumber !== payment.certificateNumber) {
-          return reply.code(409).send({ message: "Сохранённые оплаты нельзя удалять или менять. Добавьте доплату или оформите возврат." });
+    const initial = await openDeal(ref, req.user.role);
+    if (!initial) return reply.code(404).send({ message: "Заявка не найдена" });
+    return withOperationLock(`deal-edit:${initial.id}`, async () => {
+      const existing = await openDeal(ref, req.user.role);
+      if (!existing) return reply.code(404).send({ message: "Заявка не найдена" });
+      const editError = completedDealEditError(existing.stage, req.user.role, parsed.data.reason);
+      if (editError) return reply.code(editError.status).send({ message: editError.message });
+      if (existing.msOrderId || existing.msDemandId) {
+        const financialFields = ["items", "checkDiscount", "saryBonus", "atelierAmount", "deliveryAmount", "tips", "tipsPayouts", "changePayouts", "returnPayouts", "linkedDealNumber"] as const;
+        if (financialFields.some(key => key in parsed.data && JSON.stringify((parsed.data as Partial<Deal>)[key]) !== JSON.stringify(existing[key]))) {
+          return reply.code(409).send({ message: "Товары, скидки и выплаты уже проведены в МойСклад. Для изменения нужна отдельная корректировка или возврат." });
         }
       }
-    }
-
-    const financialError = financialDealError(merged);
-    if (financialError) return reply.code(400).send({ message: financialError });
-    const holdError = holdStageError(merged);
-    if (holdError) return reply.code(400).send({ message: holdError });
-    const dateError = stageDateError(merged);
-    if (dateError) return reply.code(400).send({ message: dateError });
-    if (parsed.data.stage && parsed.data.stage !== existing.stage && HOLD_DEAL_KINDS.includes(existing.kind) && AUTOMATIC_HOLD_STAGES.includes(parsed.data.stage)) return reply.code(400).send({ message: "Этот этап устанавливается после выполнения задачи" });
-
-    if (
-      (existing.kind === "deferred" || existing.kind === "promise") &&
-      parsed.data.stage === "Успех" &&
-      existing.stage !== "Успех"
-    ) {
-      return reply.code(400).send({
-        message: "Отложку и обещание нельзя закрыть в Успех. Сначала смените тип заявки.",
-      });
-    }
-    if (RESERVE_UNTIL_KINDS.includes(existing.kind) && (isPartialPayment(merged.paid, merged.total) || merged.stage === "Товар отложен")) {
-      const until = reserveUntilForSave({
-        paid: merged.paid,
-        total: merged.total,
-        stage: merged.stage,
-        chosen: parsed.data.reservedUntil ?? (isPaidHold(merged.paid) !== isPaidHold(existing.paid) ? undefined : existing.reservedUntil),
-      });
-      if (until) parsed.data.reservedUntil = until;
-    } else if (RESERVE_UNTIL_KINDS.includes(existing.kind) && parsed.data.reservedUntil === undefined && !existing.reservedUntil) {
-      const until = reserveUntilForSave({
-        paid: merged.paid,
-        total: merged.total,
-        stage: merged.stage,
-      });
-      if (until) parsed.data.reservedUntil = until;
-    }
-    const updated = await deals.updateDealFields(ref, parsed.data, req.user.name);
-    if (!updated) return reply.code(404).send({ message: "Заявка не найдена" });
-    if (parsed.data.payments || updated.stage !== existing.stage) {
-      Object.assign(updated, await sale.synchronizeFinancialDeal(updated, req.user.name));
-    }
-    if (updated.stage !== existing.stage) {
-      await taskFlow.onDealStage(updated, req.user.name).catch(() => {});
-      if (updated.stage === "Успех") {
-        await sale.enqueueSary(updated, req.user.name).catch(() => {});
-        await sale.noteSaryInAmo(updated, req.user.name).catch(() => {});
-        await notifyDeal(updated, "success").catch(() => {});
+      Object.assign(parsed.data, recalculateDealTotals(existing, parsed.data));
+      const merged = { ...existing, ...parsed.data };
+      if (parsed.data.payments) {
+        for (const payment of existing.payments) {
+          const next = parsed.data.payments.find(p => p.id === payment.id);
+          if (!next || next.amount !== payment.amount || next.methodId !== payment.methodId ||
+            canonicalCertificateNumber(next.certificateNumber ?? "") !== canonicalCertificateNumber(payment.certificateNumber ?? "")) {
+            return reply.code(409).send({ message: "Сохранённые оплаты нельзя удалять или менять. Добавьте доплату или оформите возврат." });
+          }
+        }
       }
-    } else if (
-      updated.stage === "Дано обещание" &&
-      (updated.comment !== existing.comment || updated.actualUntil !== existing.actualUntil)
-    ) {
-      // Срок или текст обещания поменяли, не трогая этап — задачу обновляем.
-      await taskFlow.onDealStage(updated, req.user.name).catch(() => {});
-    }
-    // Сменили раскладку возврата → досоздаём задачу Эдвину «Сделать возврат».
-    if (
-      parsed.data.returnPayouts !== undefined ||
-      parsed.data.returnStatus !== undefined ||
-      parsed.data.returnDestination !== undefined
-    ) {
-      await sale.enqueueEdwin(updated).catch(() => {});
-    }
-    await appendAudit({
-      actor: { id: req.user.sub, name: req.user.name, role: req.user.role },
-      action: "deal.updated",
-      entityType: "deal",
-      entityId: String(updated.number),
-      before: { stage: existing.stage },
-      after: { stage: updated.stage },
-      metadata: parsed.data.reason ? { reason: parsed.data.reason } : undefined,
+
+      const financialError = financialDealError(merged);
+      if (financialError) return reply.code(400).send({ message: financialError });
+      const holdError = holdStageError(merged);
+      if (holdError) return reply.code(400).send({ message: holdError });
+      const dateError = stageDateError(merged);
+      if (dateError) return reply.code(400).send({ message: dateError });
+      if (parsed.data.stage && parsed.data.stage !== existing.stage && HOLD_DEAL_KINDS.includes(existing.kind) && AUTOMATIC_HOLD_STAGES.includes(parsed.data.stage)) return reply.code(400).send({ message: "Этот этап устанавливается после выполнения задачи" });
+
+      if (
+        (existing.kind === "deferred" || existing.kind === "promise") &&
+        parsed.data.stage === "Успех" &&
+        existing.stage !== "Успех"
+      ) {
+        return reply.code(400).send({
+          message: "Отложку и обещание нельзя закрыть в Успех. Сначала смените тип заявки.",
+        });
+      }
+      if (RESERVE_UNTIL_KINDS.includes(existing.kind) && (isPartialPayment(merged.paid, merged.total) || merged.stage === "Товар отложен")) {
+        const until = reserveUntilForSave({
+          paid: merged.paid,
+          total: merged.total,
+          stage: merged.stage,
+          chosen: parsed.data.reservedUntil ?? (isPaidHold(merged.paid) !== isPaidHold(existing.paid) ? undefined : existing.reservedUntil),
+        });
+        if (until) parsed.data.reservedUntil = until;
+      } else if (RESERVE_UNTIL_KINDS.includes(existing.kind) && parsed.data.reservedUntil === undefined && !existing.reservedUntil) {
+        const until = reserveUntilForSave({
+          paid: merged.paid,
+          total: merged.total,
+          stage: merged.stage,
+        });
+        if (until) parsed.data.reservedUntil = until;
+      }
+      const updated = await deals.updateDealFields(ref, parsed.data, req.user.name);
+      if (!updated) return reply.code(404).send({ message: "Заявка не найдена" });
+      if (parsed.data.payments || updated.stage !== existing.stage) {
+        Object.assign(updated, await sale.synchronizeFinancialDeal(updated, req.user.name));
+      }
+      if (updated.stage !== existing.stage) {
+        await taskFlow.onDealStage(updated, req.user.name).catch(() => {});
+        if (updated.stage === "Успех") {
+          await sale.enqueueSary(updated, req.user.name).catch(() => {});
+          await sale.noteSaryInAmo(updated, req.user.name).catch(() => {});
+          await notifyDeal(updated, "success").catch(() => {});
+        }
+      } else if (
+        updated.stage === "Дано обещание" &&
+        (updated.comment !== existing.comment || updated.actualUntil !== existing.actualUntil)
+      ) {
+        // Срок или текст обещания поменяли, не трогая этап — задачу обновляем.
+        await taskFlow.onDealStage(updated, req.user.name).catch(() => {});
+      }
+      // Сменили раскладку возврата → досоздаём задачу Эдвину «Сделать возврат».
+      if (
+        parsed.data.returnPayouts !== undefined ||
+        parsed.data.returnStatus !== undefined ||
+        parsed.data.returnDestination !== undefined
+      ) {
+        await sale.enqueueEdwin(updated).catch(() => {});
+      }
+      await appendAudit({
+        actor: { id: req.user.sub, name: req.user.name, role: req.user.role },
+        action: "deal.updated",
+        entityType: "deal",
+        entityId: String(updated.number),
+        before: { stage: existing.stage },
+        after: { stage: updated.stage },
+        metadata: parsed.data.reason ? { reason: parsed.data.reason } : undefined,
+      });
+      return updated;
     });
-    return updated;
   });
 
   // Отложку/обещание проводят как продажу, продажу компании или аренду —

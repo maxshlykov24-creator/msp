@@ -499,20 +499,14 @@ export async function issueCertificateIfNeeded(deal: Deal): Promise<void> {
 }
 
 async function redeemCertificatesFromPayments(deal: Deal): Promise<void> {
-  const redemptions = deal.payments
-    .filter((payment) => paymentKind(payment.methodId) === "certificate")
-    .map((payment) => ({
-      number: payment.certificateNumber?.trim() ?? "",
-      amountRub: payment.amount,
-    }));
-  if (redemptions.some((row) => !row.number || row.amountRub <= 0)) {
-    throw new Error("Для оплаты сертификатом нужны номер и положительная сумма");
-  }
-  if (redemptions.length > 0) {
-    const used = await certs.redeemDealPayments({ ...deal, payments: deal.payments.filter(p => paymentKind(p.methodId) === "certificate") });
-    for (const certificate of used) {
-      if (certificate.balance === 0 && certificate.buyerDealNumber) {
-        await deals.updateStage(String(certificate.buyerDealNumber), "Успех", "Касса: сертификат использован");
+  const used = await certs.redeemDealPayments(deal);
+  const updated = new Map(used.map(cert => [cert.number, cert]));
+  for (const certificate of updated.values()) {
+    broadcast("certificate.updated", { number: certificate.number });
+    if (certificate.balance === 0 && certificate.buyerDealNumber) {
+      const source = await deals.getByNumber(certificate.buyerDealNumber);
+      if (source && source.stage !== "Успех" && !source.moneyCancellation) {
+        await deals.updateStage(String(source.number), "Успех", "Касса: сертификат использован");
       }
     }
   }

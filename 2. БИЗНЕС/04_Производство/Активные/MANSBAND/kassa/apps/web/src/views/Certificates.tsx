@@ -3,10 +3,10 @@ import { useState, useMemo, useEffect } from "react";
 import { Ticket, Wallet, Search, Filter, RefreshCw, Loader2 } from "lucide-react";
 import { useAuth } from "../auth/AuthContext";
 import { useStore } from "../store";
-import { money, dateRu } from "../lib/format";
+import { money, dateRu, moneyWithKopecks } from "../lib/format";
 import { Badge, Button, Modal, Field, StageBadge, StatTile, Select, opts } from "../components/ui";
 import type { Certificate } from "../data/types";
-import { moscowTodayYmd } from "@kassa/shared";
+import { canonicalCertificateNumber, certificateSpendingError, moscowTodayYmd } from "@kassa/shared";
 import { api, USE_MOCK } from "../api/client";
 
 interface ImportPreview {
@@ -50,6 +50,7 @@ export function Certificates() {
   const [usagesLoading, setUsagesLoading] = useState(false);
   const [usagesError, setUsagesError] = useState<string | null>(null);
   const [amount, setAmount] = useState("");
+  const amountRub = Number(amount.replace(",", "."));
   const [q, setQ] = useState("");
   const [validFrom, setValidFrom] = useState("");
   const [validTo, setValidTo] = useState("");
@@ -134,7 +135,7 @@ export function Certificates() {
       ]
         .join(" ")
         .toLowerCase();
-      return haystack.includes(needle);
+      return haystack.includes(needle) || c.number.toLowerCase() === canonicalCertificateNumber(q).toLowerCase();
     });
   }, [list, q, validFrom, validTo, status, type]);
 
@@ -272,7 +273,7 @@ export function Certificates() {
                   </td>
                   <td className="px-4 py-3">
                     {user?.role==="admin" && c.status==="active" && c.balance===c.nominal && <Button variant="ghost" className="mb-1 text-xs" onClick={e=>{e.stopPropagation();setCancelCert(c);setCancelReason("");setCancelError("");}}>Аннулировать</Button>}
-                    {c.status === "active" && (!c.validFrom || c.validFrom<=moscowTodayYmd()) && (
+                    {!certificateSpendingError(c) && (
                       <Button
                         variant="subtle"
                         className="py-1.5 px-3 text-[13px]"
@@ -280,6 +281,7 @@ export function Certificates() {
                           e.stopPropagation();
                           setRedeem(c);
                           setAmount("");
+                          setRedeemError("");
                         }}
                       >
                         <Wallet size={14} /> Списать
@@ -375,7 +377,7 @@ export function Certificates() {
             <div className="flex items-center gap-3 rounded-lg bg-ink-900 border border-ink-700 p-3">
               <Ticket className="text-gold" size={20} />
               <div className="flex-1">
-                <div className="text-white font-semibold">Остаток: {money(redeem.balance)}</div>
+                <div className="text-white font-semibold">Остаток: {moneyWithKopecks(redeem.balance)}</div>
                 <div className="text-mute text-sm">Гость: {redeem.guestName || "—"}</div>
               </div>
             </div>
@@ -383,15 +385,18 @@ export function Certificates() {
             <Field label="Сумма списания">
               <input
                 className="input"
-                inputMode="numeric"
+                inputMode="decimal"
                 placeholder="0"
                 value={amount}
-                onChange={(e) => setAmount(e.target.value.replace(/[^\d]/g, ""))}
+                onChange={(e) => {
+                  const value = e.target.value.replace(/\s/g, "");
+                  if (/^\d*(?:[.,]\d{0,2})?$/.test(value)) setAmount(value);
+                }}
               />
             </Field>
-            {!!amount && Number(amount) > 0 && (
+            {amountRub > 0 && (
               <div className="text-[13px] text-emerald-300">
-                После списания останется: {money(Math.max(0, redeem.balance - Number(amount)))}
+                После списания останется: {moneyWithKopecks(Math.max(0, redeem.balance - amountRub))}
               </div>
             )}
             <div className="flex gap-2">
@@ -400,30 +405,28 @@ export function Certificates() {
               </Button>
               <div className="flex-1" />
               <Button
-                disabled={redeemBusy || !amount || Number(amount) <= 0 || Number(amount) > redeem.balance}
+                disabled={redeemBusy || !Number.isFinite(amountRub) || amountRub <= 0 || amountRub > redeem.balance || Boolean(certificateSpendingError(redeem))}
                 onClick={async () => {
                   if (redeemBusy) return;
                   setRedeemBusy(true);setRedeemError("");
                   try {
-                  await redeemCertificate(redeem.number, Number(amount));
-                  setList((prev) =>
-                    prev.map((c) =>
-                      c.number === redeem.number
-                        ? {
-                            ...c,
-                            balance: Math.max(0, c.balance - Number(amount)),
-                            status:
-                              Math.max(0, c.balance - Number(amount)) === 0 ? "used" : c.status,
-                          }
-                        : c
-                    )
-                  );
-                  setRedeem(null);
-                  } catch (error) { setRedeemError(error instanceof Error ? error.message : "Списание не подтверждено"); }
+                    const updated = await redeemCertificate(redeem.number, amountRub, redeem.balance);
+                    setList(prev => prev.map(c => c.number === updated.number ? { ...c, ...updated } : c));
+                    setRedeem(null);
+                  } catch (error) {
+                    setRedeemError(error instanceof Error ? error.message : "Списание не подтверждено");
+                    if (!USE_MOCK) {
+                      const current = await api.get<Certificate>(`/certificates/${encodeURIComponent(redeem.number)}`).catch(() => null);
+                      if (current) {
+                        setRedeem(prev => prev?.number === current.number ? current : prev);
+                        setList(prev => prev.map(c => c.number === current.number ? { ...c, ...current } : c));
+                      }
+                    }
+                  }
                   finally {setRedeemBusy(false);}
                 }}
               >
-                Списать {amount ? money(Number(amount)) : ""}
+                Списать {amountRub > 0 ? moneyWithKopecks(amountRub) : ""}
               </Button>
             </div>
             <p className="hint-only text-[12px] text-mute">

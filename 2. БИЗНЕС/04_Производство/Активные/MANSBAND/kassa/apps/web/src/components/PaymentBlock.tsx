@@ -1,9 +1,11 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Plus, Trash2, Banknote, CreditCard, Landmark, Gift } from "lucide-react";
-import type { Payment } from "../data/types";
+import { canonicalCertificateNumber, certificateSpendingError, moscowTodayYmd } from "@kassa/shared";
+import type { Certificate, Payment } from "../data/types";
+import { api, ApiError, USE_MOCK } from "../api/client";
 import { findPaymentMethod } from "../data/mock";
 import { PaymentMethodSelect } from "./PaymentMethodSelect";
-import { dateCompact, money } from "../lib/format";
+import { dateCompact, money, moneyWithKopecks } from "../lib/format";
 import { useStore } from "../store";
 import { useReveal } from "../lib/reveal";
 
@@ -14,21 +16,15 @@ function methodIcon(kind: string) {
   return <Gift size={15} />;
 }
 
-function todayYmd(): string {
-  const d = new Date();
-  const y = d.getFullYear();
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${y}-${m}-${day}`;
+function paymentCertificate(payment: Payment): string {
+  return canonicalCertificateNumber(payment.certificateNumber ?? "");
 }
 
 /** Сколько уже списано с сертификата в текущей форме (ещё не сохранено). */
 function spentOnCertInForm(payments: Payment[], certNumber: string): number {
-  const n = certNumber.trim();
-  if (!n) return 0;
   return payments
-    .filter((p) => p.certificateNumber?.trim() === n)
-    .reduce((s, p) => s + p.amount, 0);
+    .filter(p => paymentCertificate(p) === certNumber)
+    .reduce((s, p) => s + Math.round(p.amount * 100), 0) / 100;
 }
 
 /** Строки оплат — один вид и в форме продажи, и в карточке заявки. */
@@ -36,11 +32,13 @@ export function PaymentLines({
   payments,
   onRemove,
   certRemainders,
+  savedPaymentIds,
 }: {
   payments: Payment[];
   onRemove?: (id: string) => void;
   /** Остаток по сертификату после этой строки оплаты (по номеру). */
   certRemainders?: Record<string, number>;
+  savedPaymentIds?: ReadonlySet<string>;
 }) {
   if (payments.length === 0) return null;
   return (
@@ -55,21 +53,20 @@ export function PaymentLines({
             <span className="text-gold shrink-0">{methodIcon(m?.kind ?? "card")}</span>
             <div className="flex-1 min-w-0">
               <div className="text-[14px] text-white truncate">
-                {m?.label ?? p.methodId}
-                {certNo ? ` №${certNo}` : ""}
+                {certNo ? `Сертификат №${certNo}` : m?.label ?? p.methodId}
               </div>
               <div className="text-[11px] text-mute mt-0.5 flex flex-wrap gap-x-2 gap-y-0.5">
                 {when && <span>{when}</span>}
                 {typeof rem === "number" && (
                   <span className="text-emerald-300/90">
-                    остаток по серт. {money(rem)}
+                    остаток по серт. {moneyWithKopecks(rem)}
                   </span>
                 )}
               </div>
             </div>
-            <span className="font-semibold text-white shrink-0">{money(p.amount)}</span>
-            {onRemove && (
-              <button onClick={() => onRemove(p.id)} className="text-mute hover:text-white shrink-0" type="button">
+            <span className="font-semibold text-white shrink-0">{moneyWithKopecks(p.amount)}</span>
+            {onRemove && !savedPaymentIds?.has(p.id) && (
+              <button onClick={() => onRemove(p.id)} className="text-mute hover:text-white shrink-0" type="button" aria-label="Удалить оплату">
                 <Trash2 size={15} />
               </button>
             )}
@@ -84,16 +81,24 @@ export function PaymentBlock({
   total,
   payments,
   onChange,
+  savedPayments,
+  otherDraftPayments,
+  otherDraftPaid = 0,
 }: {
   total: number;
   payments: Payment[];
   onChange: (p: Payment[]) => void;
+  savedPayments?: Payment[];
+  otherDraftPayments?: Payment[];
+  otherDraftPaid?: number;
 }) {
   const { certificates } = useStore();
   const [methodId, setMethodId] = useState("");
   const [amount, setAmount] = useState("");
   const [certNo, setCertNo] = useState("");
   const [certError, setCertError] = useState<string | null>(null);
+  const [lookup, setLookup] = useState<{ number: string; cert?: Certificate; error?: string }>();
+  const [lookupAttempt, setLookupAttempt] = useState(0);
   const entryRef = useRef<HTMLDivElement>(null);
   const certRef = useRef<HTMLDivElement>(null);
   const pendingId = useRef<string | null>(null);
@@ -105,62 +110,75 @@ export function PaymentBlock({
 
   const selected = methodId ? findPaymentMethod(methodId) : undefined;
   const isCert = selected?.kind === "certificate";
+  const number = canonicalCertificateNumber(certNo);
+  const result = lookup?.number === number ? lookup : undefined;
+  const savedPaymentIds = useMemo(() => new Set(savedPayments?.map(p => p.id)), [savedPayments]);
+  const savedCertificatePayments = savedPayments?.filter(p => paymentCertificate(p) === number).map(p => p.id).join(",") ?? "";
 
-  const cert = isCert && certNo.trim()
-    ? certificates.find((c) => c.number === certNo.trim())
-    : undefined;
+  useEffect(() => {
+    if (USE_MOCK || !isCert || !number) return;
+    let current = true;
+    setLookup(undefined);
+    const timer = setTimeout(() => {
+      api.get<Certificate>(`/certificates/${encodeURIComponent(number)}`)
+        .then(cert => { if (current) setLookup({ number, cert }); })
+        .catch(error => {
+          if (!current) return;
+          setLookup({
+            number,
+            error: error instanceof ApiError && error.status === 404
+              ? "Сертификат не найден" : "Не удалось проверить сертификат",
+          });
+        });
+    }, 300);
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
+  }, [isCert, number, savedCertificatePayments, lookupAttempt]);
 
-  const spentInForm = cert ? spentOnCertInForm(payments, cert.number) : 0;
-  const available = cert ? Math.max(0, cert.balance - spentInForm) : 0;
+  const cert = USE_MOCK ? certificates.find(c => c.number === number) : result?.cert;
+  const problem = cert ? certificateSpendingError(cert) : result?.error ?? (USE_MOCK ? "Сертификат не найден" : null);
+  const draftPayments = payments.filter(p => !savedPaymentIds.has(p.id));
+  const spentInForm = cert ? spentOnCertInForm([...draftPayments, ...(otherDraftPayments ?? [])], cert.number) : 0;
+  const available = cert && !problem ? Math.max(0, Math.round((cert.balance - spentInForm) * 100)) / 100 : 0;
+  const chargeLimit = Math.min(available, Math.max(0, Math.round((remainder - otherDraftPaid) * 100)) / 100);
 
-  const amountNum = Number(amount) || 0;
-  const chargePreview = cert ? Math.min(Math.max(0, amountNum), available) : 0;
-  const remainAfterPreview = cert ? Math.max(0, available - chargePreview) : 0;
-
-  const fillValue = isCert && cert ? Math.min(Math.max(0, remainder), available) : Math.max(0, remainder);
-  // Сколько станет сдачей, если добавить введённую сумму (для не-серта — полная сумма строки).
-  const changeIfAdded = !isCert && amountNum > 0
-    ? Math.max(0, paid + amountNum - total)
-    : !isCert
-      ? 0
-      : Math.max(0, paid + chargePreview - total);
+  const amountNum = Number(amount.replace(",", ".")) || 0;
+  const chargePreview = Math.min(Math.max(0, amountNum), chargeLimit);
+  const remainAfterPreview = Math.max(0, Math.round((available - chargePreview) * 100)) / 100;
+  const fillValue = Math.max(0, remainder);
+  const changeIfAdded = !isCert && amountNum > 0 ? Math.max(0, paid + amountNum - total) : 0;
 
   /** Для каждой строки оплаты сертификатом — остаток после неё (нарастающим итогом). */
   const certRemainders = useMemo(() => {
     const running: Record<string, number> = {};
     const out: Record<string, number> = {};
     for (const p of payments) {
-      const n = p.certificateNumber?.trim();
-      if (!n) continue;
+      const n = paymentCertificate(p);
+      if (!n || savedPaymentIds.has(p.id)) continue;
       if (running[n] == null) {
-        const c = certificates.find((x) => x.number === n);
-        running[n] = c?.balance ?? 0;
+        const current = cert?.number === n ? cert : certificates.find(x => x.number === n);
+        if (!current || certificateSpendingError(current)) continue;
+        running[n] = Math.round(current.balance * 100);
       }
-      running[n] = Math.max(0, running[n]! - p.amount);
-      out[p.id] = running[n]!;
+      running[n] = Math.max(0, running[n]! - Math.round(p.amount * 100));
+      out[p.id] = running[n]! / 100;
     }
     return out;
-  }, [payments, certificates]);
+  }, [payments, certificates, cert, savedPaymentIds]);
 
   function add() {
-    let a = Number(amount);
-    if (!methodId || !a || a <= 0) return;
+    const a = amountNum;
+    if (!methodId || !Number.isSafeInteger(Math.round(a * 100)) || a <= 0) return;
     const m = findPaymentMethod(methodId);
     if (!m) return;
     if (m.kind === "certificate") {
-      if (!certNo.trim()) {
-        setCertError("Укажите номер сертификата");
+      if (!cert || problem || chargeLimit <= 0) return;
+      if (a > chargeLimit) {
+        setCertError(`Максимальная сумма списания в этом чеке: ${moneyWithKopecks(chargeLimit)}`);
         return;
       }
-      if (!cert) {
-        setCertError("Сертификат не найден в системе — оплату провести нельзя");
-        return;
-      }
-      if (available <= 0) {
-        setCertError("У сертификата нулевой доступный баланс");
-        return;
-      }
-      a = Math.min(a, available);
       setCertError(null);
     }
     const id = crypto.randomUUID();
@@ -171,8 +189,8 @@ export function PaymentBlock({
         id,
         methodId,
         amount: a,
-        certificateNumber: m.kind === "certificate" ? certNo.trim() : undefined,
-        paidAt: todayYmd(),
+        certificateNumber: m.kind === "certificate" ? cert?.number : undefined,
+        paidAt: moscowTodayYmd(),
       },
     ]);
     setAmount("");
@@ -180,7 +198,7 @@ export function PaymentBlock({
   }
 
   const methodMissing = !methodId;
-  const certBlocked = Boolean(isCert && (!certNo.trim() || !cert || available <= 0));
+  const certBlocked = isCert && chargeLimit <= 0;
   const addBlocked = methodMissing || certBlocked;
 
   useLayoutEffect(() => {
@@ -222,14 +240,14 @@ export function PaymentBlock({
         <div className="w-[150px]">
           <div className="field-label flex items-center justify-between gap-2">
             <span>Сумма</span>
-            {isCert && available > 0 && (
+            {isCert && chargeLimit > 0 && (
               <button
                 type="button"
-                onClick={() => setAmount(String(Math.round(available)))}
+                onClick={() => setAmount(String(chargeLimit))}
                 className="text-[11px] text-gold-soft hover:text-white normal-case tracking-normal font-semibold whitespace-nowrap"
-                title="Подставить весь доступный остаток сертификата"
+                title="Подставить доступную сумму к оплате сертификатом"
               >
-                списать всё
+                оплатить остаток
               </button>
             )}
             {!isCert && fillValue > 0 && !addBlocked && (
@@ -245,10 +263,16 @@ export function PaymentBlock({
           </div>
           <input
             className="input"
-            inputMode="numeric"
+            inputMode={isCert ? "decimal" : "numeric"}
             placeholder="0"
             value={amount}
-            onChange={(e) => setAmount(e.target.value.replace(/[^\d]/g, ""))}
+            onChange={(e) => {
+              const value = e.target.value.replace(/\s/g, "");
+              if (!isCert || /^\d*(?:[.,]\d{0,2})?$/.test(value)) {
+                setAmount(isCert ? value : value.replace(/[^\d]/g, ""));
+                setCertError(null);
+              }
+            }}
             onKeyDown={(e) => e.key === "Enter" && !addBlocked && add()}
           />
         </div>
@@ -259,7 +283,7 @@ export function PaymentBlock({
             methodMissing
               ? "Выберите способ оплаты"
               : certBlocked
-                ? "Сначала укажите найденный в системе сертификат"
+                ? problem ?? "Сначала укажите действующий сертификат и проверьте остаток к оплате"
                 : undefined
           }
           className={`inline-flex items-center gap-1.5 rounded-lg font-semibold px-3 py-2.5 ${
@@ -278,7 +302,8 @@ export function PaymentBlock({
             <div>
               <div className="field-label">№ сертификата</div>
               <input
-                className={`input ${certNo.trim() && !cert ? "border-red-400/60" : ""}`}
+                className={`input ${number && problem ? "border-red-400/60" : ""}`}
+                aria-label="Номер сертификата"
                 placeholder=""
                 value={certNo}
                 onChange={(e) => {
@@ -288,22 +313,29 @@ export function PaymentBlock({
               />
             </div>
             <div className="min-w-0">
-              {!certNo.trim() ? (
+              {!number ? (
                 <p className="hint-only text-[13px] text-mute">Введите номер — покажем баланс и остаток после списания</p>
+              ) : problem ? (
+                <div role="status" className="text-[13px] text-red-300">
+                  {problem}
+                  {result?.error && !cert && (
+                    <button type="button" className="ml-2 underline" onClick={() => setLookupAttempt(attempt => attempt + 1)}>Проверить снова</button>
+                  )}
+                </div>
               ) : !cert ? (
-                <p className="text-[13px] text-red-300">Сертификат не найден в системе</p>
+                <p role="status" className="text-[13px] text-mute">Проверяем сертификат…</p>
               ) : (
                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[13px]">
                   <div className="rounded-md bg-ink-800/70 px-2.5 py-2">
                     <div className="text-[11px] text-mute uppercase tracking-wide">На серт.</div>
-                    <div className="text-white font-semibold whitespace-nowrap">{money(cert.balance)}</div>
-                    <div className="text-[11px] text-mute whitespace-nowrap">из {money(cert.nominal)}</div>
+                    <div className="text-white font-semibold whitespace-nowrap">{moneyWithKopecks(cert.balance)}</div>
+                    <div className="text-[11px] text-mute whitespace-nowrap">из {moneyWithKopecks(cert.nominal)}</div>
                   </div>
                   <div className="rounded-md bg-ink-800/70 px-2.5 py-2">
                     <div className="text-[11px] text-mute uppercase tracking-wide">Доступно</div>
-                    <div className="text-emerald-300 font-semibold whitespace-nowrap">{money(available)}</div>
+                    <div className="text-emerald-300 font-semibold whitespace-nowrap">{moneyWithKopecks(available)}</div>
                     {spentInForm > 0 && (
-                      <div className="text-[11px] text-mute whitespace-nowrap">−{money(spentInForm)} в чеке</div>
+                      <div className="text-[11px] text-mute whitespace-nowrap">−{moneyWithKopecks(spentInForm)} в чеке</div>
                     )}
                   </div>
                   <div className="rounded-md bg-ink-800/70 px-2.5 py-2 col-span-2 sm:col-span-1">
@@ -313,11 +345,11 @@ export function PaymentBlock({
                         amountNum > 0 ? "text-gold-soft" : "text-white"
                       }`}
                     >
-                      {money(amountNum > 0 ? remainAfterPreview : available)}
+                      {moneyWithKopecks(amountNum > 0 ? remainAfterPreview : available)}
                     </div>
                     {amountNum > 0 && chargePreview > 0 && (
                       <div className="text-[11px] text-mute whitespace-nowrap">
-                        после −{money(chargePreview)}
+                        после −{moneyWithKopecks(chargePreview)}
                       </div>
                     )}
                   </div>
@@ -343,6 +375,7 @@ export function PaymentBlock({
       <PaymentLines
         payments={payments}
         certRemainders={certRemainders}
+        savedPaymentIds={savedPaymentIds}
         onRemove={(id) => onChange(payments.filter((x) => x.id !== id))}
       />
     </div>

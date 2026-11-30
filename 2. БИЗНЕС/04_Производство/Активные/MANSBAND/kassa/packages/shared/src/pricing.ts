@@ -1,4 +1,19 @@
-import type { CartItem, Deal } from "./types.js";
+import type { CartItem, Certificate, Deal } from "./types.js";
+import { moscowTodayYmd } from "./constants.js";
+
+export function canonicalCertificateNumber(raw: string): string {
+  const value = raw.trim();
+  const compact = value.toUpperCase().replace(/[\s-]/g, "");
+  return /^MB\d{8}$/.test(compact) ? `MB-${compact.slice(2, 6)}-${compact.slice(6)}` : value;
+}
+
+export function certificateSpendingError(cert: Pick<Certificate, "status" | "balance" | "validFrom" | "validUntil">, today = moscowTodayYmd()): string | null {
+  if (cert.status === "cancelled") return "Сертификат аннулирован";
+  if (cert.status === "used" || cert.balance <= 0) return "Сертификат полностью использован";
+  if (cert.status === "expired" || cert.validUntil < today) return "Срок действия сертификата истёк";
+  if (cert.validFrom && cert.validFrom > today) return `Сертификат действует с ${cert.validFrom.split("-").reverse().join(".")}`;
+  return null;
+}
 
 /** Та же скидка на единицу и округление до рубля, что применяются в форме товара. */
 export function cartLineTotal(item: CartItem): number {

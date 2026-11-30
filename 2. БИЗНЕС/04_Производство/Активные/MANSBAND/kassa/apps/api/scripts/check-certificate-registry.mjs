@@ -109,6 +109,7 @@ globalThis.fetch=async(url,options={})=>{
  if(path.startsWith('/api/v4/')){
   if(path.endsWith('/contacts')&&method==='GET')return json({_embedded:{contacts:[{id:fixture+40,name:'Проверка'}]}});
   if(path.endsWith('/contacts')&&method==='POST')return json({_embedded:{contacts:[{id:fixture+40}]}});
+  if(/^\/api\/v4\/contacts\/\d+\/links$/.test(path)&&method==='GET')return json({_embedded:{links:[]}});
   if(/\/leads\/\d+$/.test(path)){const id=Number(path.split('/').at(-1));const old=crmLeads.get(id)??{id};if(method==='PATCH')crmLeads.set(id,{...old,...body});return json(crmLeads.get(id)??old);}
   if(path.endsWith('/leads')&&method==='POST'){newLeadCalls++;return json({_embedded:{leads:[{id:fixture+41+newLeadCalls}]}});}
   throw Error('Unexpected CRM test request '+method+' '+path);
@@ -224,6 +225,72 @@ const beforeEdwin=await cash.cashShift(sample.store);
 const certRefundQueue=(await q.listQueue()).find(x=>x.dealNumber===certNumber);
 await q.issueQueue(certRefundQueue.id,{by:'Проверка',methodId:'cash_edwin',expectedIssuedAmount:0});await q.syncMoneyCancellationQueue(certRefundQueue.id);
 assert.equal((await cash.cashShift(sample.store)).movement,beforeEdwin.movement,'Edwin cash must not reduce store cashbox');
+
+const {default: Fastify} = await import('fastify');
+const {default: authRoutes} = await import('../dist/plugins/auth.js');
+const {default: certificateRoutes} = await import('../dist/routes/certificates.routes.js');
+const {default: dealRoutes} = await import('../dist/routes/deals.routes.js');
+const app = Fastify();
+try {
+  await app.register(authRoutes);
+  await app.register(certificateRoutes);
+  await app.register(dealRoutes);
+  await app.ready();
+  const headers = {authorization: 'Bearer ' + app.jwt.sign({sub:crypto.randomUUID(),name:'Консультант',role:'consultant'})};
+  const request = (method, url, payload) => app.inject({method,url,headers,payload});
+  const active = await r.ensureCertificate('test:'+crypto.randomUUID(),base);
+  const expired = await r.ensureCertificate('test:'+crypto.randomUUID(),{...base,validFrom:'2020-01-01',validUntil:'2021-01-01'});
+  const pasted = active.number.toLowerCase().replaceAll('-','');
+  assert.equal((await request('GET','/certificates/'+pasted)).json().number,active.number);
+  assert.equal((await request('GET','/certificates/MB-0000-0000')).statusCode,404);
+  for (const [blocked, problem] of [[voided,'аннулирован'],[future,'действует с'],[expired,'срок действия']]) {
+    const denied = await request('POST','/certificates/redeem',{number:blocked.number,amount:10,expectedBalance:100});
+    assert.equal(denied.statusCode,409);
+    assert.match(denied.json().message,new RegExp(problem,'i'));
+  }
+  const payload = {
+    ...sample,
+    id: crypto.randomUUID(), stage: 'Товар в магазине', clientPhone: '+79990000000',
+    items:[{productId,name:'Проверочная позиция',price:100,qty:1}],
+    total:100, paid:42.4,
+    payments:[{id:'certificate-first',methodId:'cert',certificateNumber:voided.number,amount:42.4}],
+  };
+  const rejected = await request('POST','/deals',payload);
+  assert.equal(rejected.statusCode,409,rejected.body);
+  assert.match(rejected.json().message,/аннулирован/);
+  assert.equal((await pg`select count(*)::int as n from deals where idempotency_key=${payload.id}`)[0].n,0);
+  const withValidCertificate = {...payload,payments:[{...payload.payments[0],certificateNumber:pasted}]};
+  const saved = await request('POST','/deals',withValidCertificate);
+  assert.equal(saved.statusCode,200,saved.body);
+  assert.equal((await c.getCertificate(active.number)).balance,57.60);
+  assert.equal((await request('POST','/deals',withValidCertificate)).statusCode,200);
+  assert.equal((await c.getCertificate(active.number)).balance,57.60);
+  const number = saved.json().number;
+  const payments = saved.json().payments;
+  const rejectedTopUp = await request('PATCH','/deals/'+number,{
+    payments:[...payments,{id:'bad',methodId:'cert',certificateNumber:future.number,amount:57.60}],
+  });
+  assert.equal(rejectedTopUp.statusCode,409,rejectedTopUp.body);
+  assert.equal((await dealService.getByNumber(number)).payments.length,1);
+  const topUp = await request('PATCH','/deals/'+number,{
+    payments:[...payments,{id:'certificate-rest',methodId:'cert',certificateNumber:active.number,amount:57.60}],
+  });
+  assert.equal(topUp.statusCode,200,topUp.body);
+  assert.equal((await c.getCertificate(active.number)).balance,0);
+  assert.equal((await c.getCertificate(active.number)).status,'used');
+  const usages = (await request('GET','/certificates/'+pasted+'/usages')).json();
+  assert.deepEqual(usages.map(usage=>[usage.dealNumber,usage.amount]),[[number,100]]);
+  assert.deepEqual((await request('GET','/certificates/'+voided.number+'/usages')).json(),[]);
+  const standalone = await r.ensureCertificate('test:'+crypto.randomUUID(),base);
+  const attempts = await Promise.all(Array.from({length:4},()=>request('POST','/certificates/redeem',{
+    number:standalone.number,amount:12.34,expectedBalance:100,
+  })));
+  assert.equal(attempts.filter(res=>res.statusCode===200).length,1);
+  assert.equal((await c.getCertificate(standalone.number)).balance,87.66);
+  console.log(JSON.stringify({certificateHttp:['consultant lookup','specific blocking reasons','failed sale and top-up roll back','same-number partial and final debit','idempotent replay','only posted usage','concurrent registry debit with kopecks'],result:'passed'}));
+} finally {
+  await app.close();
+}
 console.log(JSON.stringify({cancellation:['manager-only','payment cap','certificate cap and atomic block','concurrent approval and replay','immutable approved amount','stale edit rejected','clothes separate','partial payouts','MS cashout and paymentout once'],result:'passed'}));
 console.log(JSON.stringify({saleProcess:['deposit before fulfillment','net discounted positions','payment rejection visible','checkpoint resume','documents and payments not duplicated','deposit linked','return CRM binding retained'],result:'passed'}));
 console.log(JSON.stringify({workdaysAndShifts:['zero-sales day','unconfirmed payroll blocked','cash movement from ledger','mismatch blocked','closure persists','repeat blocked','balance carried forward'],result:'passed'}));

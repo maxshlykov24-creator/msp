@@ -1,6 +1,6 @@
 import { and, eq, gte, lte, or, isNull, sql } from "drizzle-orm";
 import { canonicalNumber, newNumber } from "./certificateRegistry.js";
-import { moscowTodayYmd } from "@kassa/shared";
+import { certificateSpendingError, moscowTodayYmd, paymentKindOf } from "@kassa/shared";
 import { db } from "../db/index.js";
 import { certificates, idempotencyKeys } from "../db/schema.js";
 import type { Certificate, Deal } from "@kassa/shared";
@@ -42,16 +42,24 @@ export interface CertificateUsage {
 
 /** Заявки, в оплате которых списан этот сертификат. Продажа самого сертификата сюда не входит. */
 export async function listUsages(number: string): Promise<CertificateUsage[]> {
-  const needle = number.trim();
+  const needle = canonicalNumber(number);
   if (!needle) return [];
   const result = await db.execute(sql`
-    SELECT d.number, d.stage, d.created_at, d.data
+    SELECT d.number, d.stage, d.created_at, d.data,
+      jsonb_agg(p ORDER BY ordinal) AS payments
     FROM deals d
-    WHERE EXISTS (
-      SELECT 1
-      FROM jsonb_array_elements(COALESCE(d.data->'payments', '[]'::jsonb)) p
-      WHERE btrim(COALESCE(p->>'certificateNumber', '')) = ${needle}
+    CROSS JOIN LATERAL jsonb_array_elements(COALESCE(d.data->'payments', '[]'::jsonb))
+      WITH ORDINALITY AS payment(p, ordinal)
+    LEFT JOIN idempotency_keys receipt ON receipt.key = 'cert-payment:' || d.number || ':' || (p->>'id')
+    LEFT JOIN idempotency_keys legacy ON legacy.key = 'sale:' || (d.data->>'id')
+    WHERE receipt.result->>'number' = ${needle} OR (
+      btrim(p->>'certificateNumber') = ${needle} AND EXISTS (
+        SELECT 1 FROM jsonb_array_elements(COALESCE(legacy.result->'payments', '[]'::jsonb)) old
+        WHERE old->>'id' = p->>'id' AND old->>'amount' = p->>'amount'
+          AND old->>'certificateNumber' = p->>'certificateNumber'
+      )
     )
+    GROUP BY d.number, d.stage, d.created_at, d.data
     ORDER BY d.created_at DESC
   `);
   const rawRows = (Array.isArray(result)
@@ -60,13 +68,12 @@ export async function listUsages(number: string): Promise<CertificateUsage[]> {
 
   return rawRows.map((row) => {
     const data = row.data && typeof row.data === "object" ? (row.data as Record<string, unknown>) : {};
-    const payments = Array.isArray(data.payments) ? data.payments : [];
+    const payments = Array.isArray(row.payments) ? row.payments : [];
     let amount = 0;
     let paidAt: string | null = null;
     for (const payment of payments) {
       if (!payment || typeof payment !== "object") continue;
       const line = payment as { certificateNumber?: unknown; amount?: unknown; paidAt?: unknown };
-      if (String(line.certificateNumber ?? "").trim() !== needle) continue;
       const sum = Number(line.amount);
       if (Number.isFinite(sum) && sum > 0) amount += sum;
       if (typeof line.paidAt === "string" && line.paidAt.trim()) paidAt = line.paidAt.trim();
@@ -83,6 +90,22 @@ export async function listUsages(number: string): Promise<CertificateUsage[]> {
       amount,
     };
   });
+}
+
+export async function getCertificate(number: string): Promise<Certificate | null> {
+  const [row] = await db.select().from(certificates).where(eq(certificates.number, canonicalNumber(number)));
+  return row ? toCert(row) : null;
+}
+
+function spendingProblem(cert: Certificate | null, amount: number, today = moscowTodayYmd()): string | null {
+  if (!cert) return "Сертификат не найден";
+  return certificateSpendingError(cert, today)
+    ?? (amount > Math.round(cert.balance * 100) ? "На сертификате недостаточно средств" : null);
+}
+
+export async function redemptionError(number: string, amountRub: number): Promise<string> {
+  return spendingProblem(await getCertificate(number), Math.round(amountRub * 100))
+    ?? "Баланс сертификата изменился. Проверьте остаток и повторите списание";
 }
 
 export async function redeem(number: string, amountRub: number, expectedBalance?: number): Promise<Certificate | null> {
@@ -254,21 +277,30 @@ export async function cancel(number:string):Promise<Certificate|null>{
 }
 
 /** Списание оплаты и квитанция выполняются одной транзакцией. Повтор не уменьшает баланс. */
-export async function redeemDealPayments(deal: Deal): Promise<Certificate[]> {
-  const payments = deal.payments.filter(p => p.certificateNumber && p.amount > 0);
+type CertificateTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+export async function redeemDealPayments(deal: Deal, transaction?: CertificateTransaction): Promise<Certificate[]> {
+  const payments = deal.payments.filter(p => paymentKindOf(p.methodId) === "certificate");
   if (!payments.length) return [];
-  return db.transaction(async tx => {
+  const commit = async (tx: CertificateTransaction) => {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${"cert:" + deal.id}, 715))`);
     const [legacy] = await tx.select().from(idempotencyKeys).where(eq(idempotencyKeys.key, `sale:${deal.id}`)).limit(1);
+    const today = moscowTodayYmd();
     const completed: Certificate[] = [];
-    for (const payment of [...payments].sort((a, b) => a.certificateNumber!.localeCompare(b.certificateNumber!))) {
+    const sorted = payments.map(payment => ({
+      payment, number: canonicalNumber(payment.certificateNumber ?? ""),
+    })).sort((a, b) => a.number.localeCompare(b.number));
+    for (const { payment, number } of sorted) {
       const key = `cert-payment:${deal.number}:${payment.id}`;
-      const number = canonicalNumber(payment.certificateNumber!);
       const amount = Math.round(payment.amount * 100);
+      if (!number || amount <= 0 || !Number.isSafeInteger(amount)) {
+        throw Object.assign(new Error("Для оплаты сертификатом нужны номер и положительная сумма"), { statusCode: 400 });
+      }
       const [receipt] = await tx.select().from(idempotencyKeys).where(eq(idempotencyKeys.key, key)).limit(1);
       if (receipt) {
         const value = receipt.result as { number: string; amount: number };
-        if (value.number !== number || value.amount !== amount) throw new Error("Проведённую оплату сертификатом нельзя изменить");
+        if (value.number !== number || value.amount !== amount) {
+          throw Object.assign(new Error("Проведённую оплату сертификатом нельзя изменить"), { statusCode: 409 });
+        }
         const [current] = await tx.select().from(certificates).where(eq(certificates.number, number));
         if (current) completed.push(toCert(current));
         continue;
@@ -276,7 +308,7 @@ export async function redeemDealPayments(deal: Deal): Promise<Certificate[]> {
       // Старый полностью завершённый процесс уже списал эти строки.
       const old = legacy?.result as Deal | undefined;
       const previous = old?.payments?.find(p => p.id === payment.id);
-      if (previous && previous.certificateNumber === payment.certificateNumber && previous.amount === payment.amount) {
+      if (previous && canonicalNumber(previous.certificateNumber ?? "") === number && previous.amount === payment.amount) {
         await tx.insert(idempotencyKeys).values({ key, scope: "certificate", result: { number, amount, legacy: true } });
         continue;
       }
@@ -284,12 +316,17 @@ export async function redeemDealPayments(deal: Deal): Promise<Certificate[]> {
         balance: sql`${certificates.balance} - ${amount}`,
         status: sql`case when ${certificates.balance} - ${amount} = 0 then 'used' else ${certificates.status} end`,
       }).where(and(eq(certificates.number, number), eq(certificates.status, "active"),
-        gte(certificates.balance, amount), gte(certificates.validUntil, moscowTodayYmd()),
-        or(isNull(certificates.validFrom), lte(certificates.validFrom, moscowTodayYmd())))).returning();
-      if (!updated) throw new Error("Сертификат неактивен, срок не наступил или недостаточно остатка");
+        gte(certificates.balance, amount), gte(certificates.validUntil, today),
+        or(isNull(certificates.validFrom), lte(certificates.validFrom, today)))).returning();
+      if (!updated) {
+        const [row] = await tx.select().from(certificates).where(eq(certificates.number, number));
+        const problem = spendingProblem(row ? toCert(row) : null, amount, today);
+        throw Object.assign(new Error(problem ?? "Баланс сертификата изменился. Обновите заявку"), { statusCode: 409 });
+      }
       await tx.insert(idempotencyKeys).values({ key, scope: "certificate", result: { number, amount } });
       completed.push(toCert(updated));
     }
     return completed;
-  });
+  };
+  return transaction ? commit(transaction) : db.transaction(commit);
 }

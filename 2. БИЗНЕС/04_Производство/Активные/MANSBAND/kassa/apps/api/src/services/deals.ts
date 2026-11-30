@@ -19,6 +19,7 @@ import {
   rentalEndYmd,
   nextKassaNumber,
   isTestDeal,
+  paymentKindOf,
 } from "@kassa/shared";
 import type { Deal, DealKind, FunnelType, Store } from "@kassa/shared";
 import { getFieldIdByName } from "./bootstrap.js";
@@ -29,6 +30,7 @@ import { prepareAmoEdit } from "./amoEditQueue.js";
 import { KNOWN_TYPED_PIPELINE_IDS, knownTypedPipelineIds, readTypedLead, typedExecutionKind } from "./amoRouting.js";
 import { mergeInboundAmoStage } from "./amoStatusPolicy.js";
 import { suitPartsByMsIds } from "./catalog.js";
+import { redeemDealPayments } from "./certificates.js";
 import * as financeQueue from "./queue.js";
 import { readAmoEditableFields, buildEditedLeadFields, buildLeadCustomFields, scheduleKassaLinkBackfill } from "./amoMapping.js";
 
@@ -286,39 +288,49 @@ export async function markRentalOverdue(deal: Deal): Promise<Deal> {
   return updated;
 }
 
-export async function persist(deal: Deal): Promise<Deal> {
+export async function persist(deal: Deal, acceptCertificatePayments = false): Promise<Deal> {
   const data = dealForDb(deal);
-  const saved = await db
-    .insert(dealsTable)
-    .values({
-      number: data.number,
-      amoLeadId: data.amoLeadId ?? null,
-      msOrderId: data.msOrderId ?? null,
-      msDemandId: data.msDemandId ?? null,
-      data: data as object,
-      stage: data.stage,
-      paymentStatus: data.paymentStatus ?? null,
-      idempotencyKey: data.idempotencyKey ?? data.id,
-      syncStatus: data.syncStatus ?? "pending",
-      syncError: data.syncError ?? null,
-      updatedAt: new Date(),
-    })
-    .onConflictDoUpdate({
-      target: dealsTable.number,
-      set: {
+  async function save(executor: Pick<typeof db, "insert">) {
+    const saved = await executor
+      .insert(dealsTable)
+      .values({
+        number: data.number,
         amoLeadId: data.amoLeadId ?? null,
         msOrderId: data.msOrderId ?? null,
         msDemandId: data.msDemandId ?? null,
         data: data as object,
         stage: data.stage,
         paymentStatus: data.paymentStatus ?? null,
+        idempotencyKey: data.idempotencyKey ?? data.id,
         syncStatus: data.syncStatus ?? "pending",
         syncError: data.syncError ?? null,
         updatedAt: new Date(),
-      },
-      setWhere: sql`not (${dealsTable.data} ? 'moneyCancellation')`,
-    }).returning({number:dealsTable.number});
-  if (!saved.length) throw Object.assign(new Error("По заявке подтверждена денежная отмена. Дальнейшая продажа или изменение оплаты запрещены"),{statusCode:409});
+      })
+      .onConflictDoUpdate({
+        target: dealsTable.number,
+        set: {
+          amoLeadId: data.amoLeadId ?? null,
+          msOrderId: data.msOrderId ?? null,
+          msDemandId: data.msDemandId ?? null,
+          data: data as object,
+          stage: data.stage,
+          paymentStatus: data.paymentStatus ?? null,
+          syncStatus: data.syncStatus ?? "pending",
+          syncError: data.syncError ?? null,
+          updatedAt: new Date(),
+        },
+        setWhere: sql`not (${dealsTable.data} ? 'moneyCancellation')`,
+      }).returning({number:dealsTable.number});
+    if (!saved.length) throw Object.assign(new Error("По заявке подтверждена денежная отмена. Дальнейшая продажа или изменение оплаты запрещены"),{statusCode:409});
+  }
+  if (acceptCertificatePayments && !data.isTest && data.payments.some(payment => paymentKindOf(payment.methodId) === "certificate")) {
+    await db.transaction(async tx => {
+      await save(tx);
+      await redeemDealPayments(data, tx);
+    });
+  } else {
+    await save(db);
+  }
   return data;
 }
 
@@ -361,6 +373,7 @@ export async function reserveServerDeal(
       idempotencyKey,
       syncStatus: "pending",
     });
+    if (!deal.isTest) await redeemDealPayments(deal, tx);
     return { deal, duplicate: false };
   });
 }
@@ -421,7 +434,7 @@ async function updateDealFieldsLocked(
     const {issueCertificateIfNeeded}=await import("./sale.js");await issueCertificateIfNeeded(updated);
   }
   if (queueEdit) await prepareAmoEdit(updated, deal);
-  await persist(updated);
+  await persist(updated, fields.payments !== undefined);
   const { cancelObsoleteStageTasks } = await import("./taskFlow.js");
   await cancelObsoleteStageTasks(updated, who);
   if (!queueEdit) await syncEditedDealToAmo(updated, nextStage !== deal.stage, deal);

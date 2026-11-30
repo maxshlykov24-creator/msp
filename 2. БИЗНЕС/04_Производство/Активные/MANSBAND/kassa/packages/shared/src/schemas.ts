@@ -1,8 +1,8 @@
 import { z } from "zod";
-import { cartLineTotal } from "./pricing.js";
+import { canonicalCertificateNumber, cartLineTotal } from "./pricing.js";
 import { holdStageError, isApproxDateStage, isHoldStage, stageDateError } from "./taskFlow.js";
 import type { Deal } from "./types.js";
-import { COMPANY_STAGES_WITH_INVOICE, EDWIN_EXPENSE_CATEGORIES } from "./constants.js";
+import { COMPANY_STAGES_WITH_INVOICE, EDWIN_EXPENSE_CATEGORIES, paymentKindOf } from "./constants.js";
 
 // Zod-схемы для валидации запросов на бэке и форм на фронте.
 // Источник истины для рантайм-валидации; статические типы — в types.ts.
@@ -46,7 +46,7 @@ export const paymentSchema = z.object({
   id: z.string(),
   methodId: z.string(),
   amount: z.number().nonnegative(),
-  certificateNumber: z.string().transform(value=>{const n=value.trim().toUpperCase().replace(/[\s-]/g,"");return /^MB\d{8}$/.test(n)?`MB-${n.slice(2,6)}-${n.slice(6)}`:value.trim();}).optional(),
+  certificateNumber: z.string().transform(canonicalCertificateNumber).optional(),
   paidAt: z.string().optional(), // YYYY-MM-DD
 });
 
@@ -92,7 +92,7 @@ export const createSaleSchema = z.object({
   guestName: z.string().optional(),
   recipientPhone: z.string().max(40).optional(),
   certificateGreeting: z.string().max(20000).optional(),
-  certificateNumber: z.string().transform(value=>{const n=value.trim().toUpperCase().replace(/[\s-]/g,"");return /^MB\d{8}$/.test(n)?`MB-${n.slice(2,6)}-${n.slice(6)}`:value.trim();}).optional(),
+  certificateNumber: z.string().transform(canonicalCertificateNumber).optional(),
   rentalFrom: z.string().optional(),
   rentalTo: z.string().optional(),
   reservedUntil: z.string().optional(),
@@ -349,8 +349,8 @@ export type CatalogBrowseQuery = z.infer<typeof catalogBrowseSchema>;
 
 export const redeemCertificateSchema = z.object({
   expectedBalance: z.number().nonnegative(),
-  number: z.string().min(1),
-  amount: z.number().positive(),
+  number: z.string().trim().min(1).transform(canonicalCertificateNumber),
+  amount: z.number().positive().refine(amount => Math.round(amount * 100) > 0, "Сумма списания меньше копейки"),
 });
 
 export const queueItemSchema = z.object({
@@ -685,6 +685,10 @@ export function financialDealError(deal: Deal, photoCount = 0): string | null {
   if (deal.payments.some(p => !p.id || !Number.isFinite(p.amount) || p.amount < 0)) return "Некорректная оплата";
   const paid = deal.payments.reduce((s, p) => s + Math.round(p.amount * 100), 0);
   if (Math.abs(paid - Math.round(deal.paid * 100)) > 1) return "Оплаченная сумма не совпадает со строками оплат";
+  const certificatePayments = deal.payments.filter(p => paymentKindOf(p.methodId) === "certificate");
+  if (certificatePayments.some(p => !p.certificateNumber?.trim() || Math.round(p.amount * 100) <= 0)) {
+    return "Для оплаты сертификатом нужны номер и положительная сумма";
+  }
   if (["defect", "drycleaning", "resew", "wrong_size", "wrong_label"].includes(deal.kind)) {
     if (!deal.items.length || !deal.comment?.trim()) return "Для дефекта нужны товары и комментарий";
     if (["defect", "drycleaning"].includes(deal.kind) && !photoCount && !deal.photoAttached) return "Прикрепите фото дефекта";

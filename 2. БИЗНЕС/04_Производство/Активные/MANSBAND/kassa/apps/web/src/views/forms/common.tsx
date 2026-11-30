@@ -1026,6 +1026,8 @@ export function PaymentSection({
   onChangeInfo,
   tips,
   onTips,
+  otherDraftPayments,
+  otherDraftPaid,
 }: {
   total: number;
   payments: Payment[];
@@ -1035,6 +1037,8 @@ export function PaymentSection({
   onChangeInfo: (i: ChangeInfo) => void;
   tips: TipsInfo;
   onTips: (t: TipsInfo) => void;
+  otherDraftPayments?: Payment[];
+  otherDraftPaid?: number;
 }) {
   const paid = payments.reduce((s, p) => s + p.amount, 0);
   const change = Math.max(0, paid - total);
@@ -1060,7 +1064,13 @@ export function PaymentSection({
   }, [change, reveal]);
   return (
     <div ref={sectionRef} className="space-y-4" data-reveal-block>
-      <PaymentBlock total={total} payments={payments} onChange={onPayments} />
+      <PaymentBlock
+        total={total}
+        payments={payments}
+        onChange={onPayments}
+        otherDraftPayments={otherDraftPayments}
+        otherDraftPaid={otherDraftPaid}
+      />
       {change > 0 && (
         <div
           ref={changeBlockRef}
@@ -1111,11 +1121,13 @@ export function TopUpBlock({
   info,
   onChange,
   consultant,
+  mainPayments,
 }: {
   remainder: number;
   info: TopUpInfo;
   onChange: (i: TopUpInfo) => void;
   consultant?: string;
+  mainPayments: Payment[];
 }) {
   if (!info.open) {
     if (remainder <= 0) return null;
@@ -1153,6 +1165,7 @@ export function TopUpBlock({
         onChangeInfo={(ci) => onChange({ ...info, changeInfo: ci })}
         tips={info.tips}
         onTips={(t) => onChange({ ...info, tips: t })}
+        otherDraftPayments={mainPayments}
       />
     </div>
   );

@@ -8,9 +8,16 @@ export default async function certificatesRoutes(app: FastifyInstance) {
   app.get("/certificates/reserved", { preHandler: [app.authenticate] }, async () => reservedNumbers());
   app.get("/certificates", { preHandler: [app.authenticate] }, async () => certs.list());
 
+  app.get("/certificates/:number", { preHandler: [app.authenticate] }, async (req, reply) => {
+    const { number } = req.params as { number: string };
+    const certificate = await certs.getCertificate(number);
+    if (!certificate) return reply.code(404).send({ message: "Сертификат не найден" });
+    return certificate;
+  });
+
   app.get("/certificates/:number/usages", { preHandler: [app.authenticate] }, async (req, reply) => {
     const { number } = req.params as { number: string };
-    const needle = decodeURIComponent(number ?? "").trim();
+    const needle = number.trim();
     if (!needle) return reply.code(400).send({ message: "Нет номера сертификата" });
     return certs.listUsages(needle);
   });
@@ -40,7 +47,7 @@ export default async function certificatesRoutes(app: FastifyInstance) {
     const parsed = redeemCertificateSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ message: parsed.error.issues[0]?.message });
     const updated = await certs.redeem(parsed.data.number, parsed.data.amount, parsed.data.expectedBalance);
-    if (!updated) return reply.code(409).send({ message: "Сертификат не найден, неактивен или его баланс недостаточен" });
+    if (!updated) return reply.code(409).send({ message: await certs.redemptionError(parsed.data.number, parsed.data.amount) });
     await appendAudit({
       actor: { id: req.user.sub, name: req.user.name, role: req.user.role },
       action: "certificate.redeemed",

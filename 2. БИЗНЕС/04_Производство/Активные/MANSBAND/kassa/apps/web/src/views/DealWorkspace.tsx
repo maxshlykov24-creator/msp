@@ -799,7 +799,7 @@ export function DealWorkspace({
         <Card>
           <SectionTitle>Оплата</SectionTitle>
           <fieldset className="disabled:opacity-80">
-            <PaymentBlock total={live.total || total} payments={payments} onChange={setPayments} />
+            <PaymentBlock total={total} payments={payments} onChange={setPayments} savedPayments={live.payments} />
           </fieldset>
         </Card>
 

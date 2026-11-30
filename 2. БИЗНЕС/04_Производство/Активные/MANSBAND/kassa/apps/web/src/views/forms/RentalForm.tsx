@@ -386,6 +386,8 @@ export function RentalForm({ onDone, onBack = onDone }: { onDone: () => void; on
           onChangeInfo={setChangeInfo}
           tips={tips}
           onTips={setTips}
+          otherDraftPayments={topUp.payments}
+          otherDraftPaid={topUpPaid}
         />
         <div className="mt-4">
           <TopUpBlock
@@ -393,6 +395,7 @@ export function RentalForm({ onDone, onBack = onDone }: { onDone: () => void; on
             info={topUp}
             onChange={setTopUp}
             consultant={consultants.consultant}
+            mainPayments={payments}
           />
         </div>
       </Card>

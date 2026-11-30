@@ -45,7 +45,7 @@ interface StoreState {
     screenshot: { filename: string; contentBase64: string },
     methodId: string
   ) => Promise<void>;
-  redeemCertificate: (number: string, amount: number) => Promise<void>;
+  redeemCertificate: (number: string, amount: number, expectedBalance: number) => Promise<Certificate>;
   nextNumber: () => number;
   findByPhone: (phone: string) => Deal | undefined;
   findSlivByPhone: (phone: string) => Deal | undefined;
@@ -519,24 +519,18 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           throw err;
         }
       },
-      redeemCertificate: async (number, amount) => {
+      redeemCertificate: async (number, amount, expectedBalance) => {
         if (!USE_MOCK) {
-          const updated = await api.post<Certificate>("/certificates/redeem", { number, amount, expectedBalance: certificates.find(c => c.number === number)?.balance });
+          const updated = await api.post<Certificate>("/certificates/redeem", { number, amount, expectedBalance });
           setCertificates(prev => prev.map(c => c.number === number ? updated : c));
-          return;
+          return updated;
         }
-        setCertificates((prev) =>
-          prev.map((c) =>
-            c.number === number
-              ? {
-                  ...c,
-                  balance: Math.max(0, c.balance - amount),
-                  status: Math.max(0, c.balance - amount) === 0 ? "used" : c.status,
-                }
-              : c
-          )
-        );
-
+        const cert = certificates.find(c => c.number === number);
+        if (!cert || cert.balance !== expectedBalance) throw new Error("Баланс сертификата изменился");
+        const balance = Math.round((cert.balance - amount) * 100) / 100;
+        const updated: Certificate = { ...cert, balance, status: balance === 0 ? "used" : cert.status };
+        setCertificates(prev => prev.map(c => c.number === number ? updated : c));
+        return updated;
       },
       nextNumber: () => {
         let max = 1072;

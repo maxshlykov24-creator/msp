@@ -445,6 +445,7 @@ test("online conversion preserves the order and rental conversion prices all sui
       "../db/index.js": { db }, "../db/schema.js": schema,
       "../clients/amo.js": { getLead: async () => ({ pipeline_id: 99 }), updateLead: async (...args) => writes.push(args), addLeadNote: async () => {} },
       "./bootstrap.js": {}, "../ws/hub.js": { broadcast: () => {} }, "./queue.js": {}, "./amoMapping.js": {},
+      "./certificates.js": { redeemDealPayments: async () => [] },
       "./catalog.js": { suitPartsByMsIds: async () => new Map([
         ["jacket", { part: "jacket", variation: "model" }],
         ["trousers", { part: "trousers", variation: "model" }],

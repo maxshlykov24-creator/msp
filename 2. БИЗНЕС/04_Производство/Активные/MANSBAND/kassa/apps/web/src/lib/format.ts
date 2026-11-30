@@ -103,6 +103,10 @@ export function money(n: number): string {
   return moneyPlain(n) + " ₽";
 }
 
+export function moneyWithKopecks(n: number): string {
+  return n.toLocaleString("ru-RU", { maximumFractionDigits: 2 }) + " ₽";
+}
+
 export function shortDate(iso: string): string {
   return dateCompact(iso);
 }

@@ -2,15 +2,11 @@ import { randomInt } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { db } from "../db/index.js";
 import { certificates } from "../db/schema.js";
+import { canonicalCertificateNumber as canonicalNumber } from "@kassa/shared";
 import type { Certificate } from "@kassa/shared";
+export { canonicalNumber };
 
 export const LEGACY_NUMBERS = ["412454","412456","412358","00873","761233","00728","410956","62267","849355","465534","00789","00881","00788","00894","00871","558901","00884","483775","823371","490086","00776"];
-export function canonicalNumber(raw: string): string {
-  const value=raw.trim();
-  const compact=value.toUpperCase().replace(/[\s-]/g, "");
-  if (/^MB\d{8}$/.test(compact)) return `MB-${compact.slice(2,6)}-${compact.slice(6)}`;
-  return value;
-}
 export function newNumber(): string {
   const n=String(randomInt(10_000_000,100_000_000));return `MB-${n.slice(0,4)}-${n.slice(4)}`;
 }

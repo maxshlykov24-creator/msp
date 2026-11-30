@@ -283,6 +283,8 @@ export function DeferredForm({ onDone, onBack = onDone }: { onDone: () => void; 
           onChangeInfo={setChangeInfo}
           tips={tips}
           onTips={setTips}
+          otherDraftPayments={topUp.payments}
+          otherDraftPaid={topUpPaid}
         />
         <div className="mt-4">
           <TopUpBlock
@@ -290,6 +292,7 @@ export function DeferredForm({ onDone, onBack = onDone }: { onDone: () => void; 
             info={topUp}
             onChange={setTopUp}
             consultant={consultants.consultant}
+            mainPayments={payments}
           />
         </div>
       </Card>

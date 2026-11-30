@@ -326,6 +326,8 @@ export const PAYMENT_METHODS: PaymentMethod[] = [
   { id: "alfa_edwin", label: "Альфа Эдвин", kind: "card" },
   { id: "sber_grisha", label: "Сбер Гриша", kind: "card" },
   { id: "vtb_grisha", label: "ВТБ Гриша", kind: "card" },
+  { id: "sber_matvey", label: "Сбер Матвей", kind: "card" },
+  { id: "tinkoff_matvey", label: "Т-Банк Матвей", kind: "card" },
 
   { id: "rs_pyatnitskaya", label: "РС Пятницкая", kind: "account" },
   { id: "rs_baumanskaya", label: "РС Бауманская", kind: "account" },
@@ -362,7 +364,6 @@ const RETIRED_PAYMENT_METHODS: PaymentMethod[] = [
   { id: "cash_stores", label: "Наличные (Бауманская / Пятницкая)", kind: "cash" },
   { id: "cash_matvey", label: "Наличные Матвей", kind: "cash" },
   { id: "cash_sasha", label: "Наличные Саша", kind: "cash" },
-  { id: "sber_matvey", label: "Сбер Матвей", kind: "card" },
   { id: "alfa_grisha", label: "Альфа Гриша", kind: "card" },
   { id: "vtb_zhenya", label: "ВТБ Женя", kind: "card" },
   { id: "tinkoff_grisha", label: "Тинькофф Гриша", kind: "card" },

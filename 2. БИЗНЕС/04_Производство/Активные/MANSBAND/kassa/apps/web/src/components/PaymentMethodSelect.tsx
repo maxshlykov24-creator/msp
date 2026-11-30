@@ -7,7 +7,7 @@ import {
 import { PAYMENT_METHODS, PAYMENT_METHOD_GROUPS } from "../data/mock";
 import { Select, type SelectGroup, type SelectOption } from "./Select";
 
-const CARD_BANKS = ["Тинькофф", "Сбер", "Альфа", "ВТБ"] as const;
+const CARD_BANKS = ["Тинькофф", "Т-Банк", "Сбер", "Альфа", "ВТБ"] as const;
 
 function presentMethod(groupLabel: string, label: string, kind: PaymentKind): SelectOption {
   if (kind === "card") {
