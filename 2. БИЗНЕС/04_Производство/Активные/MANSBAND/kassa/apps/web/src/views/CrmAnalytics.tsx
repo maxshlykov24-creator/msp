@@ -23,10 +23,6 @@ function connectReportCalendar(html: string): string {
         parent.postMessage({ type: "kassa-report-date", date }, "*");
       };
       addEventListener("message", (event) => {
-        if (event.source === parent && event.data?.type === "kassa-report-theme") {
-          document.documentElement.dataset.theme = event.data.light ? "light" : "dark";
-          return;
-        }
         const value = event.data?.value;
         const input = anchor();
         if (event.source !== parent || event.data?.type !== "kassa-report-set-date" || !input ||
@@ -36,17 +32,21 @@ function connectReportCalendar(html: string): string {
       });
       new MutationObserver(sync).observe(document.body, { childList: true, subtree: true });
       sync();
-      parent.postMessage({ type: "kassa-report-ready" }, "*");
     })();
   </script></body>`);
 }
 
 export function CrmAnalytics({ mailings = false }: { mailings?: boolean }) {
+  return mailings ? <MailingAnalytics /> : <CrmReport />;
+}
+
+function CrmReport() {
   const { user } = useAuth();
   const [attempt, setAttempt] = useState(0);
   const iframe = useRef<HTMLIFrameElement>(null);
   const [date, setDate] = useState<ReportDate | null>(null);
   const [html, setHtml] = useState("");
+  const [mode, setMode] = useState<"demo" | "review" | "live">("demo");
   const [error, setError] = useState("");
   const admin = user?.role === "admin";
 
@@ -54,35 +54,26 @@ export function CrmAnalytics({ mailings = false }: { mailings?: boolean }) {
     let active = true;
     setHtml("");
     setDate(null);
+    setMode("demo");
     setError("");
-    if (admin && !mailings) {
+    if (admin) {
       api.get<{ html: string; mode: "demo" | "review" | "live" }>("/stats/crm-preview").then((report) => {
         if (active) {
           setHtml(connectReportCalendar(report.html));
+          setMode(report.mode);
         }
       }).catch((err: unknown) => {
         if (active) setError(err instanceof ApiError ? err.message : "Не удалось открыть аналитику");
       });
     }
     return () => { active = false; };
-  }, [admin, user?.id, attempt, mailings]);
+  }, [admin, user?.id, attempt]);
 
   useEffect(() => {
     if (!admin) return;
-    const syncTheme = () => iframe.current?.contentWindow?.postMessage({
-      type: "kassa-report-theme", light: document.documentElement.classList.contains("theme-light"),
-    }, "*");
-    const observer = new MutationObserver(syncTheme);
-    observer.observe(document.documentElement, {attributes:true, attributeFilter:["class"]});
     function receiveDate(event: MessageEvent) {
       const source = iframe.current?.contentWindow;
-      if (!source || event.source !== source) return;
-      if (event.data?.type === "kassa-report-ready") { syncTheme(); return; }
-      if (event.data?.type === "kassa-report-mailings") {
-        window.location.hash = "crm-analytics/mailings";
-        return;
-      }
-      if (event.data?.type !== "kassa-report-date") return;
+      if (!source || event.source !== source || event.data?.type !== "kassa-report-date") return;
       const value = event.data.date;
       const validDay = (day: unknown): day is string => typeof day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(day);
       setDate(value && validDay(value.value) ? {
@@ -92,14 +83,13 @@ export function CrmAnalytics({ mailings = false }: { mailings?: boolean }) {
       } : null);
     }
     window.addEventListener("message", receiveDate);
-    return () => { observer.disconnect(); window.removeEventListener("message", receiveDate); };
+    return () => window.removeEventListener("message", receiveDate);
   }, [admin]);
 
-  if (mailings && admin) return <section className="analytics-screen">
-    <div className="mailings-scroll"><nav className="analytics-crumb"><a href="#crm-analytics">Статистика</a></nav><MailingAnalytics /></div>
-  </section>;
   return <section className="analytics-screen">
-    <div className="analytics-crumb"><a href="#dashboard">Статистика кассы</a>
+    <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-sm">
+      <a href="#dashboard" className="text-mute-soft underline underline-offset-4">К статистике кассы</a>
+      {admin && <a href="#crm-analytics/mailings" className="text-mute-soft underline">Рассылки</a>}
       {admin && date && (
         <DatePicker
           {...date}
@@ -108,9 +98,10 @@ export function CrmAnalytics({ mailings = false }: { mailings?: boolean }) {
           onChange={(value) => iframe.current?.contentWindow?.postMessage({ type: "kassa-report-set-date", value }, "*")}
         />
       )}
+      {admin && html && <span className="rounded-full border border-ink-600 px-3 py-1 text-mute-soft">{mode === "live" ? "Боевой срез" : mode === "review" ? "Сверка не закрыта" : "Прототип · демоданные"}</span>}
     </div>
     {!admin ? <p role="status">Эта страница доступна только администраторам.</p>
-      : error ? <div role="alert" className="card p-4">{error} <button className="ml-2 underline" onClick={() => setAttempt((n) => n + 1)}>Повторить</button> <a className="ml-2 underline" href="#crm-analytics/mailings">Рассылки</a></div>
+      : error ? <div role="alert" className="card p-4">{error} <button className="ml-2 underline" onClick={() => setAttempt((n) => n + 1)}>Повторить</button></div>
       : html ? <iframe ref={iframe} title="Аналитика CRM и логистики" sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox" srcDoc={html}
           className="block w-full rounded-xl border-0" />
       : <p role="status">Загружаем аналитику…</p>}

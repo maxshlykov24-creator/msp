@@ -5,7 +5,7 @@ import { StatTile, Card } from "../components/ui";
 import { moneyPlain } from "../lib/format";
 import { api, USE_MOCK } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
-
+import { Hint } from "../lib/hints";
 
 // Формат сводки — формулы Миши (созвон 20.08), см. apps/api/src/services/stats.ts.
 
@@ -96,7 +96,7 @@ function StatsTable({ rows, nameLabel }: { rows: StatsRow[]; nameLabel: string }
   if (rows.length === 0) return <p className="text-mute text-sm">Нет заявок за период.</p>;
   return (
     <div className="overflow-x-auto -mx-5 px-5">
-      <table className="stats-breakdown w-full table-fixed text-[15px] min-w-[720px]">
+      <table className="w-full table-fixed text-[15px] min-w-[720px]">
         <colgroup>
           <col className="w-[18%]" />
           <col />
@@ -127,16 +127,16 @@ function StatsTable({ rows, nameLabel }: { rows: StatsRow[]; nameLabel: string }
         <tbody className="divide-y divide-ink-800">
           {rows.map((r) => (
             <tr key={r.name}>
-              <td data-label="" className="py-3 pr-2 text-white font-medium truncate">{r.name}</td>
-              <td data-label="Клиенты" className="py-3 px-1 text-right tabular-nums text-white">{r.clients}</td>
-              <td data-label="Успех" className="py-3 px-1 text-right tabular-nums text-white">{r.success}</td>
-              <td data-label="Выручка, ₽" className="py-3 px-1 text-right tabular-nums text-gold-soft font-semibold">
+              <td className="py-3 pr-2 text-white font-medium truncate">{r.name}</td>
+              <td className="py-3 px-1 text-right tabular-nums text-white">{r.clients}</td>
+              <td className="py-3 px-1 text-right tabular-nums text-white">{r.success}</td>
+              <td className="py-3 px-1 text-right tabular-nums text-gold-soft font-semibold">
                 {moneyPlain(r.revenue)}
               </td>
-              <td data-label="Конверсия" className="py-3 px-1 text-right tabular-nums text-white">{pct(r.conversion)}</td>
-              <td data-label="UPT" className="py-3 px-1 text-right tabular-nums text-white">{upt(r.upt)}</td>
-              <td data-label="Ср. чек, ₽" className="py-3 px-1 text-right tabular-nums text-white">{moneyPlain(r.avgCheck)}</td>
-              <td data-label="Сливы" className="py-3 px-1 text-right tabular-nums text-white">
+              <td className="py-3 px-1 text-right tabular-nums text-white">{pct(r.conversion)}</td>
+              <td className="py-3 px-1 text-right tabular-nums text-white">{upt(r.upt)}</td>
+              <td className="py-3 px-1 text-right tabular-nums text-white">{moneyPlain(r.avgCheck)}</td>
+              <td className="py-3 px-1 text-right tabular-nums text-white">
                 {r.slivs}
                 {r.rescuedSlivs > 0 && (
                   <span className="text-emerald-300/80" title="Добиты в другом магазине">
@@ -145,7 +145,7 @@ function StatsTable({ rows, nameLabel }: { rows: StatsRow[]; nameLabel: string }
                   </span>
                 )}
               </td>
-              <td data-label="Не-сливы" className="py-3 pl-1 text-right tabular-nums text-white">{r.noSlivs}</td>
+              <td className="py-3 pl-1 text-right tabular-nums text-white">{r.noSlivs}</td>
             </tr>
           ))}
         </tbody>
@@ -198,7 +198,7 @@ function CountList({ data }: { data: Record<string, number> }) {
     <div className="space-y-2">
       {entries.map(([name, count]) => (
         <div key={name}>
-          <div className="flex gap-3 text-[13px] mb-1">
+          <div className="flex justify-between text-[13px] mb-1">
             <span className="text-mute-soft">{name}</span>
             <span className="text-white tabular-nums">{count}</span>
           </div>
@@ -252,9 +252,19 @@ export function Dashboard() {
         <h1 className="text-2xl font-extrabold text-white">Статистика</h1>
         {loading && <Loader2 size={16} className="text-mute animate-spin" />}
       </div>
-      {user?.role === "admin" && <a href="#crm-analytics" className="my-3 inline-flex min-h-11 items-center gap-2 font-semibold">
-        CRM, логистика и рассылки <ChevronRight size={16} aria-hidden="true" />
-      </a>}
+      {user?.role === "admin" && (
+        <a href="#crm-analytics" className="card mb-4 flex items-center justify-between gap-3 p-4 text-white hover:border-gold/50">
+          <span><strong>Аналитика CRM и логистики</strong><span className="block text-sm text-mute-soft">Закрытая неделя.</span></span>
+          <ChevronRight size={18} aria-hidden="true" />
+        </a>
+      )}
+      <Hint>
+        {ownOnly ? "Только твои заявки. " : ""}
+        Формулы сводки: средний чек = выручка / клиенты. Конверсия = успехи / (клиенты − не-сливы −
+        сливы, добитые в другом магазине). UPT = позиции в чеках / чеки. Костюм в UPT считается
+        парой пиджак плюс брюки, не тремя отдельными позициями.
+      </Hint>
+
       <div className="card filter-bar p-4 mb-5 flex flex-wrap items-center gap-2.5">
         <div className="inline-flex border border-ink-700 rounded-lg overflow-hidden">
           {([
@@ -381,7 +391,7 @@ export function Dashboard() {
                 ) : (
                   <div className="space-y-1.5">
                     {expenseEntries.map(([cat, sum]) => (
-                      <div key={cat} className="flex gap-3 text-[13px]">
+                      <div key={cat} className="flex justify-between text-[13px]">
                         <span className="text-mute-soft">{cat}</span>
                         <span className="text-white tabular-nums">{moneyPlain(sum)} ₽</span>
                       </div>
