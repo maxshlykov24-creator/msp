@@ -734,7 +734,8 @@ const gate = acceptance({
 const meta = {
   builtAt: new Date(now).toISOString(),
   timeZone, timezoneConfirmed, weekStartsOn, weekStartConfirmed, fieldProblems, eventsAvailable, tasksAvailable,
-  kassa: kassaState, accepted: gate.accepted, blockers: gate.blockers,
+  kassa: kassaState, accepted: gate.accepted,
+  blockers: yearMode ? gate.blockers.map(label => label.replace("за эту неделю", "за период среза")) : gate.blockers,
   week: { from: previousWeek.from, to: previousWeek.to, label: periodLabel(previousWeek.from, previousWeek.to) },
   range: {
     from: week.from, to: week.to,
@@ -780,6 +781,9 @@ const meta = {
   kassaCases: kassa,
   dictionary: true,
 };
+if (yearMode && (!eventsAvailable || !tasksAvailable || !openFetch.complete || meta.chat !== "wazzup")) {
+  throw new Error("Годовой срез не обновлён: не все журналы прочитаны");
+}
 const snapshot = {
   meta,
   deals: deals.map((deal) => ({ ...deal, tasks: deal.tasks })),
