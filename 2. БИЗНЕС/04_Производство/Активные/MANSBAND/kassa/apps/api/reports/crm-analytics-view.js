@@ -19,7 +19,7 @@ const touchText = { yes: "С касанием", no: "Без касания", unk
 const titles = { home: "Статистика", quality: "Качество работы CRM", general: "Общая статистика", effect: "Эффективность CRM", log: "Логистика", queue: "Сейчас в работе", review: "Границы среза" };
 const intro = {
   home: "Цифры этого среза из amoCRM.",
-  quality: "Задачи, этапы и ответ Wazzup по закрытым сделкам.",
+  quality: "",
   general: "",
   effect: "",
   log: "",
@@ -42,7 +42,7 @@ let page = embedded ? "home" : standalonePage();
 let actions = new Map();
 let dialogActions = new Map();
 let serial = 0;
-const state = { kind: "week", date: meta.week.from + 3600000, range: null, dateDraft: null, mode: "results", source: "*", touch: "*", lane: "off", explain: false, outcomes: new Set(["success", "fail", "open"]), reasons: new Set(), filterMenu: null, reasonQuery: "", reasonFocus: false, reasonCaret: 0 };
+const state = { kind: "week", date: meta.week.from + 3600000, range: null, dateDraft: null, mode: "results", source: "*", touch: "*", lane: "off", explain: false, outcomes: new Set(["success", "fail", "open"]), reasons: new Set(), reasonMode: "include", filterMenu: null, reasonQuery: "", reasonFocus: false, reasonCaret: 0 };
 function reg(fn, dialog = false) { const key = String(++serial); (dialog ? dialogActions : actions).set(key, fn); return `data-act="${key}"`; }
 function nav(next, notifyParent = true) {
   if (!Object.hasOwn(titles, next) || next === page) return;
@@ -109,7 +109,6 @@ const presetBounds = (kind, date) => periodBounds(kind, date, builtAt, tz, meta.
 const bounds = () => state.range ?? presetBounds(state.kind, state.date);
 const modeOf = () => state.mode === "created" ? "sources" : "results";
 const ready = () => periodCovered(modeOf(), bounds(), meta.coverage);
-function rows() { return ready() ? cohort(deals, modeOf(), bounds(), { touch: state.touch, source: state.mode === "created" ? state.source : "*", lane: "*" }) : []; }
 function replyListMeta(row, cutoff) {
   if (!row) return null;
   const { stat, max, mean, pending } = row;
@@ -159,9 +158,10 @@ function list(title, records, explain, timeOf, returnTo) {
 }
 function detail(deal, back) {
   dialogActions.clear();
-  const cut = bounds().cut - 1;
-  const target = isTarget(deal, cut, modeOf());
-  const qual = isQual(deal, cut, modeOf());
+  const mode = ["general", "quality", "effect"].includes(page) ? modeOf() : "results";
+  const flags = general([deal], mode, bounds(), { ready: true });
+  const target = flags.target.length > 0;
+  const qual = flags.qual.length > 0;
   const props = [["Создана", stamp(deal.created)], ["Канал", CHANNEL[deal.lane] ?? "Канал не определён"], ["Источник", deal.source], ["Касание", touchText[deal.touch] ?? touchText.unknown], ["Ответственный", deal.owner], ["Целевая · квал", `${target ? "Да" : "Нет"} · ${qual ? "Да" : "Нет"}`]];
   if (deal.closed) props.push(["Завершена", stamp(deal.closed)]);
   if (deal.result === "Провал") props.push(["Причина провала", deal.reason]);
@@ -379,11 +379,18 @@ function placeFilterMenu() {
 }
 function outcomeBar(rows, mode, period, leading = "") {
   const names = failReasonNames(rows, mode, period);
-  const known = new Set(names.map(([name]) => name));
-  for (const name of [...state.reasons]) if (!known.has(name)) state.reasons.delete(name);
+  for (const name of state.reasons) {
+    if (!names.some(([option]) => option === name)) names.push([name, 0]);
+  }
   const checks = [["success", "Успех"], ["fail", "Провал"], ["open", "В работе"]].map(([key, label]) => `<label><input type="checkbox" data-outcome="${key}" ${state.outcomes.has(key) ? "checked" : ""}>${label}</label>`).join("");
   const picked = [...state.reasons];
-  const summary = picked.length === 0 ? "Все" : picked.join(", ");
+  const summary = picked.length === 0 ? "Все" : (state.reasonMode === "exclude" ? "Кроме: " : "") + picked.join(", ");
+  const modeSwitch = `<div class="seg" role="group" aria-label="Режим фильтра причин">${[["include", "Включить"], ["exclude", "Исключить"]].map(([value, label]) =>
+    `<button type="button" data-reason-mode="${value}" aria-pressed="${state.reasonMode === value}" ${reg(() => {
+      state.reasonMode = value;
+      render();
+      document.querySelector(`[data-reason-mode="${value}"]`)?.focus();
+    })}>${label}</button>`).join("")}</div>`;
   const query = state.reasonQuery.trim().toLowerCase();
   const visible = query ? names.filter(([name]) => name.toLowerCase().includes(query)) : names;
   const search = names.length > 8 ? `<input class="reason-search" type="search" placeholder="Найти" aria-label="Найти причину" value="${esc(state.reasonQuery)}">` : "";
@@ -393,47 +400,51 @@ function outcomeBar(rows, mode, period, leading = "") {
     document.querySelectorAll("#options-reasons .reason-item")[index]?.focus();
   }, count)).join("");
   const empty = names.length === 0 ? `<p class="reason-empty">Провалов в этом периоде нет.</p>` : (visible.length ? "" : `<p class="reason-empty">Ничего не найдено</p>`);
-  const failNote = state.outcomes.has("fail") ? "" : `<p class="reason-note">Причина применится, когда отмечен провал.</p>`;
   const reset = picked.length ? `<button type="button" class="reason-reset" ${reg(() => {
     state.reasons.clear();
     render();
     document.querySelector("#options-reasons .reason-item")?.focus();
   })}>Сбросить</button>` : "";
-  return `<div class="filterbar">${leading}<fieldset class="checks"><span class="checks-kicker">Исход</span>${checks}</fieldset>${filterDropdown("reasons", "Причина провала", summary, picked.length === 0, items + empty, search, failNote + reset)}</div>`;
+  return `<div class="filterbar">${leading}<fieldset class="checks"><span class="checks-kicker">Исход</span>${checks}</fieldset>${filterDropdown("reasons", "Причина провала", summary, picked.length === 0, items + empty, modeSwitch + search, reset)}</div>`;
 }
-function pickedDeals(rows, mode, period) {
-  const at = period.cut - 1;
-  const historical = meta.yearCoverage && period.cut < builtAt;
-  const openRows = mode !== "results" ? [] : historical
-    ? historicalQueueAt(deals, at).rows
-    : queueAt(deals, at);
-  const picked = restrictDeals(rows, openRows, mode, period, { outcomes: state.outcomes, reasons: state.reasons });
-  const closedIds = new Set(rows.map(deal => deal.id));
-  const addedOpen = picked.some(deal => !closedIds.has(deal.id));
-  return { picked, addedOpen };
+function crmSelection() {
+  const mode = modeOf();
+  const period = bounds();
+  const rows = cohort(deals, mode, period, { touch: state.touch });
+  const sources = [...new Set(rows.map(deal => deal.source))];
+  if (state.source !== "*" && !sources.includes(state.source)) sources.push(state.source);
+  sources.sort((a, b) => a.localeCompare(b, "ru"));
+  const narrowed = mode === "sources" && state.source !== "*" ? rows.filter(deal => deal.source === state.source) : rows;
+  let openRows = [];
+  if (mode === "results" && state.outcomes.has("open")) {
+    const at = period.cut - 1;
+    openRows = meta.yearCoverage && period.cut < builtAt ? historicalQueueAt(deals, at).rows : queueAt(deals, at);
+    if (state.touch !== "*") openRows = openRows.filter(deal => deal.touch === state.touch);
+  }
+  const candidates = restrictDeals(narrowed, openRows, mode, period, { outcomes: state.outcomes });
+  const picked = restrictDeals(candidates, [], mode, period, { outcomes: state.outcomes, reasons: state.reasons, reasonMode: state.reasonMode });
+  const filters = outcomeBar(candidates, mode, period, generalFilters(sources));
+  return { mode, period, picked, filters };
 }
 function metric(name, value, sub, fn, tone = "") { return `<button class="metric" ${reg(fn)}><span>${name}</span><strong class="${tone}">${value}</strong><small>${sub}</small></button>`; }
 const panel = (title, text, body) => `<section class="panel"><h2>${title}</h2>${text ? `<p class="note aside">${text}</p>` : ""}${body}</section>`;
 function barRow(label, count, total, fn, sub = "", rowClass = "") { return `<button class="stage bar-row${rowClass ? " " + rowClass : ""}" ${reg(fn)}><span>${esc(label)}${sub ? `<small>${esc(sub)}</small>` : ""}</span><span class="track"><i style="width:${total ? 100 * count / total : 0}%"></i></span><span class="alignr"><b>${count}</b><small>${percent(count, total)}</small></span></button>`; }
 function missingSource(title, reason) { show(title, "Нет источника", `<p class="note">${esc(reason)}</p>`); }
 const SOURCE_ORDER = [["all", "Все заявки"], ["target", "Целевые"], ["qual", "Квалы"], ["success", "Успех"], ["fail", "Провал"]];
-function sourceTableData() {
-  const period = bounds();
-  const mode = "sources";
-  const sourcePool = cohort(deals, mode, period, { touch: state.touch });
-  const sources = [...new Set(sourcePool.map((deal) => deal.source))].sort((a, b) => a.localeCompare(b, "ru"));
-  const narrowed = cohort(deals, mode, period, { touch: state.touch, source: state.source === "*" ? "*" : state.source });
-  const { picked } = pickedDeals(narrowed, mode, period);
-  const groups = general(picked, mode, period, { ready: true });
-  const ranked = (state.source === "*" ? sources : [state.source]).map((source) => [source, general(groups.all, "sources", period, { source })]).sort((a, b) => b[1].all.length - a[1].all.length);
-  return { ranked, order: SOURCE_ORDER };
-}
-function sourceTableHtml() {
-  const { ranked, order } = sourceTableData();
-  const returnTo = () => openSourceTableDialog();
+function sourceTableHtml(records, period) {
+  const bySource = new Map();
+  for (const deal of records) {
+    if (!bySource.has(deal.source)) bySource.set(deal.source, []);
+    bySource.get(deal.source).push(deal);
+  }
+  if (!bySource.size) return empty("По выбранным условиям заявок нет.");
+  const ranked = [...bySource].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0], "ru"));
+  const order = SOURCE_ORDER;
+  const returnTo = () => openSourceTableDialog(records, period);
   const basis = (key) => key === "qual" ? "от целевых" : "от всех";
   const headers = order.map(([key, label]) => `<th>${label}${key === "all" ? "" : `<small>${basis(key)}</small>`}</th>`).join("");
-  const rows = ranked.map(([source, group]) => {
+  const rows = ranked.map(([source, sourceRows]) => {
+    const group = general(sourceRows, "sources", period, { ready: true });
     const cells = order.map(([key, label]) => {
       const count = group[key].length;
       const rate = key === "all" ? "" : percent(count, key === "qual" ? group.target.length : group.all.length);
@@ -444,39 +455,34 @@ function sourceTableHtml() {
   }).join("");
   return `<div class="tablewrap source-table"><table><thead><tr><th>Источник</th>${headers}</tr></thead><tbody>${rows}</tbody></table></div>`;
 }
-function openSourceTableDialog() {
+function openSourceTableDialog(records, period) {
   dialogActions.clear();
-  show("Результаты по источникам", "", sourceTableHtml());
+  show("Результаты по источникам", "", sourceTableHtml(records, period));
 }
 function generalFilters(sources) {
   return `${segment("mode", [["results", "Результаты"], ["created", "Источники"]])}${selectFilter("touch", "Касание", [["*", "Все заявки"], ["yes", "С касанием"], ["no", "Без касания"]])}${state.mode === "created" ? selectFilter("source", "Источник", [["*", "Все источники"], ...sources.map((source) => [source, source])]) : ""}`;
 }
 function generalReport() {
   if (!ready()) return uncovered();
-  const period = bounds();
-  const mode = modeOf();
-  const sourcePool = cohort(deals, mode, period, { touch: state.touch });
-  const sources = [...new Set(sourcePool.map((deal) => deal.source))].sort((a, b) => a.localeCompare(b, "ru"));
-  if (state.source !== "*" && !sources.includes(state.source)) state.source = "*";
-  const narrowed = cohort(deals, mode, period, { touch: state.touch, source: state.mode === "created" ? state.source : "*" });
-  const { picked, addedOpen } = pickedDeals(narrowed, mode, period);
-  if (state.outcomes.size === 0) return outcomeBar(narrowed, mode, period, generalFilters(sources)) + empty("Отметьте хотя бы один исход: успех, провал или в работе.");
+  const { period, mode, picked, filters } = crmSelection();
+  if (!state.outcomes.size) return filters + empty("Отметьте хотя бы один исход.");
   const groups = general(picked, mode, period, { ready: true });
   const order = SOURCE_ORDER;
   const den = { target: groups.all.length, qual: groups.target.length, success: groups.all.length, fail: groups.all.length };
   const suffix = { target: "от всех", qual: "от целевых", success: "от всех", fail: "от всех" };
-  let html = outcomeBar(narrowed, mode, period, generalFilters(sources));
-  const allCaption = state.mode === "created" ? "создано за период" : (addedOpen ? "на конец периода" : "завершено за период");
+  let html = filters;
+  const addedOpen = picked.some(deal => dealOutcome(deal, mode, period) === "open");
+  const allCaption = state.mode === "created" ? "создано за период" : (addedOpen ? "завершены за период или в работе на конец" : "завершено за период");
   html += `<div class="metrics">${order.map(([key, label], index) => metric(label, fmt(groups[key].length), key === "all" ? allCaption : percent(groups[key].length, den[key]) + " " + suffix[key], () => list(label, groups[key], ""), index === 3 ? "accent" : index === 4 ? "bad" : "")).join("")}</div>`;
   if (state.mode === "created") {
     const outside = qualOutsideTarget(groups, "sources", period);
-    html += panel("Результаты по источникам", "", sourceTableHtml());
+    html += panel("Результаты по источникам", "", sourceTableHtml(picked, period));
     const tails = [];
     if (groups.unknown.length) tails.push(`исход неизвестен ${fmt(groups.unknown.length)}`);
     if (outside.length) tails.push(`квалы без даты ${fmt(outside.length)}`);
     if (tails.length) html += `<p class="note">${tails.join(", ")}</p>`;
   } else {
-    const reasons = [...new Set(groups.fail.map((deal) => deal.reason))].map((reason) => [reason, groups.fail.filter((deal) => deal.reason === reason)]).sort((a, b) => b[1].length - a[1].length);
+    const reasons = [...new Set(groups.fail.map(failReason))].map((reason) => [reason, groups.fail.filter((deal) => failReason(deal) === reason)]).sort((a, b) => b[1].length - a[1].length);
     html += panel("Причины провалов", "", reasons.length ? `<div class="stack">${reasons.map(([reason, group]) => barRow(reason, group.length, groups.fail.length, () => list(reason, group, ""))).join("")}</div>` : empty("Провалов за период нет."));
     if (!addedOpen && state.outcomes.size === 3 && state.reasons.size === 0 && groups.success.length + groups.fail.length !== groups.all.length) html += `<p class="hintline">Ошибка расчёта: успех и провал не дают сумму закрытых сделок.</p>`;
   }
@@ -497,12 +503,9 @@ function qualityLine(group) {
   return panel("Качество данных", "", `<div class="stack">${items.map(([label, rows]) => barRow(label, rows.length, group.length, () => list(label, rows, ""))).join("")}</div>`);
 }
 function qualityReport() {
-  if (!periodCovered("results", bounds(), meta.coverage)) return uncovered();
-  const period = bounds();
-  const closed = cohort(deals, "results", period, {});
-  if (state.outcomes.size === 0) return outcomeBar(closed, "results", period) + empty("Отметьте хотя бы один исход: успех, провал или в работе.");
-  const { picked } = pickedDeals(closed, "results", period);
-  const group = picked;
+  if (!ready()) return uncovered();
+  const { period, picked: group, filters } = crmSelection();
+  if (!state.outcomes.size) return filters + empty("Отметьте хотя бы один исход.");
   const tasks = overdueTasks(group, tz);
   const stages = overdueStages(group, builtAt);
   const conversations = group.map(deal => Array.isArray(deal.messages)
@@ -526,24 +529,19 @@ function qualityReport() {
   for (const row of stages.overdue) { const list = byStage.get(row.stage) ?? []; list.push(row.deal); byStage.set(row.stage, list); }
   const quiet = [];
   if (stages.missing.length) quiet.push(`без сохранённого срока ${fmt(stages.missing.length)}`);
-  if (meta.digest?.complete && meta.digest.missing) quiet.push(`без даты ${fmt(meta.digest.missing)}`);
-  if (meta.digest?.complete && meta.digest.unavailable) quiet.push(`карточка недоступна ${fmt(meta.digest.unavailable)}`);
   if (chatReady && replies.pending) quiet.push(`серий без ответа ${fmt(replies.pending)}`);
-  const digest = meta.digest?.complete
-    ? `<p class="note">Сейчас просрочено: задачи ${fmt(meta.digest.tasks)}, этапы ${fmt(meta.digest.stages)}.</p>`
-    : `<p class="note">Сейчас просрочено в этот срез не вошло. Список открытых задач собран не полностью.</p>`;
-  return `${outcomeBar(closed, "results", period)}<div class="metrics">${cards.join("")}</div><div class="double">${groupPanel("Просрочки по задачам", byName, tasks.length, "taskname")}${groupPanel("Просрочки по этапам", byStage, stages.overdue.length)}</div>${quiet.length ? `<p class="note aside">${quiet.join(", ")}</p>` : ""}${digest}`;
+  return `${filters}<div class="metrics">${cards.join("")}</div><div class="double">${groupPanel("Просрочки по задачам", byName, tasks.length, "taskname")}${groupPanel("Просрочки по этапам", byStage, stages.overdue.length)}</div>${quiet.length ? `<p class="note aside">${quiet.join(", ")}</p>` : ""}`;
 }
 function groupPanel(title, map, total, rowClass = "") {
   const entries = [...map.entries()].sort((a, b) => b[1].length - a[1].length);
   return panel(title, "", entries.length ? `<div class="stack">${entries.map(([label, group]) => barRow(label, group.length, total, () => list(label, group, ""), "", rowClass)).join("")}</div>` : empty("Таких записей нет."));
 }
 function funnelReport(logistics) {
-  if (!periodCovered("results", bounds(), meta.coverage)) return uncovered();
   const period = bounds();
-  const closed = cohort(deals, "results", period, {});
-  const filtered = logistics ? closed : (state.outcomes.size === 0 ? [] : pickedDeals(closed, "results", period).picked);
-  if (!logistics && state.outcomes.size === 0) return outcomeBar(closed, "results", period) + empty("Отметьте хотя бы один исход: успех, провал или в работе.");
+  if (!periodCovered(logistics ? "results" : modeOf(), period, meta.coverage)) return uncovered();
+  const { picked: filtered, filters } = logistics
+    ? { picked: cohort(deals, "results", period, {}), filters: "" } : crmSelection();
+  if (!logistics && !state.outcomes.size) return filters + empty("Отметьте хотя бы один исход.");
   const stages = chain(logistics ? "logistics" : "effect", state.lane, new Set(meta.liveStages));
   const group = filtered.filter((deal) => deal.lane === state.lane);
   const report = funnel(group, stages);
@@ -552,7 +550,7 @@ function funnelReport(logistics) {
   const rest = `<div class="stack">${barRow("Не были ни на одном этапе цепочки", report.remainder.length, group.length, () => list("Вне цепочки", report.remainder, ""))}${barRow("История этапа неполная", report.incomplete.length, group.length, () => list("История неполная", report.incomplete, ""))}</div>`;
   const speed = logistics && stages.length ? medianHours(group, stages) : null;
   const speedPanel = speed ? panel("Время до цели", `От «${stages[0]}» до «${stages.at(-1)}».`, `<button class="item" ${reg(() => list("Полный путь", speed.ids.map((id) => byId.get(id)).filter(Boolean), ""))}><span>Медианное время<small>${fmt(speed.ids.length)} заявок с полным путём</small></span><strong>${speed.hours == null ? "—" : fmt(speed.hours) + " ч"}</strong></button>`) : "";
-  return `${logistics ? "" : outcomeBar(closed, "results", period)}<div class="filterbar">${segment("lane", [["off", "Офлайн"], ["on", "Онлайн"]])}<span class="periodlabel">По дате завершения</span></div>` +
+  return `${filters}<div class="filterbar">${segment("lane", [["off", "Офлайн"], ["on", "Онлайн"]])}${logistics ? '<span class="periodlabel">По дате завершения</span>' : ""}</div>` +
     panel("Цель · " + (report.goal || "в живой воронке не найдена"), "", stages.length ? `<div class="stack">${rowsHtml}</div>` : empty("В живой воронке нет этапов этой цепочки.")) +
     speedPanel +
     panel("Вне расчёта", "", rest) +
@@ -852,9 +850,12 @@ function kassaLine() {
   return "Продажи кассы за период среза недоступны для сверки.";
 }
 function review() {
+  const digest = meta.digest?.complete
+    ? `<p class="note">Сейчас просрочено: задачи ${fmt(meta.digest.tasks)}, этапы ${fmt(meta.digest.stages)}.</p>`
+    : `<p class="note">Сейчас просрочено в этот срез не вошло. Список открытых задач собран не полностью.</p>`;
   const blockers = meta.blockers?.length ? `<ul class="reasonlist">${meta.blockers.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>` : `<p class="note">Список расхождений среза пуст.</p>`;
   const fields = meta.fieldProblems?.length ? `<p class="note">${meta.fieldProblems.map((item) => esc(item)).join("<br>")}</p>` : "";
-  return panel("Статус сверки", meta.reopen?.note ?? "", blockers + fields) +
+  return panel("Статус сверки", meta.reopen?.note ?? "", blockers + fields + digest) +
     panel("Время ответа", "", meta.chat === "wazzup" ? `<p class="note aside">Сообщения Wazzup. Звонки не входят.</p>` : `<p class="note">${QUALITY_SOURCES.response.reason}</p>`) +
     panel("Касса", "", `<p class="note">${kassaLine()}</p>`) +
     `<p class="note">Период среза: ${esc(coveragePeriod.label)}. Закрыто ${fmt(coveragePeriod.closed)}, создано ${fmt(coveragePeriod.created)}. Расхождений с фильтром amo: ${fmt(coveragePeriod.discrepancies)}. Расхождений чекбокса «Целевой»: ${fmt(coveragePeriod.checkbox)}. Сдвоенных карточек: ${fmt(coveragePeriod.duplicates)}.</p>`;

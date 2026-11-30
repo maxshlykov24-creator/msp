@@ -412,14 +412,18 @@ export function restrictDeals(rows, openRows, mode, bounds, filters = {}) {
   const pool = rows.slice();
   if (selected.has("open")) {
     const ids = new Set(pool.map((deal) => deal.id));
-    for (const deal of openRows ?? []) if (!ids.has(deal.id)) pool.push(deal);
+    for (const deal of openRows ?? []) {
+      if (ids.has(deal.id)) continue;
+      ids.add(deal.id);
+      pool.push(deal);
+    }
   }
   return pool.filter((deal) => {
     const outcome = dealOutcome(deal, mode, bounds);
-    if (outcome === "unknown") return allOn && reasonSet.size === 0;
-    if (!selected.has(outcome)) return false;
-    if (outcome === "fail" && reasonSet.size > 0 && !reasonSet.has(failReason(deal))) return false;
-    return true;
+    if (outcome === "unknown" ? !allOn : !selected.has(outcome)) return false;
+    if (!reasonSet.size) return true;
+    const matches = outcome === "fail" && reasonSet.has(failReason(deal));
+    return filters.reasonMode === "exclude" ? !matches : matches;
   });
 }
 
@@ -439,14 +443,13 @@ export function general(deals, mode, bounds, filters = {}) {
   const groups = { all: rows, target: [], qual: [], success: [], fail: [], unknown: [] };
   const at = bounds.cut - 1;
   for (const deal of rows) {
-    const outcome = mode === "results" ? deal.result : outcomeAt(deal, at);
-    if (outcome === "Успех") groups.success.push(deal);
-    else if (outcome === "Провал") groups.fail.push(deal);
+    const outcome = dealOutcome(deal, mode, bounds);
+    if (outcome === "success") groups.success.push(deal);
+    else if (outcome === "fail") groups.fail.push(deal);
     else if (outcome === "unknown") groups.unknown.push(deal);
-    if (outcome === "Успех" || (deal.takenAt != null && deal.takenAt <= at)) groups.target.push(deal);
-    const spam = deal.result === "Провал" && deal.reason === SPAM &&
-      (mode === "results" || (deal.closed != null && deal.closed <= at));
-    if (outcome === "Успех" || (!spam && deal.qualAt != null && deal.qualAt <= at)) groups.qual.push(deal);
+    if (outcome === "success" || (deal.takenAt != null && deal.takenAt <= at)) groups.target.push(deal);
+    const spam = outcome === "fail" && deal.reason === SPAM && deal.closed != null && deal.closed <= at;
+    if (outcome === "success" || (!spam && deal.qualAt != null && deal.qualAt <= at)) groups.qual.push(deal);
   }
   return groups;
 }
