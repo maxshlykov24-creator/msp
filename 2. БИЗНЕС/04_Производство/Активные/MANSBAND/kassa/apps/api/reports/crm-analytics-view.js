@@ -431,7 +431,18 @@ function sourceTableData() {
 function sourceTableHtml() {
   const { ranked, order } = sourceTableData();
   const returnTo = () => openSourceTableDialog();
-  return `<div class="tablewrap source-table"><table><thead><tr><th>Источник</th>${order.map(([, label]) => `<th>${label}</th>`).join("")}</tr></thead><tbody>${ranked.map(([source, group]) => `<tr><td><button class="sourcename" ${reg(() => list(source, group.all, "", null, returnTo))}>${esc(source)}</button></td>${order.map(([key, label]) => `<td><button ${reg(() => list(source + " · " + label, group[key], "", null, returnTo))}><span class="source-label">${label}</span>${group[key].length}</button></td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+  const basis = (key) => key === "qual" ? "от целевых" : "от всех";
+  const headers = order.map(([key, label]) => `<th>${label}${key === "all" ? "" : `<small>${basis(key)}</small>`}</th>`).join("");
+  const rows = ranked.map(([source, group]) => {
+    const cells = order.map(([key, label]) => {
+      const count = group[key].length;
+      const rate = key === "all" ? "" : percent(count, key === "qual" ? group.target.length : group.all.length);
+      const description = rate ? `${fmt(count)} · ${rate} ${basis(key)}` : fmt(count);
+      return `<td><button aria-label="${esc(source + " · " + label + " · " + description)}" ${reg(() => list(source + " · " + label, group[key], "", null, returnTo))}><span class="source-label">${label}${rate ? ` <small>${basis(key)}</small>` : ""}</span><span class="source-figure">${fmt(count)}${rate ? `<small>${rate}</small>` : ""}</span></button></td>`;
+    }).join("");
+    return `<tr><td><button class="sourcename" ${reg(() => list(source, group.all, "", null, returnTo))}>${esc(source)}</button></td>${cells}</tr>`;
+  }).join("");
+  return `<div class="tablewrap source-table"><table><thead><tr><th>Источник</th>${headers}</tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 function openSourceTableDialog() {
   dialogActions.clear();
