@@ -95,7 +95,13 @@ def import_audience(data):
                 db.add(j)
             ctl=db.get(m.Control,'audience-import')
             if not ctl:ctl=m.Control(id='audience-import',data={});db.add(ctl)
-            ctl.data={'source_sha256':data['source_sha256'],'counts':counts,'at':m.now().isoformat()}
+            imported_at=m.now().isoformat()
+            key='mailing-audience/'+m.CAMPAIGN
+            entry=db.get(m.Control,key)
+            if not entry:
+                entry=m.Control(id=key,data={});db.add(entry)
+            entry.data={**entry.data,'created_at':entry.data.get('created_at') or (ctl.data or {}).get('at') or imported_at}
+            ctl.data={'source_sha256':data['source_sha256'],'counts':counts,'at':imported_at}
             db.commit();print(json.dumps(counts))
         finally:c.close()
 

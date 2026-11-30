@@ -4,7 +4,7 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 
 from fastapi import Depends, HTTPException, Query
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 
 from app import campaign as camp
 from app import message_templates as templates
@@ -28,11 +28,33 @@ def report_templates(db):
             control(db, 'mailing-meta/' + d.id).get('marketing')]
 
 
+def update_audience_lifecycle(db, observed):
+    """Close an audience when a scheduled observation first finds its queue exhausted."""
+    r = camp.Recipient
+    groups = db.execute(select(r.campaign, func.count().filter(~r.state.in_(camp.TERMINAL))).where(
+        r.test.is_(False), r.segment > 0, (r.campaign != camp.CAMPAIGN) | (r.segment <= 6)
+    ).group_by(r.campaign))
+    for campaign, pending in groups:
+        key = 'mailing-audience/' + campaign
+        entry = db.get(camp.Control, key)
+        before = entry.data if entry else {}
+        created = before.get('created_at')
+        if not created and campaign == camp.CAMPAIGN:
+            created = control(db, 'audience-import').get('at')
+        finished = None if pending else before.get('completed_at') or observed.isoformat()
+        data = {**before, 'created_at': created, 'completed_at': finished}
+        if data != before:
+            if entry is None:
+                db.add(camp.Control(id=key, data=data))
+            else:
+                entry.data = data
+
+
 def catalog(db):
     result = []
     ids = db.scalars(select(camp.Recipient.campaign).where(camp.Recipient.test.is_(False)).distinct())
     for key in sorted(ids):
-        meta = control(db, 'mailing-meta/' + key)
+        meta = {**control(db, 'mailing-meta/' + key), **control(db, 'mailing-audience/' + key)}
         current = key == camp.CAMPAIGN
         imported = control(db, 'audience-import').get('at') if current else None
         result.append(dict(key='audience/' + key, name=meta.get('name') or ('Новая коллекция · 11 ноября' if current else key),

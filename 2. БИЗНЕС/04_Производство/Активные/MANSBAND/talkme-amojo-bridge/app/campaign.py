@@ -753,7 +753,8 @@ def purchase_feed(body: PurchaseBatch):
             if purchase.id.startswith('kassa:') and purchase.id not in matched:
                 purchase.evidence={**purchase.evidence,'active':False,'invalidated_at':body.checked_at.isoformat()}
         if not row:row=Control(id='purchase-sync-verified',data={});db.add(row)
-        from app.mailing_analytics import purchase_documents
+        from app.mailing_analytics import purchase_documents, update_audience_lifecycle
+        update_audience_lifecycle(db, now())
         row.data={'at':body.checked_at.isoformat(),'source':'kassa','coverage':'observed_kassa_documents',
                   'result':result,'promo_documents':purchase_documents(body.records)};db.commit()
         return result

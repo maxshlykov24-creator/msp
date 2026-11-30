@@ -1,4 +1,4 @@
-import { and, desc, eq, gte, lte, sql } from "drizzle-orm";
+import { and, desc, eq, gte, lt, sql } from "drizzle-orm";
 import { db } from "../db/index.js";
 import { deals as dealsTable, expenses as expensesTable, products, shifts, ledger } from "../db/schema.js";
 import { countSuitsInLines, isTestDeal, isUnconductedAmoMirror, isSalesVisit, dealAccountingDay, cartLineTotal, settledItems } from "@kassa/shared";
@@ -53,7 +53,8 @@ export interface StatsSummary {
 }
 
 function phoneKey(value: string | undefined | null): string {
-  return (value ?? "").replace(/\D/g, "").slice(-10);
+  const digits = (value ?? "").replace(/\D/g, "").slice(-10);
+  return digits.length === 10 ? digits : "";
 }
 
 interface Bucket {
@@ -66,7 +67,7 @@ type SuitInfo = Map<string, { part: SuitPart; variation: string }>;
 
 function buildRow(
   bucket: Bucket,
-  rescuedPhones: Map<string, Set<string>>,
+  lastSaleByStore: Map<string, Map<string, number>>,
   suitInfo: SuitInfo
 ): StatsRow {
   const all = bucket.deals;
@@ -82,8 +83,9 @@ function buildRow(
   for (const s of slivDeals) {
     const key = phoneKey(s.clientPhone);
     if (!key) continue;
-    const stores = rescuedPhones.get(key);
-    if (stores && [...stores].some((store) => store !== s.store)) rescued += 1;
+    const stores = lastSaleByStore.get(key);
+    const visitAt = Date.parse(s.createdAt);
+    if (stores && [...stores].some(([store, at]) => store !== s.store && at > visitAt)) rescued += 1;
   }
 
   const denominator = visits.length - noSlivs - rescued;
@@ -93,7 +95,7 @@ function buildRow(
     (acc, d) =>
       acc +
       countSuitsInLines(
-        d.items.map((i) => ({
+        settledItems(d).map((i) => ({
           qty: Math.max(0, i.qty || 0),
           part: suitInfo.get(i.productId)?.part ?? null,
           variation: suitInfo.get(i.productId)?.variation ?? null,
@@ -159,14 +161,16 @@ export async function summary(
 
   // Телефоны успешных заявок по всей базе (не только период): слив мог быть
   // добит другим магазином позже границы периода.
-  const rescuedPhones = new Map<string, Set<string>>();
+  const lastSaleByStore = new Map<string, Map<string, number>>();
   for (const d of everything) {
     if (d.stage !== "Успех" || !isSalesVisit(d)) continue;
     const key = phoneKey(d.clientPhone);
     if (!key) continue;
-    const set = rescuedPhones.get(key) ?? new Set<string>();
-    set.add(d.store);
-    rescuedPhones.set(key, set);
+    const saleAt = Date.parse(d.completedAt ?? [...(d.history ?? [])].reverse().find(h => /→ Успех/.test(h.action))?.at ?? d.createdAt);
+    if (!Number.isFinite(saleAt)) continue;
+    const stores = lastSaleByStore.get(key) ?? new Map<string, number>();
+    stores.set(d.store, Math.max(stores.get(d.store) ?? -Infinity, saleAt));
+    lastSaleByStore.set(key, stores);
   }
 
   const byConsultant = new Map<string, Deal[]>();
@@ -182,19 +186,19 @@ export async function summary(
   );
 
   const consultants = [...byConsultant.entries()]
-    .map(([name, deals]) => buildRow({ name, deals }, rescuedPhones, suitInfo))
+    .map(([name, deals]) => buildRow({ name, deals }, lastSaleByStore, suitInfo))
     .sort((a, b) => b.revenue - a.revenue);
   const stores = [...byStore.entries()]
-    .map(([name, deals]) => buildRow({ name, deals }, rescuedPhones, suitInfo))
+    .map(([name, deals]) => buildRow({ name, deals }, lastSaleByStore, suitInfo))
     .sort((a, b) => b.revenue - a.revenue);
-  const totals = buildRow({ name: "Все", deals: all }, rescuedPhones, suitInfo);
+  const totals = buildRow({ name: "Все", deals: all }, lastSaleByStore, suitInfo);
 
   // Закуп и расходы Эдвина — не зона консультанта.
   const purchasing = ownOnly ? EMPTY_PURCHASING : await purchasingStats(all, period);
 
-  const channels = ["offline", "online"].map(funnel => buildRow({ name: funnel === "online" ? "Онлайн" : "Магазины", deals: all.filter(d => d.funnel === funnel) }, rescuedPhones, suitInfo));
+  const channels = ["offline", "online"].map(funnel => buildRow({ name: funnel === "online" ? "Онлайн" : "Магазины", deals: all.filter(d => d.funnel === funnel) }, lastSaleByStore, suitInfo));
   const names = [...new Set(all.filter(d => d.funnel === "online").map(d => d.callManager || "Не назначен"))];
-  const callManagers = names.map(name => buildRow({ name, deals: all.filter(d => d.funnel === "online" && (d.callManager || "Не назначен") === name) }, rescuedPhones, suitInfo));
+  const callManagers = names.map(name => buildRow({ name, deals: all.filter(d => d.funnel === "online" && (d.callManager || "Не назначен") === name) }, lastSaleByStore, suitInfo));
   return { from: period?.from, to: period?.to, totals, consultants, stores, purchasing, channels, callManagers };
 }
 
@@ -217,7 +221,7 @@ async function purchasingStats(
     const positions = d.kind === "refund" || d.kind === "exchange" ? d.items : settledItems(d);
     for (const item of positions) {
       if (!item.productId) continue;
-      const sign = d.kind === "refund" || item.isReturn ? -1 : 1;
+      const sign = d.kind === "refund" || item.isReturn || item.price < 0 ? -1 : 1;
       const group = categoryByMsId.get(item.productId)?.trim() || "Без группы";
       const g = groups.get(group) ?? { qty: 0, revenue: 0 };
       g.qty += sign * Math.max(0, item.qty || 0);
@@ -239,7 +243,7 @@ async function purchasingStats(
   // Расходы Эдвина за период (spent_at, суммы в копейках → рубли).
   const conditions = [
     period?.from ? gte(expensesTable.spentAt, new Date(`${period.from}T00:00:00+03:00`)) : undefined,
-    period?.to ? lte(expensesTable.spentAt, new Date(`${period.to}T23:59:59+03:00`)) : undefined,
+    period?.to ? lt(expensesTable.spentAt, new Date(Date.parse(`${period.to}T00:00:00+03:00`) + 86_400_000)) : undefined,
   ].filter((c): c is NonNullable<typeof c> => Boolean(c));
   const expenseRows = await db
     .select()
