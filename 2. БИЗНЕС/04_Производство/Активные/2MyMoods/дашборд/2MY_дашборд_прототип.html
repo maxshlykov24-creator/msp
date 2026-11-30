@@ -973,7 +973,7 @@
     <h3>Клиенты по истории покупок</h3>
     <div class="hint">Клиенты периода: покупка или учтённый возврат в выбранных фильтрах. При включённой галке «Не вычитать возвраты» — только покупки. Поиск и сортировка сохраняют этот состав. Покупки и LTV показаны за всю доступную историю. Итог относится ко всему найденному списку, а не только к открытой странице.</div>
     <div class="toolbar">
-      <input type="search" id="c-q" placeholder="Поиск по имени клиента" autocomplete="off">
+      <input type="search" id="c-q" placeholder="Поиск по имени или телефону" autocomplete="off">
       <select id="c-base">
         <option value="period">Клиенты периода</option>
         <option value="all">Вся база целиком</option>
@@ -1801,8 +1801,18 @@ function showClientReturnGaps(){
  showSheet('Клиенты · качество LTV','Возвраты, требующие проверки','<div class="sheet-count">'+num(rows.length)+' документов · '+money(sum(rows,r=>Number(r.sum)||0))+'. Суммы пока не вычтены из LTV. Проверь связь с продажей, состав товаров и дату оплаты. Список по всей истории, независимо от фильтров.</div><table class="sheet-table"><thead><tr><th>Возврат</th><th>Дата</th><th>Сумма</th><th>Причина</th><th>Связанные документы</th></tr></thead><tbody>'+body+'</tbody></table>');
 }
 function renderClients(cs){
- const q=(el('c-q').value||'').toLowerCase(),tier=el('c-tier').value,buys=el('c-buys').value,sil=el('c-sil').value;
- let rows=(el('c-base').value==='all'?clients.map(showClient):cs).filter(c=>(!q||c.name.toLowerCase().includes(q)||c.phone.includes(q))&&(!tier||c.tier===tier)&&(!buys||(buys==='1'?c.buys===1:c.buys>=+buys))&&(!sil||(c.silence!==null&&(sil==='l30'?c.silence<30:c.silence>+sil.slice(1)))));
+ const q=el('c-q').value.trim().toLowerCase(),tier=el('c-tier').value,buys=el('c-buys').value,sil=el('c-sil').value;
+ const phoneQuery=/^[+\d\s().\p{Dash}]+$/u.test(q)?q.replace(/\D/g,''):'';
+ const hasCountryPrefix=q.includes('+');
+ const nationalNumber=/^[78]\d{10}$/.test(phoneQuery)&&(!hasCountryPrefix||phoneQuery[0]==='7')?phoneQuery.slice(1):'';
+ const matchesSearch=c=>{
+   if(!q||c.name.toLowerCase().includes(q))return true;
+   if(!phoneQuery||!c.phone)return false;
+   const digits=c.phone.replace(/\D/g,'');
+   if(nationalNumber)return digits===nationalNumber||digits==='7'+nationalNumber;
+   return hasCountryPrefix?digits.startsWith(phoneQuery):digits.includes(phoneQuery);
+ };
+ let rows=(el('c-base').value==='all'?clients.map(showClient):cs).filter(c=>matchesSearch(c)&&(!tier||c.tier===tier)&&(!buys||(buys==='1'?c.buys===1:c.buys>=+buys))&&(!sil||(c.silence!==null&&(sil==='l30'?c.silence<30:c.silence>+sil.slice(1)))));
  const sort=el('c-sort').value;rows.sort((a,b)=>sort==='last'?b.last.localeCompare(a.last):sort==='silence'?(b.silence??-1)-(a.silence??-1):sort==='buys'?b.buys-a.buys:sort==='freq'?(b.freq??-1)-(a.freq??-1):b.ltv-a.ltv);
  el('c-count').textContent=num(rows.length)+' клиентов';
  const pages=Math.max(1,Math.ceil(rows.length/CLIENT_PAGE_SIZE));clientPage=Math.max(0,Math.min(clientPage,pages-1));
