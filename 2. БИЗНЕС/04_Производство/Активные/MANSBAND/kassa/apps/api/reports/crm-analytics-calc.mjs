@@ -146,7 +146,7 @@ export const DICTIONARY = [
   { id: "overdueTasks", name: "Просроченные задачи", period: "Задачи сделок, закрытых в периоде, включая уже выполненные.", source: "complete_till и updated_at выполненной задачи. Срок раньше 10:00 МСК считается с 10:00 этих суток, срок с 23:00 считается со следующих 10:00. Отдельного времени выполнения amo не отдаёт.", empty: "Нет задач — ноль. Не путать с открытыми задачами на сейчас." },
   { id: "overdueStages", name: "Просроченные этапы", period: "Закрытые в периоде, только сохранившийся срок.", source: "Поля STAGE_DATE_FIELDS и задачи. Поле 3279145 для прошлого этапа не используется.", empty: "Нет сохранённого срока — строка «срок не сохранился», не просрочка." },
   { id: "digest", name: "Сейчас просрочено", period: "Открытые сделки и задачи на момент среза.", source: "Те же правила, что ежедневная сводка моста, календарь Москвы.", empty: "Пропуски сводки показываются отдельно и не добиваются." },
-  { id: "response", name: "Среднее время ответа", period: "Сделки, закрытые в выбранном периоде.", source: "Сообщения Wazzup за 90 дней до начала недели и до среза: от первого входящего в серии до следующего исходящего. В среднее входят минуты с 10:00 до 23:00 МСК, каждый день. С 23:00 до 10:00 счёт стоит. Звонки и прочие каналы не входят.", empty: "Нет пары входящее и ответ: прочерк, не ноль. Неотвеченная серия в среднее не входит." },
+  { id: "response", name: "Среднее время ответа", period: "Сделки, закрытые в выбранном периоде.", source: "Сообщения Wazzup за 90 дней до начала недели и до среза: от первого входящего в серии до исходящего сообщения, отметки «Не требует ответа» или закрытия беседы. В среднее входят минуты с 10:00 до 23:00 МСК, каждый день. С 23:00 до 10:00 счёт стоит. Звонки и прочие каналы не входят.", empty: "Нет пары входящее и ответ: прочерк, не ноль. Неотвеченная серия в среднее не входит." },
 ];
 
 export function canonicalStage(name) {
@@ -403,6 +403,12 @@ export function failReason(deal) {
   return name || "Причина не указана";
 }
 
+/** У успешной и открытой сделки причины провала нет, даже если в карточке осталось значение. */
+export function reasonAt(deal, outcome, period) {
+  return outcome === "fail" && deal.result === "Провал" && deal.closed != null && deal.closed < period.cut
+    ? failReason(deal) : "Причина не указана";
+}
+
 /** Пустой набор причин значит «все». «В работе» добавляет сделки, открытые на конец периода, и снимается вместе с галочкой. */
 export function restrictDeals(rows, openRows, mode, bounds, filters = {}) {
   const selected = filters.outcomes instanceof Set ? filters.outcomes : new Set(filters.outcomes ?? ["success", "fail", "open"]);
@@ -422,7 +428,7 @@ export function restrictDeals(rows, openRows, mode, bounds, filters = {}) {
     const outcome = dealOutcome(deal, mode, bounds);
     if (outcome === "unknown" ? !allOn : !selected.has(outcome)) return false;
     if (!reasonSet.size) return true;
-    const matches = outcome === "fail" && reasonSet.has(failReason(deal));
+    const matches = reasonSet.has(reasonAt(deal, outcome, bounds));
     return filters.reasonMode === "exclude" ? !matches : matches;
   });
 }

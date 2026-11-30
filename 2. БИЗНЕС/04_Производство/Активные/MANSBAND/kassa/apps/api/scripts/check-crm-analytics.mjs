@@ -278,8 +278,8 @@ const closedRows = [won, lost, spam];
 assert.deepEqual(restrictDeals(closedRows, [stillOpen, closedLater], "results", bounds, {}).map((deal) => deal.id), [1, 2, 4, 31, 32]);
 assert.deepEqual(restrictDeals(closedRows, [stillOpen, closedLater], "results", bounds, { outcomes: ["success", "fail"] }).map((deal) => deal.id), [1, 2, 4]);
 assert.deepEqual(restrictDeals(closedRows, [stillOpen, closedLater], "results", bounds, { outcomes: ["fail", "open"] }).map((deal) => deal.id), [2, 4, 31, 32]);
-assert.deepEqual(restrictDeals(closedRows, [stillOpen], "results", bounds, { outcomes: ["success", "fail", "open"], reasons: ["Спам"] }).map((deal) => deal.id), [1, 4, 31]);
-assert.deepEqual(restrictDeals(closedRows, [stillOpen, closedLater], "results", bounds, { outcomes: ["success", "fail", "open"], reasons: ["Спам", "Дорого"] }).map((deal) => deal.id), [1, 4, 31, 32]);
+assert.deepEqual(restrictDeals(closedRows, [stillOpen], "results", bounds, { outcomes: ["success", "fail", "open"], reasons: ["Спам"] }).map((deal) => deal.id), [4]);
+assert.deepEqual(restrictDeals(closedRows, [stillOpen, closedLater], "results", bounds, { outcomes: ["success", "fail", "open"], reasons: ["Спам", "Дорого"] }).map((deal) => deal.id), [4]);
 assert.deepEqual(restrictDeals(closedRows, [stillOpen], "results", bounds, { outcomes: [] }).map((deal) => deal.id), []);
 assert.equal(general(restrictDeals(closedRows, [], "results", bounds, { reasons: ["Спам"] }), "results", bounds, { ready: true }).fail.length, 1);
 const sourceFail = deal({ id: 41, status: 143, created: monday, closed: monday + 86400_000, fields: [field(3134051, "Спам")] }, { history: [{ stage: "Провал", at: monday + 86400_000 }], historyComplete: true });
@@ -289,6 +289,23 @@ const sourceRows = cohort([sourceFail, sourceOpen, sourceWon], "sources", bounds
 assert.deepEqual(restrictDeals(sourceRows, [], "sources", bounds, { outcomes: ["fail"], reasons: ["Спам"] }).map((item) => item.id), [41]);
 assert.deepEqual(restrictDeals(sourceRows, [], "sources", bounds, { outcomes: ["open"] }).map((item) => item.id), [42]);
 assert.equal(general(restrictDeals(sourceRows, [], "sources", bounds, { outcomes: ["success", "open"] }), "sources", bounds, { ready: true }).success.length, 1);
+const blankLoss = { ...lost, id: 44, reason: null };
+const unknown = { ...sourceOpen, id: 45, historyComplete: false };
+const selectedReasons = [spam, lost, blankLoss, won];
+const applyReasons = (reasons, reasonMode) => restrictDeals(selectedReasons, [stillOpen, closedLater], "results", bounds, { reasons, reasonMode }).map(row => row.id);
+assert.deepEqual(applyReasons(["Спам"], "exclude"), [2, 44, 1, 31, 32]);
+assert.deepEqual(applyReasons(["Спам", "Не подошла цена"], "include"), [4, 2]);
+assert.deepEqual(applyReasons(["Спам", "Не подошла цена"], "exclude"), [44, 1, 31, 32]);
+assert.deepEqual(applyReasons([], "exclude"), applyReasons([], "include"));
+assert.deepEqual(restrictDeals([unknown], [], "sources", bounds, { reasons: ["Спам"], reasonMode: "exclude" }), [unknown]);
+assert.deepEqual(restrictDeals([unknown], [], "sources", bounds, { reasons: ["Спам"] }), []);
+assert.deepEqual(general([closedLater], "results", bounds, { ready: true }).success, []);
+const staleReason = { ...won, reason: "Спам" };
+assert.deepEqual(restrictDeals([staleReason], [], "results", bounds, { reasons: ["Спам"] }), []);
+assert.deepEqual(restrictDeals([staleReason], [], "results", bounds, { reasons: ["Спам"], reasonMode: "exclude" }), [staleReason]);
+assert.deepEqual(applyReasons(["Причина не указана"], "include"), [44, 1, 31, 32]);
+assert.deepEqual(applyReasons(["Причина не указана"], "exclude"), [4, 2]);
+assert.deepEqual(restrictDeals([unknown], [], "sources", bounds, { reasons: ["Причина не указана"] }), [unknown]);
 const paced = deal({ id: 25, status: 142, closed: monday + 5 * 3600000 }, {
   historyComplete: true,
   history: [{ stage: "Дано обещание", at: monday }, { stage: "Доставлен", at: monday + 5 * 3600000 }],

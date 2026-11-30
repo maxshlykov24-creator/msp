@@ -136,7 +136,7 @@ function replyRows(deal, cutoff = 60) {
   return `<h3 class="sectiontitle">Время ответа</h3>${rows}${waiting}`;
 }
 function openReplyList(title, audit, onlySlow = false) {
-  const records = onlySlow ? audit.slow : audit.all;
+  const records = onlySlow ? audit.slow : audit.rows.filter(row => row.mean != null).map(row => row.deal);
   const byId = new Map(audit.rows.map((row) => [row.deal.id, row]));
   list(title, records, "", (deal) => replyListMeta(byId.get(deal.id), audit.cutoff));
 }
@@ -152,7 +152,7 @@ function list(title, records, explain, timeOf, returnTo) {
       const timeHtml = timed ? `<b class="replytime${slow ? " slow" : ""}">${time.html}</b>` : "";
       return `<button class="item${timed ? " timed" : ""}${slow ? " slowreply" : ""}" ${reg(() => detail(deal, listBack), true)}><span><strong>${deal.id}</strong> · ${esc(deal.stage || deal.result || "Без этапа")}<small>${esc(dateFmt(deal.created) + " · " + (CHANNEL[deal.lane] ?? "") + " · " + deal.source)}</small></span>${timeHtml}</button>`;
     }).join("");
-    show(title, `${fmt(records.length)} записей`, navBack + (explain ? `<p class="note">${esc(explain)}</p>` : "") + (items ? `<div class="stack">${items}</div>` : empty("По выбранным условиям ничего не найдено.")) + (limit < records.length ? `<p class="actions"><button class="pill" ${reg(() => openList(limit + 60, scroll), true)}>Показать ещё</button></p>` : ""), scroll, returnTo ?? null);
+    show(title, `${fmt(records.length)} ${plural(records.length, "сделка", "сделки", "сделок")}`, navBack + (explain ? `<p class="note">${esc(explain)}</p>` : "") + (items ? `<div class="stack">${items}</div>` : empty("По выбранным условиям ничего не найдено.")) + (limit < records.length ? `<p class="actions"><button class="pill" ${reg(() => openList(limit + 60, scroll), true)}>Показать ещё</button></p>` : ""), scroll, returnTo ?? null);
   };
   openList();
 }
@@ -173,7 +173,7 @@ function detail(deal, back) {
   show("Заявка " + deal.id, deal.result ?? "В работе", backButton + `<p><a class="link" href="https://mansband.amocrm.ru/leads/detail/${deal.id}" target="_blank" rel="noreferrer">Открыть в amoCRM</a>${deal.kassaNumber ? ` · <a class="link" href="https://mansband-kassa.ru/#board/all/all/${deal.kassaNumber}" target="_blank" rel="noreferrer">Заявка кассы ${deal.kassaNumber}</a>` : ""}</p>` + props.map(([key, value]) => `<div class="dlgrow"><span>${esc(key)}</span><strong>${esc(value)}</strong></div>`).join("") + replyRows(deal, audit.cutoff) + `<h3 class="sectiontitle">История этапов</h3>${history ? `<ol class="timeline">${history}</ol>` : empty(deal.historyComplete ? "Смен этапа нет." : "История этапа неполная.")}` + (tasks ? `<h3>Задачи</h3>${tasks}` : ""), 0, typeof back === "function" ? back : null);
 }
 function methodology() {
-  show("Как читать статистику", "Правила расчёта", `<div class="stack"><section><h3>Результаты</h3><p class="note">Качество, общая статистика, эффективность и логистика берут сделки, закрытые в выбранный период. Успех и провал в сумме дают все закрытые. Возврат и обмен уже закрытый успех не уменьшают.</p></section><section><h3>Источники</h3><p class="note">Сделки группируются по дате создания. Успех и провал берутся из событий этапа на конец периода. Если история обрывается, заявка остаётся в общем числе и не попадает ни в успех, ни в провал.</p></section><section><h3>Целевые и квалы</h3><p class="note">Целевая: дата взятия в работу не позже границы или успех уже наступил. Квал: дата квалификации или успех. Провал «Спам» квалом не считается. Чекбокс «Целевой» число не меняет. Квал без даты взятия в работу в целевые не дописывается.</p></section><section><h3>Сроки</h3><p class="note">В просрочку периода входят только сроки, которые сохранились на карточке или в задаче. Срок задачи раньше 10:00 считается с 10:00. Срок с 23:00 считается со следующих 10:00. «Сейчас просрочено» считается отдельно и с закрытым периодом не складывается. Ответ Wazzup идёт с 10:00 до 23:00.</p></section></div>`);
+  show("Как читать статистику", "Правила расчёта", `<div class="stack"><section><h3>Результаты</h3><p class="note">В CRM в результаты входят сделки, закрытые за период. Галочка «В работе» добавляет открытые на конец периода. Выбранные условия действуют на общую статистику, качество и эффективность. Логистика считает закрытые сделки. Возврат и обмен уже закрытый успех не уменьшают.</p></section><section><h3>Источники</h3><p class="note">Сделки группируются по дате создания. Успех и провал берутся из событий этапа на конец периода. Если история обрывается, заявка остаётся в общем числе и не попадает ни в успех, ни в провал.</p></section><section><h3>Целевые и квалы</h3><p class="note">Целевая: дата взятия в работу не позже границы или успех уже наступил. Квал: дата квалификации или успех. Провал «Спам» квалом не считается. Чекбокс «Целевой» число не меняет. Квал без даты взятия в работу в целевые не дописывается.</p></section><section><h3>Сроки</h3><p class="note">В просрочку периода входят только сроки, которые сохранились на карточке или в задаче. Срок задачи раньше 10:00 считается с 10:00. Срок с 23:00 считается со следующих 10:00. «Сейчас просрочено» считается отдельно и с закрытым периодом не складывается. Время ответа считается ежедневно с 10:00 до 23:00 МСК. Отсчёт идёт с первого входящего сообщения в беседе до исходящего ответа, отметки «Не требует ответа» или закрытия беседы.</p></section></div>`);
 }
 const openButton = (target, cls, body) => `<button class="${cls}" data-page="${target}">${body}</button>`;
 function spark(values) {
@@ -353,7 +353,10 @@ document.addEventListener("keydown", (event) => {
 });
 function failReasonNames(rows, mode, period) {
   const counts = new Map();
-  for (const deal of rows) if (dealOutcome(deal, mode, period) === "fail") counts.set(failReason(deal), (counts.get(failReason(deal)) ?? 0) + 1);
+  for (const deal of rows) {
+    const name = reasonAt(deal, dealOutcome(deal, mode, period), period);
+    counts.set(name, (counts.get(name) ?? 0) + 1);
+  }
   return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "ru"));
 }
 function placeFilterMenu() {
@@ -399,7 +402,7 @@ function outcomeBar(rows, mode, period, leading = "") {
     render();
     document.querySelectorAll("#options-reasons .reason-item")[index]?.focus();
   }, count)).join("");
-  const empty = names.length === 0 ? `<p class="reason-empty">Провалов в этом периоде нет.</p>` : (visible.length ? "" : `<p class="reason-empty">Ничего не найдено</p>`);
+  const empty = names.length === 0 ? `<p class="reason-empty">Сделок по выбранным условиям нет.</p>` : (visible.length ? "" : `<p class="reason-empty">Ничего не найдено</p>`);
   const reset = picked.length ? `<button type="button" class="reason-reset" ${reg(() => {
     state.reasons.clear();
     render();
@@ -486,15 +489,15 @@ function generalReport() {
     html += panel("Причины провалов", "", reasons.length ? `<div class="stack">${reasons.map(([reason, group]) => barRow(reason, group.length, groups.fail.length, () => list(reason, group, ""))).join("")}</div>` : empty("Провалов за период нет."));
     if (!addedOpen && state.outcomes.size === 3 && state.reasons.size === 0 && groups.success.length + groups.fail.length !== groups.all.length) html += `<p class="hintline">Ошибка расчёта: успех и провал не дают сумму закрытых сделок.</p>`;
   }
-  return html + qualityLine(groups.all);
+  return html + qualityLine(groups.all, mode, period);
 }
-function qualityLine(group) {
+function qualityLine(group, mode, period) {
   const items = [
     ["Нет источника", group.filter((deal) => deal.source === "Не указан")],
     ["Конфликт двух источников", group.filter((deal) => deal.sourceConflict)],
     ["Конфликт чекбокса «Целевой»", checkboxDisagreements(group)],
     ["Нет типа клиента", group.filter((deal) => deal.pipelineId === 9601214 && deal.lane === "unknown" && !deal.laneConflict)],
-    ["Нет причины провала", group.filter((deal) => deal.result === "Провал" && deal.reason === "Причина не указана")],
+    ["Нет причины провала", group.filter((deal) => dealOutcome(deal, mode, period) === "fail" && failReason(deal) === "Причина не указана")],
     ["Этап без даты квалификации", group.filter((deal) => deal.historyComplete && deal.qualAt == null && deal.result !== "Успех" && deal.history.some((event) => isReportStage(event) && ["Встреча назначена", "Передан на сборку", "Сертификат оплачен"].includes(event.stage)))],
     ["Касание не определено", group.filter((deal) => deal.touch === "unknown")],
     ["Конфликт воронки и типа клиента", group.filter((deal) => deal.laneConflict)],
@@ -517,11 +520,13 @@ function qualityReport() {
   const missingChats = group.filter(deal => !Array.isArray(deal.messages)).length;
   const chatReady = meta.chat === "wazzup" && !missingChats;
   const chatGap = missingChats ? `Нет журнала Wazzup у сделок: ${fmt(missingChats)}` : QUALITY_SOURCES.response.reason;
+  const taskDeals = tasks.map(row => row.deal);
+  const stageDeals = stages.overdue.map(row => row.deal);
   const cards = [
-    metric("Среднее время ответа", chatReady ? (replies.mean == null ? "—" : fmt(replies.mean) + " мин") : "нет источника", chatReady ? (replies.count ? fmt(replies.count) + " " + plural(replies.count, "ответ", "ответа", "ответов") + " · 10–23" : "нет ответов") : chatGap, () => chatReady ? openReplyList("Ответы Wazzup", audit) : missingSource("Среднее время ответа", chatGap)),
+    metric("Среднее время ответа", chatReady ? (replies.mean == null ? "—" : fmt(replies.mean) + " мин") : "нет источника", chatReady ? (replies.count ? fmt(replies.count) + " " + plural(replies.count, "ответ", "ответа", "ответов") + " · 10–23 МСК" : "нет ответов") : chatGap, () => chatReady ? openReplyList("Ответы Wazzup", audit) : missingSource("Среднее время ответа", chatGap)),
     metric("Долгие ответы", chatReady ? fmt(audit.slow.length) : "—", chatReady ? (audit.slow.length ? `от ${fmt(Math.ceil(audit.cutoff))} мин или без ответа` : "все ответы короче порога") : chatGap, () => chatReady ? openReplyList("Долгие ответы", audit, true) : missingSource("Долгие ответы", chatGap), audit.slow.length ? "bad" : ""),
-    metric("Просроченные задачи", tasksReady ? fmt(tasks.length) : "—", tasksReady ? "задач" : "история недоступна", () => tasksReady ? list("Просроченные задачи", tasks.map((row) => row.deal), "") : missingSource("Просроченные задачи", "История задач неполная.")),
-    metric("Просроченные этапы", fmt(stages.overdue.length), "этапов", () => list("Просроченные этапы", stages.overdue.map((row) => row.deal), "")),
+    metric("Просроченные задачи", tasksReady ? fmt(tasks.length) : "—", tasksReady ? dealCount(taskDeals) : "история недоступна", () => tasksReady ? occurrenceList("Просроченные задачи", taskDeals, "задача", "задачи", "задач") : missingSource("Просроченные задачи", "История задач неполная.")),
+    metric("Просроченные этапы", fmt(stages.overdue.length), dealCount(stageDeals), () => occurrenceList("Просроченные этапы", stageDeals, "этап", "этапа", "этапов")),
   ];
   const byName = new Map();
   for (const row of tasks) { const list = byName.get(row.task.name) ?? []; list.push(row.deal); byName.set(row.task.name, list); }
@@ -532,9 +537,21 @@ function qualityReport() {
   if (chatReady && replies.pending) quiet.push(`серий без ответа ${fmt(replies.pending)}`);
   return `${filters}<div class="metrics">${cards.join("")}</div><div class="double">${groupPanel("Просрочки по задачам", byName, tasks.length, "taskname")}${groupPanel("Просрочки по этапам", byStage, stages.overdue.length)}</div>${quiet.length ? `<p class="note aside">${quiet.join(", ")}</p>` : ""}`;
 }
+function dealCount(rows) {
+  const n = new Set(rows.map(deal => deal.id)).size;
+  return fmt(n) + " " + plural(n, "сделка", "сделки", "сделок");
+}
+function occurrenceList(title, records, one, few, many) {
+  const counts = new Map();
+  for (const deal of records) counts.set(deal, (counts.get(deal) ?? 0) + 1);
+  list(title, [...counts.keys()], "", deal => {
+    const count = counts.get(deal);
+    return { html: fmt(count) + " " + plural(count, one, few, many) };
+  });
+}
 function groupPanel(title, map, total, rowClass = "") {
   const entries = [...map.entries()].sort((a, b) => b[1].length - a[1].length);
-  return panel(title, "", entries.length ? `<div class="stack">${entries.map(([label, group]) => barRow(label, group.length, total, () => list(label, group, ""), "", rowClass)).join("")}</div>` : empty("Таких записей нет."));
+  return panel(title, "", entries.length ? `<div class="stack">${entries.map(([label, group]) => barRow(label, group.length, total, () => occurrenceList(label, group, ...(rowClass === "taskname" ? ["задача", "задачи", "задач"] : ["этап", "этапа", "этапов"])), dealCount(group), rowClass)).join("")}</div>` : empty("Таких записей нет."));
 }
 function funnelReport(logistics) {
   const period = bounds();
@@ -560,7 +577,8 @@ function stageDetail(item, goal) {
   const missed = item.missed;
   const byReason = new Map();
   for (const deal of missed) {
-    const reason = deal.result === "Провал" ? (deal.reason || "Причина не указана") : "Успех без этого этапа";
+    const outcome = dealOutcome(deal, page === "log" ? "results" : modeOf(), bounds());
+    const reason = outcome === "fail" ? failReason(deal) : { success: "Успех без этого этапа", open: "В работе", unknown: "Исход неизвестен" }[outcome];
     byReason.set(reason, (byReason.get(reason) ?? 0) + 1);
   }
   const why = [...byReason.entries()].sort((a, b) => b[1] - a[1]).map(([name, count]) => `<li>${esc(name)} · ${count}</li>`).join("");
