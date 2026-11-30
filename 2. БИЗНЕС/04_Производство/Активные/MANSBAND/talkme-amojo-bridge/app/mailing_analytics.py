@@ -91,7 +91,7 @@ def catalog(db):
         result.append(dict(key='audience/' + key, name=meta.get('name') or ('Новая коллекция · 11 ноября' if current else key),
                            created=meta.get('created_at') or imported, finished=meta.get('completed_at'),
                            status='Завершена' if meta.get('completed_at') else
-                           ({'production':'Идёт', 'attention':'Нужна проверка','paused':'На паузе'}[camp.mode(db)]
+                           (camp.queue_condition(db)[2]
                             if current else 'Статус не указан')))
     for doc in report_templates(db):
         rule = doc.active or doc.draft or {}

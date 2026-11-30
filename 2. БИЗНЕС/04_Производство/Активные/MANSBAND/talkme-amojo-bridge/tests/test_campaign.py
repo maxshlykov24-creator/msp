@@ -19,7 +19,7 @@ def job(db):
 class Wz:
     def __init__(self,reply):self.reply=reply;self.posts=[]
     def get(self,url):return httpx.Response(200,json=[{'channelId':'one','transport':'tgapi','state':'active'},{'channelId':'two','transport':'max','state':'active'}],request=httpx.Request('GET','https://example.com'))
-    def post(self,url,json):
+    def post(self,url,json,**kwargs):
         self.posts.append(json)
         if isinstance(self.reply,Exception):raise self.reply
         return httpx.Response(*self.reply,request=httpx.Request('POST','https://example.com'))
@@ -211,6 +211,8 @@ def test_one_deal_attention_does_not_hold_the_queue(db):
     j=job(db);j.test=False;j.state='attention';j.reason='channel_not_active';db.commit()
     assert m.open_bundle(db) is None
     j.reason='provider_confirmation_missing';db.commit()
+    assert m.open_bundle(db) is None
+    j.reason='channel_transport_mismatch';db.commit()
     assert m.open_bundle(db)==j.id
 
 def test_old_channel_halt_is_not_an_account_stop(db):
@@ -299,3 +301,77 @@ def test_queue_buyers_excludes_invalidated_purchases(db,monkeypatch):
     db.add(m.Purchase(id='kassa:invalid',recipient_id=j.id,at=m.now(),amount_kopecks=500,refund_kopecks=0,linked=True,evidence={'active':False}));db.commit()
     monkeypatch.setattr(m,'get_session_factory',lambda:lambda:db)
     assert m.queue_status(state='buyers')['total']==0
+
+
+def test_unknown_photo_releases_queue_and_segment_without_resending(db, monkeypatch):
+    stamp = datetime(2026, 11, 30, 14, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(m, 'now', lambda: stamp)
+    old = job(db)
+    old.test, old.state, old.reason = False, 'attention', 'interrupted_or_unknown_send'
+    old.sent_at = stamp - timedelta(days=4)
+    photo = m.Part(recipient_id=old.id, position=0, kind='photo', state='unknown', crm_id='unknown-photo')
+    db.add_all([photo, m.Part(recipient_id=old.id, position=0, kind='text', state='sent',
+                              crm_id='known-text', message_id='known'),
+                m.Control(id='production', data={'enabled':True,'audit_complete':True,'source_sha256':'test','start_day':'2026-11-11'}),
+                m.Control(id='heartbeat', data={'at':stamp.isoformat()})])
+    next_job = m.Recipient(person='next', segment=2, test=False, state='queued',
+                           snapshot={'enriched':True,'routes':[{'transport':'max'}]})
+    db.add(next_job);db.commit()
+    m.reconcile(db)
+    assert m.active_segment(db) == 2 and m.open_bundle(db) is None
+    assert m.mode(db) == 'production'
+    prepared = []
+    monkeypatch.setattr(m, 'create_campaign_deal', lambda db,j,c: prepared.append(j.id))
+    monkeypatch.setattr(m, 'dispatch', lambda db,j,c,asset: None)
+    m.production_tick(db, object(), 'asset')
+    assert prepared == [next_job.id]
+    assert photo.state == 'unknown' and old.state == 'attention' and not photo.message_id
+    next_job.state = 'complete';db.commit()
+    assert m.queue_condition(db)[1] == 'only_review_remaining'
+
+@pytest.mark.parametrize('kind, final_state', [('text','attention'), ('photo','complete')])
+def test_missing_confirmation_releases_only_after_timeout_and_accepts_late_receipt(db, kind, final_state):
+    j=job(db);j.test=False;j.state='pending'
+    p=m.Part(recipient_id=j.id,position=0,kind=kind,state='pending',crm_id='correlation',message_id='receipt')
+    db.add(p);db.commit()
+    m.reconcile(db)
+    assert m.open_bundle(db)==j.id
+    p.at=m.now()-timedelta(minutes=6);db.commit()
+    m.reconcile(db)
+    assert j.reason=='provider_confirmation_missing' and m.open_bundle(db) is None
+    db.add(ReminderEvent(key='late',message_id='receipt',status='sent'));db.commit()
+    m.reconcile(db)
+    assert p.state=='sent' and j.state==final_state and m.open_bundle(db) is None
+    assert j.reason == ('late_text_confirmation' if kind=='text' else '')
+
+def test_worker_and_report_agree_on_stop_and_wait_between_windows(db,monkeypatch):
+    stamp = datetime(2026,11,30,13,0,tzinfo=timezone.utc)
+    monkeypatch.setattr(m,'now',lambda:stamp)
+    j=job(db);j.test=False;j.state='attention';j.reason='channel_transport_mismatch'
+    db.add(m.Control(id='production',data={'enabled':True,'audit_complete':True,'source_sha256':'ok'}))
+    db.commit()
+    assert m.open_bundle(db)==j.id and m.queue_condition(db)[:2]==('attention',j.reason)
+    j.state='queued';db.commit()
+    assert m.queue_condition(db)[1]=='worker_heartbeat_stale'
+    db.add(m.Control(id='heartbeat',data={'at':stamp.isoformat()}));db.commit()
+    assert m.queue_condition(db)==('production',None,'Ожидает окна отправки')
+    db.add(m.Control(id='campaign-halt',data={'reason':'CHANNEL_BLOCKED'}));db.commit()
+    assert m.queue_condition(db)[:2]==('attention','CHANNEL_BLOCKED')
+
+def test_two_recent_unknown_recipients_back_off_and_recover_without_reposts(db):
+    stamp=m.now()
+    for i in range(2):
+        j=m.Recipient(person=str(i),segment=1,test=False,state='attention',reason='network_result_unknown',snapshot={})
+        db.add(j);db.flush()
+        db.add(m.Part(recipient_id=j.id,position=0,kind='text',state='unknown',crm_id=str(i),at=stamp-timedelta(minutes=5*i)))
+    db.commit()
+    assert m.provider_retry_at(db,stamp)==stamp+timedelta(minutes=15)
+    assert m.provider_retry_at(db,stamp+timedelta(minutes=15)) is None
+
+@pytest.mark.parametrize('status,reason,blocks', [(400,'http_400',True),(503,'provider_result_unknown',False)])
+def test_provider_error_keeps_original_scope_across_ticks(db,status,reason,blocks):
+    j=job(db);j.test=False;db.commit()
+    c=Client((status,))
+    assert m.send_part(db,j,c,0,'text','asset')=='halt'
+    m.reconcile(db)
+    assert j.reason==reason and (m.open_bundle(db)==j.id)==blocks

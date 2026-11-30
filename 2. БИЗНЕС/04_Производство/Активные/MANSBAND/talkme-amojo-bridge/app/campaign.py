@@ -28,7 +28,14 @@ SHEET = 'https://docs.google.com/spreadsheets/d/1l9x4zC_AsiKZXcSRyraqfd36HHvepKZ
 OWNERS = {'Нина':14292162, 'Ангелина':14077886}
 ABSENT = {'CHANNEL_TGAPI_PHONE_NOT_OCCUPIED', 'CHANNEL_MAX_PHONE_NOT_OCCUPIED'}
 SUCCESS = {'sent','delivered','read'}
-PERSON_ATTENTION = ('ambiguous_crm_contacts','channel_not_active','photo_delay_exceeded','photo_next_day_forbidden')
+# These records stay visible for review. No new send is authorized for them.
+PERSON_ATTENTION = (
+    'ambiguous_crm_contacts', 'channel_not_active', 'photo_delay_exceeded', 'photo_next_day_forbidden',
+    'interrupted_or_unknown_send', 'network_result_unknown', 'provider_confirmation_missing',
+    'provider_result_unknown', 'late_text_confirmation', 'contact_phone_changed', 'campaign_stage_changed',
+)
+BUNDLE_STATES = ('prepared', 'pending', 'inflight', 'photo_ready', 'crm_inflight')
+PHOTO_TIMEOUT = httpx.Timeout(25, read=90)
 
 def account_halt(db):
     row=db.get(Control,'campaign-halt')
@@ -179,6 +186,8 @@ def notice(db, identity, body):
     db.commit()
 
 def stop(db,j,reason):
+    if j.state == 'attention' and j.reason == reason[:100]:
+        return
     j.state,j.reason='attention',reason[:100];db.commit()
     notice(db,f'contact-{j.id}-{reason}'[:100],f'MANSBAND · Рассылка от 11.11\nТребует проверки: {reason}\nОтправка контакту остановлена.\nДействие: проверить результат, не повторять вслепую.\nhttps://mansband.amocrm.ru/leads/detail/{j.lead_id}\n{now().astimezone(MSK):%d.%m %H:%M} МСК')
 
@@ -244,7 +253,11 @@ def reconcile(db):
     for p in db.scalars(select(Part).where(Part.state.in_(['inflight','pending','unknown']))):
         j=db.get(Recipient,p.recipient_id)
         if not p.message_id:
-            p.state='unknown';db.commit();stop(db,j,'interrupted_or_unknown_send');continue
+            if p.state == 'unknown' and j.state == 'attention':
+                continue
+            p.state = 'unknown'
+            stop(db, j, p.reason or 'interrupted_or_unknown_send')
+            continue
         events=list(db.scalars(select(ReminderEvent).where(ReminderEvent.message_id==p.message_id)))
         if any(e.status in SUCCESS for e in events):
             p.state='sent'
@@ -252,8 +265,13 @@ def reconcile(db):
                 j.sent_at=j.sent_at or p.at
                 if not db.get(Control,'confirmed-'+p.crm_id):
                     db.add(Control(id='confirmed-'+p.crm_id,data={'at':now().isoformat()}))
-                j.state='photo_ready'
-            else: j.state='complete'
+                if j.state == 'attention' and j.reason == 'provider_confirmation_missing':
+                    # The queue has been released. Record the receipt without reopening this bundle.
+                    j.reason = 'late_text_confirmation'
+                else:
+                    j.state = 'photo_ready'
+            else:
+                j.state, j.reason = 'complete', ''
             db.commit()
         elif any(e.status=='error' for e in events):
             if any(e.error_code in {'MESSAGES_IS_SPAM','CHANNEL_BLOCKED','CHANNEL_LIMIT_EXCEEDED'} for e in events):
@@ -263,6 +281,8 @@ def reconcile(db):
 
 def send_part(db,j,c,position,kind,asset):
     db.refresh(j)
+    if j.state == 'attention':
+        return 'halt'
     if j.replied_at or db.get(Control,'unsubscribe-'+j.person):
         j.state='reply_handoff';db.commit();return 'halt'
     other=db.scalar(select(Part).where(Part.recipient_id==j.id,Part.kind=='text',Part.position!=position,Part.state!='absent'))
@@ -297,7 +317,9 @@ def send_part(db,j,c,position,kind,asset):
     payload={'channelId':route['channelId'],'chatType':route['transport'],**route['recipient'],'clearUnanswered':False,'crmMessageId':p.crm_id}
     payload.update({'text':j.snapshot['text']} if kind=='text' else {'contentUri':asset})
     try:
-        r=c.wz.post('/message',json=payload)
+        # Allow time for Wazzup to fetch a photo before returning the receipt.
+        options = {'timeout': PHOTO_TIMEOUT} if kind == 'photo' else {}
+        r=c.wz.post('/message',json=payload,**options)
         try: data=r.json()
         except ValueError: data={}
         if not isinstance(data,dict):data={}
@@ -308,10 +330,13 @@ def send_part(db,j,c,position,kind,asset):
             p.state='absent';p.reason=code;j.state='prepared';db.commit();return 'absent'
         if code in {'MESSAGES_IS_SPAM','CHANNEL_BLOCKED','CHANNEL_LIMIT_EXCEEDED'} or r.status_code in (401,403,429):
             if not db.get(Control,'campaign-halt'):db.add(Control(id='campaign-halt',data={'reason':code or str(r.status_code),'at':now().isoformat()}))
-        p.state='unknown';p.reason=f'http_{r.status_code}';db.commit()
-        stop(db,j,code if re.fullmatch('[A-Z_]{1,90}',code) else p.reason)
+        p.state='unknown';p.reason=f'http_{r.status_code}'
+        if 500 <= r.status_code < 600:
+            stop(db, j, 'provider_result_unknown')
+        else:
+            stop(db,j,code if re.fullmatch('[A-Z_]{1,90}',code) else p.reason)
     except httpx.HTTPError:
-        p.state='unknown';db.commit();stop(db,j,'network_result_unknown')
+        p.state='unknown';p.reason='network_result_unknown';stop(db,j,p.reason)
     return 'halt'
 
 def dispatch(db,j,c,asset):
@@ -327,6 +352,7 @@ def dispatch(db,j,c,asset):
     if not in_campaign_window(local):return
     if j.state=='prepared' and not in_campaign_window(local,starting=True):return
     if not j.test and j.state=='prepared':
+        if provider_retry_at(db, local):return
         used,_=daily_usage(db,now())
         if used>=day_budget(db,j.segment,now()) and not db.scalar(select(Part.id).where(Part.recipient_id==j.id).limit(1)):return
     if db.get(Control,'unsubscribe-'+j.person) or j.replied_at:
@@ -572,8 +598,15 @@ def claim_identities(db,j,contact,routes):
         if not x:db.add(Identity(id=v,recipient_id=j.id))
     db.commit();return True
 
+def campaign_queue():
+    return select(Recipient).where(Recipient.campaign == CAMPAIGN, Recipient.test.is_(False),
+                                   Recipient.segment.between(1, 6))
+
 def active_segment(db):
-    return db.scalar(select(Recipient.segment).where(Recipient.test==False,~Recipient.state.in_(TERMINAL)).order_by(Recipient.segment).limit(1))
+    # An isolated recipient must not pin the segment after everyone else is processed.
+    eligible = (Recipient.state != 'attention') | Recipient.reason.notin_(PERSON_ATTENTION)
+    return db.scalar(campaign_queue().with_only_columns(Recipient.segment).where(
+        Recipient.state.notin_(TERMINAL), eligible).order_by(Recipient.segment).limit(1))
 
 def day_budget(db,segment,stamp):
     override=db.get(Control,'daily-plan-'+stamp.astimezone(MSK).date().isoformat())
@@ -588,12 +621,66 @@ def production_enabled(db):
     row=db.get(Control,'production')
     return bool(row and row.data.get('enabled') and row.data.get('audit_complete') and row.data.get('source_sha256'))
 
-def mode(db):return 'attention' if account_halt(db) else 'production' if production_enabled(db) else 'paused'
+def bundle_query():
+    holds_queue = (Recipient.state == 'attention') & Recipient.reason.notin_(PERSON_ATTENTION)
+    return campaign_queue().where(Recipient.state.in_(BUNDLE_STATES) | holds_queue)
 
 def open_bundle(db):
-    segment=active_segment(db)
-    if not segment:return None
-    return db.scalar(select(Recipient.id).where(Recipient.test==False,Recipient.segment==segment,Recipient.state.in_(['prepared','pending','inflight','photo_ready','crm_inflight','attention']),Recipient.reason.notin_(PERSON_ATTENTION)).limit(1))
+    return db.scalar(bundle_query().with_only_columns(Recipient.id).limit(1))
+
+def provider_retry_at(db, stamp):
+    # Two distinct uncertain deliveries in quick succession indicate a possible provider outage.
+    # Age out the pause automatically. Neither of the uncertain sends is retried.
+    window = timedelta(minutes=15)
+    attempts = db.execute(select(Part.recipient_id, Part.at).join(Recipient, Recipient.id == Part.recipient_id)
+        .where(Recipient.campaign == CAMPAIGN, Recipient.test.is_(False), Recipient.state == 'attention',
+               Recipient.reason.in_(('network_result_unknown', 'interrupted_or_unknown_send', 'provider_result_unknown', 'provider_confirmation_missing')),
+               Part.state.in_(('unknown', 'pending')), Part.at > stamp - 2 * window)
+        .order_by(Part.at.desc())).all()
+    if not attempts:
+        return None
+    last_id, last_at = attempts[0]
+    until = aware(last_at) + window
+    if until > stamp and any(rid != last_id and aware(at) >= aware(last_at) - window for rid, at in attempts):
+        return until
+    return None
+
+def queue_condition(db):
+    halt = account_halt(db)
+    if halt:
+        return 'attention', halt.data.get('reason'), 'Остановлена · ограничение аккаунта'
+    if not production_enabled(db):
+        return 'paused', None, 'На паузе'
+    current = db.scalar(bundle_query().order_by(case((Recipient.state == 'attention', 0), else_=1), Recipient.id).limit(1))
+    if current and current.state == 'attention':
+        return 'attention', current.reason, f'Остановлена · проверка записи №{current.id}'
+    heartbeat = db.get(Control, 'heartbeat')
+    if not heartbeat or now() - datetime.fromisoformat(heartbeat.data['at']) >= timedelta(minutes=3):
+        return 'attention', 'worker_heartbeat_stale', 'Нет связи с обработчиком'
+    local = now().astimezone(MSK)
+    if local.date() > date(2026, 12, 31):
+        return 'attention', 'offer_expired', 'Срок предложения завершён'
+    segment = active_segment(db)
+    if segment is None:
+        review = db.scalar(campaign_queue().with_only_columns(Recipient.id).where(Recipient.state == 'attention').limit(1))
+        if review:
+            return 'attention', 'only_review_remaining', 'Остались записи на проверке'
+        return 'production', None, 'Очередь обработана'
+    start_day = db.get(Control, 'production').data.get('start_day')
+    if (start_day and local.date().isoformat() < start_day) or not in_campaign_window(local):
+        return 'production', None, 'Ожидает окна отправки'
+    retry_at = provider_retry_at(db, local)
+    if retry_at:
+        return 'production', None, f'Пауза связи до {retry_at.astimezone(MSK):%H:%M} МСК'
+    if current and current.state in ('pending', 'inflight'):
+        return 'production', None, 'Ожидает подтверждения отправки'
+    used, _ = daily_usage(db, local)
+    if not current and used >= day_budget(db, segment, local):
+        return 'production', None, 'Достигнут дневной лимит'
+    return 'production', None, 'Работает по расписанию'
+
+def mode(db):
+    return queue_condition(db)[0]
 
 def daily_usage(db,stamp):
     start=datetime.combine(stamp.astimezone(MSK).date(),datetime.min.time(),MSK).astimezone(timezone.utc)
@@ -625,7 +712,7 @@ def channel_room(db,j,pos,kind):
 def queue_next(db,existing_only=False):
     segment=active_segment(db)
     if not segment:return None
-    jobs=list(db.scalars(select(Recipient).where(Recipient.test==False,Recipient.segment==segment,Recipient.state=='queued')))
+    jobs=list(db.scalars(campaign_queue().where(Recipient.segment==segment,Recipient.state=='queued')))
     # Do not send until the entire active segment's history/identities are checked.
     if any(not j.snapshot.get('enriched') for j in jobs):return None
     if existing_only:jobs=[j for j in jobs if j.snapshot.get('chat_history')=='existing']
@@ -634,7 +721,7 @@ def queue_next(db,existing_only=False):
 def enrich_one(db,c):
     segment=active_segment(db)
     if not segment:return
-    jobs=db.scalars(select(Recipient).where(Recipient.test==False,Recipient.segment==segment,Recipient.state=='queued').order_by(Recipient.id))
+    jobs=db.scalars(campaign_queue().where(Recipient.segment==segment,Recipient.state=='queued').order_by(Recipient.id))
     j=next((x for x in jobs if not x.snapshot.get('enriched')),None)
     if not j:return
     if not j.contact_id:
@@ -714,7 +801,7 @@ def production_tick(db,c,asset):
     if not in_campaign_window(local,starting=True):return
     # No parallel bundle: finish or reconcile the current one first.
     pending=open_bundle(db)
-    if pending:return
+    if pending or provider_retry_at(db, local):return
     first=db.get(Control,'segment-start-1')
     pilot_day=active_segment(db)==1 and (not first or first.data['day']==local.date().isoformat())
     j=queue_next(db,existing_only=pilot_day)
@@ -866,7 +953,7 @@ def queue_status(state: str='', page: int=1, segment: int=0, search: str=''):
             .where(Recipient.test==False,Recipient.segment.between(1,6)).group_by(Recipient.segment).order_by(Recipient.segment))
         for n,count,sent,done,attention,existing,checked in grouped:
             segments.append({'segment':n,'total':count,'sent':sent,'processed':done,'attention':attention,'existing':existing,'checked':checked})
-        ctl=db.get(Control,'production');halt=account_halt(db)
+        ctl=db.get(Control,'production');queue_mode,halt_reason,status=queue_condition(db)
         start=(ctl.data.get('start_day') if ctl else None)
         local=now().astimezone(MSK)
         day=max(local.date(),date.fromisoformat(start)) if start else local.date()
@@ -878,9 +965,9 @@ def queue_status(state: str='', page: int=1, segment: int=0, search: str=''):
                 if candidate+timedelta(hours=end-hour)>local:
                     next_window=candidate.isoformat();break
             if next_window:break
-        return {'mode':mode(db),'segment':current,'day_budget':day_budget(db,current,datetime.combine(day,datetime.min.time(),MSK)) if current else 0,'today_started':used,
+        return {'mode':queue_mode,'status':status,'segment':current,'day_budget':day_budget(db,current,datetime.combine(day,datetime.min.time(),MSK)) if current else 0,'today_started':used,
             'server_time':now().isoformat(),'start_day':start,'next_window':next_window,'offer_expired':local.date()>date(2026,12,31),
-            'halt_reason':halt.data.get('reason') if halt else None,'segments':segments,'total':total,'page_size':50,
+            'halt_reason':halt_reason,'segments':segments,'total':total,'page_size':50,
             'channel_usage':channels,'channel_budgets':CHANNEL_BUDGETS,'purchase_sync_fresh':purchase_sync_fresh(db),
             'purchase_coverage':'Касса: оплаченные проведённые документы МойСклад. Продажи вне кассы требуют сверки.',
             'items':[{'id':j.id,'name':j.snapshot.get('name') or '',
@@ -913,7 +1000,8 @@ def queue_command(body: QueueCommand):
         return {'mode':mode(db),'action':body.action}
 
 def resolve_ambiguous_one(db,c):
-    candidates=db.scalars(select(Recipient).where(Recipient.test==False,Recipient.segment==active_segment(db),Recipient.reason=='ambiguous_crm_contacts',Recipient.state=='attention').order_by(Recipient.id))
+    segment = active_segment(db) or 6
+    candidates=db.scalars(campaign_queue().where(Recipient.segment<=segment,Recipient.reason=='ambiguous_crm_contacts',Recipient.state=='attention').order_by(Recipient.segment,Recipient.id))
     j=next((x for x in candidates if not x.snapshot.get('ambiguity_reviewed')),None)
     if not j:return
     history=[]
@@ -942,7 +1030,7 @@ def refresh_history_day(db):
     identity=f'history-day-{segment}'
     ctl=db.get(Control,identity);today=now().astimezone(MSK).date().isoformat()
     if ctl and ctl.data.get('day')==today:return
-    for j in db.scalars(select(Recipient).where(Recipient.test==False,Recipient.segment==segment,Recipient.state=='queued',Recipient.contact_id>0)):
+    for j in db.scalars(campaign_queue().where(Recipient.segment==segment,Recipient.state=='queued',Recipient.contact_id>0)):
         stamp=j.snapshot.get('checked_at')
         checked=datetime.fromisoformat(stamp).astimezone(MSK).date().isoformat() if stamp else None
         if checked!=today:j.snapshot={**j.snapshot,'enriched':False}
