@@ -80,15 +80,14 @@ function upt(value: number | null): string {
 type PeriodPreset = "day" | "week" | "month" | "custom";
 
 function ymd(date: Date): string {
-  return date.toISOString().slice(0, 10);
+  return new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Moscow" }).format(date);
 }
 
 function presetRange(preset: PeriodPreset): { from: string; to: string } {
   const today = new Date();
   const to = ymd(today);
   if (preset === "day") return { from: to, to };
-  const from = new Date(today);
-  from.setDate(from.getDate() - (preset === "week" ? 6 : 29));
+  const from = new Date(today.getTime() - (preset === "week" ? 6 : 29) * 86400000);
   return { from: ymd(from), to };
 }
 
@@ -218,6 +217,8 @@ export function Dashboard() {
   // здесь убираем блок закупа и правим подпись (созвон 04.09).
   const ownOnly = user?.role === "consultant";
   const [summary, setSummary] = useState<StatsSummary>(EMPTY_SUMMARY);
+  const [loadError, setLoadError] = useState("");
+  const [retry, setRetry] = useState(0);
   const [loading, setLoading] = useState(!USE_MOCK);
   const [preset, setPreset] = useState<PeriodPreset>("week");
   const [range, setRange] = useState(() => presetRange("week"));
@@ -231,13 +232,14 @@ export function Dashboard() {
     if (USE_MOCK) return; // в демо-режиме статистика по мокам не считается — реальных заявок нет
     let alive = true;
     setLoading(true);
+    setLoadError("");
     api
       .getQuery<StatsSummary>("/stats/summary", { from: range.from, to: range.to })
       .then((res) => { if (alive) setSummary(res); })
-      .catch(() => {})
+      .catch(() => { if (alive) setLoadError("Не удалось загрузить статистику за выбранный период."); })
       .finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; };
-  }, [range.from, range.to]);
+  }, [range.from, range.to, retry]);
 
   const t = summary.totals ?? EMPTY_ROW;
   const p = summary.purchasing ?? EMPTY_SUMMARY.purchasing;
@@ -256,6 +258,9 @@ export function Dashboard() {
           <ChevronRight size={18} aria-hidden="true" />
         </a>
       )}
+      {user?.role === "admin" && <a href="#mailing-analytics" className="card mb-4 flex items-center justify-between gap-3 p-4 text-white hover:border-gold/50">
+        <strong>Аналитика рассылок</strong><ChevronRight size={18} aria-hidden="true" />
+      </a>}
       <Hint>
         {ownOnly ? "Только твои заявки. " : ""}
         Формулы сводки: средний чек = выручка / клиенты. Конверсия = успехи / (клиенты − не-сливы −
@@ -301,6 +306,9 @@ export function Dashboard() {
         />
       </div>
 
+      {loadError ? <div role="alert" className="card p-4">{loadError} <button className="underline" onClick={() => setRetry(n => n + 1)}>Повторить</button></div>
+        : loading ? <div role="status" className="card p-4">Загружаем показатели…</div>
+        : USE_MOCK ? <p role="status">Статистика доступна при подключении к кассе.</p> : <>
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 mb-6">
         <StatTile label="Выручка, ₽" value={moneyPlain(t.revenue)} tone="gold" />
         <StatTile label="Клиенты" value={String(t.clients)} tone="gray" sub={`успехов ${t.success}`} />
@@ -407,6 +415,7 @@ export function Dashboard() {
         </Card>
         )}
       </div>
+      </>}
     </div>
   );
 }

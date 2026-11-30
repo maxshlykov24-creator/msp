@@ -323,10 +323,12 @@ function qualityReport() {
   const stages = overdueStages(group, builtAt);
   const replies = responseSummary(group, tz);
   const audit = replyAudit(group, tz);
-  const chatReady = meta.chat === "wazzup";
+  const missingChats = group.filter(deal => !Array.isArray(deal.messages)).length;
+  const chatReady = meta.chat === "wazzup" && !missingChats;
+  const chatGap = missingChats ? `Нет журнала Wazzup у сделок: ${fmt(missingChats)}` : QUALITY_SOURCES.response.reason;
   const cards = [
-    metric("Среднее время ответа", chatReady ? (replies.mean == null ? "—" : fmt(replies.mean) + " мин") : "нет источника", chatReady ? (replies.count ? fmt(replies.count) + " " + plural(replies.count, "ответ", "ответа", "ответов") + " · 10–23" : "нет ответов") : "Wazzup не прочитан", () => chatReady ? openReplyList("Ответы Wazzup", audit) : missingSource("Среднее время ответа", QUALITY_SOURCES.response.reason)),
-    metric("Долгие ответы", chatReady ? fmt(audit.slow.length) : "—", chatReady ? (audit.slow.length ? `от ${fmt(Math.ceil(audit.cutoff))} мин или без ответа` : "все ответы короче порога") : "Wazzup не прочитан", () => chatReady ? openReplyList("Долгие ответы", audit, true) : missingSource("Долгие ответы", QUALITY_SOURCES.response.reason), audit.slow.length ? "bad" : ""),
+    metric("Среднее время ответа", chatReady ? (replies.mean == null ? "—" : fmt(replies.mean) + " мин") : "нет источника", chatReady ? (replies.count ? fmt(replies.count) + " " + plural(replies.count, "ответ", "ответа", "ответов") + " · 10–23" : "нет ответов") : chatGap, () => chatReady ? openReplyList("Ответы Wazzup", audit) : missingSource("Среднее время ответа", chatGap)),
+    metric("Долгие ответы", chatReady ? fmt(audit.slow.length) : "—", chatReady ? (audit.slow.length ? `от ${fmt(Math.ceil(audit.cutoff))} мин или без ответа` : "все ответы короче порога") : chatGap, () => chatReady ? openReplyList("Долгие ответы", audit, true) : missingSource("Долгие ответы", chatGap), audit.slow.length ? "bad" : ""),
     metric("Просроченные задачи", fmt(tasks.length), "задач", () => list("Просроченные задачи", tasks.map((row) => row.deal), "")),
     metric("Просроченные этапы", fmt(stages.overdue.length), "этапов", () => list("Просроченные этапы", stages.overdue.map((row) => row.deal), "")),
   ];
@@ -404,7 +406,7 @@ function queueReport() {
 function kassaLine() {
   const cases = meta.kassaCases ?? { onlyKassa: [], closedOpen: [], amoMissing: [] };
   if (meta.kassa === "checked") return "Продажи кассы за эту неделю сверены и в число CRM не добавлялись.";
-  if (meta.kassa === "mismatch") return `Касса расходится с amo: только в кассе ${fmt(cases.onlyKassa.length)}, без сделки amo ${fmt(cases.amoMissing.length)}, касса закрыта при открытой сделке ${fmt(cases.closedOpen.length)}.`;
+  if (meta.kassa === "mismatch") return `Касса расходится с amo: только в кассе ${fmt(cases.onlyKassa.length)}, сделка вне среза amo ${fmt(cases.amoMissing.length)}, касса закрыта при открытой сделке ${fmt(cases.closedOpen.length)}, при провале в amo ${cases.closedLost ? fmt(cases.closedLost.length) : "не проверено"}.`;
   return "Касса за эту неделю не прочитана. Продажа, которая есть только в кассе, в число CRM не добавляется и в этом срезе не выдумана.";
 }
 function review() {

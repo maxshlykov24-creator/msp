@@ -31,7 +31,7 @@ export function renderCrmAnalytics(
   const badge = snapshot.meta?.accepted ? "" : `<span class="demo">Сверка не закрыта</span>`;
   const html = files.shell
     .replace(`<span class="demo">Демоданные</span>`, badge)
-    .replace(/<script>[\s\S]*<\/script>/, `<script>\nwindow.SNAPSHOT=${json};\n${calc}\n${files.view}\n</script>`);
+    .replace(/<script>[\s\S]*<\/script>/, () => `<script>\nwindow.SNAPSHOT=${json};\n${calc}\n${files.view}\n</script>`);
   return { mode: snapshot.meta?.accepted ? "live" : "review", html };
 }
 

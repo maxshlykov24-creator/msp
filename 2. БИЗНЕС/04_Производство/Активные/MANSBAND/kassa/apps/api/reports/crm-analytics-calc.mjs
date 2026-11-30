@@ -88,7 +88,7 @@ export function reopenGate({ scanComplete, found, closedAtCleared }) {
 
 export function kassaStatus(readOk, cases) {
   if (!readOk) return "unavailable";
-  const empty = !cases.onlyKassa.length && !cases.closedOpen.length && !cases.amoMissing.length;
+  const empty = !cases.onlyKassa.length && !cases.closedOpen.length && !cases.amoMissing.length && !cases.closedLost?.length;
   return empty ? "checked" : "mismatch";
 }
 
@@ -270,7 +270,7 @@ export function normalizeLead(lead, users, extras = {}) {
   const technical = String(fieldValue(lead, 3134043) ?? "").trim();
   const reasonValue = fieldValue(lead, 3134051);
   const reason = result === "Провал" ? (String(reasonValue ?? "").trim() || "Причина не указана") : null;
-  const history = (extras.history ?? []).map((event) => ({ stage: canonicalStage(event.stage), at: event.at }))
+  const history = (extras.history ?? []).map((event) => ({ stage: canonicalStage(event.stage), at: event.at, ...(Number.isInteger(event.pipelineId) ? { pipelineId: event.pipelineId } : {}) }))
     .filter((event) => event.stage && Number.isFinite(event.at))
     .sort((a, b) => a.at - b.at);
   const checkbox = fieldValue(lead, 3796755);
@@ -605,6 +605,7 @@ export function kassaCases(crmDeals, sales, from, to) {
   const crm = new Map(crmDeals.map((deal) => [deal.id, deal]));
   const onlyKassa = [];
   const closedOpen = [];
+  const closedLost = [];
   const amoMissing = [];
   for (const sale of sales) {
     if (sale.isTest) continue;
@@ -616,9 +617,10 @@ export function kassaCases(crmDeals, sales, from, to) {
     }
     const deal = crm.get(sale.amoLeadId);
     if (!deal) amoMissing.push({ number: sale.number, leadId: sale.amoLeadId });
+    else if (deal.result === "Провал") closedLost.push({ number: sale.number, leadId: sale.amoLeadId });
     else if (deal.result == null) closedOpen.push({ number: sale.number, leadId: sale.amoLeadId });
   }
-  return { onlyKassa, closedOpen, amoMissing };
+  return { onlyKassa, closedOpen, closedLost, amoMissing };
 }
 
 function shiftDay(y, m, d) {

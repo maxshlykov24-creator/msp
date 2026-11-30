@@ -9,6 +9,7 @@ import { Certificates } from "./views/Certificates";
 import { EdwinQueue } from "./views/EdwinQueue";
 import { MishaQueue } from "./views/MishaQueue";
 import { Dashboard } from "./views/Dashboard";
+import { MailingAnalytics } from "./views/MailingAnalytics";
 import { CrmAnalytics } from "./views/CrmAnalytics";
 import { ShiftClose } from "./views/ShiftClose";
 import { ProductCheck } from "./views/ProductCheck";
@@ -81,6 +82,8 @@ function Screens({
       return <ShiftClose />;
     case "dashboard":
       return <Dashboard />;
+    case "mailing-analytics":
+      return <MailingAnalytics />;
     case "crm-analytics":
       return <CrmAnalytics />;
     case "products":
@@ -114,6 +117,7 @@ const ROUTES: Route[] = [
   "shift",
   "dashboard",
   "crm-analytics",
+  "mailing-analytics",
   "products",
   "suits",
   "suit-front-review",

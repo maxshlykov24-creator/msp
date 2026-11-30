@@ -77,6 +77,8 @@ class Trigger(BaseModel):
 class Rule(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal["text", "certificate"] = "text"
+    purpose: Literal["service", "marketing"] = "service"
+    marketing_finished: bool = False
     certificate_pdf: dict = Field(default_factory=dict)
     name: str = Field(min_length=1, max_length=150)
     enabled: bool = False
@@ -1573,6 +1575,18 @@ def publish(id:str,body:Publish,db=Depends(session),c=Depends(client)):
             db.merge(Operation(id=stage_floor_key(d),digest=digest(floors),state="active",
                                result={"version":d.version,"pipelines":floors}))
         d.active=dict(d.draft);d.published_at=publication;d.published_version=d.version;d.checked=""
+        if d.kind == "rule" and (d.active.get("purpose") == "marketing" or d.id == FRIDAY_ID):
+            from app.campaign import Control
+            key = "mailing-meta/" + d.id
+            meta = db.get(Control, key)
+            if meta is None:
+                meta = Control(id=key, data={})
+                db.add(meta)
+            first = db.scalar(select(History.at).where(History.doc_id == d.id).order_by(History.at).limit(1))
+            meta.data = {**meta.data, "marketing": True, "name": d.active.get("name") or d.id,
+                         "created_at": meta.data.get("created_at") or aware(first or publication).isoformat(),
+                         "completed_at": (meta.data.get("completed_at") or publication.isoformat())
+                         if not d.active.get("enabled") and d.active.get("marketing_finished") else None}
         audit(db,d,body.actor,"published",{"document":d.active,**result})
         if d.kind in ("rule","routing") and not preserve_jobs:
             for j in db.scalars(select(Job).where(Job.state.in_(["ready","blocked","cancelled","expired","failed"] if d.kind=="rule" else ["ready","blocked"]))):

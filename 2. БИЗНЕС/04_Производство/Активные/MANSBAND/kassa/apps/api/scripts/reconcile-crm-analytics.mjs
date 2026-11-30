@@ -531,6 +531,24 @@ const remoteIds = new Set(remoteClosed.filter((lead) => !(lead._embedded?.tags ?
 for (const id of remoteIds) if (!results.all.some((deal) => deal.id === id)) disagreements.push({ id, kind: "нет в формуле" });
 for (const deal of results.all) if (!remoteIds.has(deal.id)) disagreements.push({ id: deal.id, kind: "нет в фильтре amo" });
 
+// Compare both cohorts and the raw CRM outcomes/reasons against their displayed rows.
+const nonTest = lead => !lead.is_deleted && REPORT_PIPELINES.includes(lead.pipeline_id) &&
+  !(lead._embedded?.tags ?? []).some(tag => String(tag.name ?? "").trim().toUpperCase() === "ТЕСТ НЕ ОТПРАВЛЯТЬ");
+const remoteCreated = new Set(createdFetch.rows.filter(lead => nonTest(lead) && lead.created_at * 1000 >= week.from &&
+  lead.created_at * 1000 < week.to).map(lead => lead.id));
+const createdIds = new Set(sources.all.map(deal => deal.id));
+for (const id of remoteCreated) if (!createdIds.has(id)) disagreements.push({ id, kind: "созданная сделка вне отчёта" });
+for (const id of createdIds) if (!remoteCreated.has(id)) disagreements.push({ id, kind: "создание вне фильтра amo" });
+const sourceById = new Map(remoteClosed.map(lead => [lead.id, lead]));
+for (const deal of results.all) {
+  const raw = sourceById.get(deal.id);
+  if (!raw) continue;
+  if ((raw.status_id === WON) !== (deal.result === "Успех")) disagreements.push({ id: deal.id, kind: "исход" });
+  const reason = raw.custom_fields_values?.find(f => f.field_id === 3134051)?.values?.[0]?.value;
+  if (raw.status_id === LOST && deal.reason !== (String(reason ?? "").trim() || "Причина не указана"))
+    disagreements.push({ id: deal.id, kind: "причина провала" });
+}
+
 const checkbox = checkboxDisagreements(deals.filter((deal) => deal.closed != null && deal.closed >= week.from && deal.closed < week.to));
 const reopenScan = await pages("/events", "events", {
   "filter[entity]": "lead", "filter[type]": "lead_status_changed",

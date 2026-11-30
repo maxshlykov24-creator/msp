@@ -750,7 +750,9 @@ def purchase_feed(body: PurchaseBatch):
         result=ingest_purchases(db,body.records)
         row=db.get(Control,'purchase-sync-verified')
         if not row:row=Control(id='purchase-sync-verified',data={});db.add(row)
-        row.data={'at':body.checked_at.isoformat(),'source':'kassa','coverage':'observed_kassa_documents','result':result};db.commit()
+        from app.mailing_analytics import purchase_documents
+        row.data={'at':body.checked_at.isoformat(),'source':'kassa','coverage':'observed_kassa_documents',
+                  'result':result,'promo_documents':purchase_documents(body.records)};db.commit()
         return result
 
 def ingest_purchases(db,records):

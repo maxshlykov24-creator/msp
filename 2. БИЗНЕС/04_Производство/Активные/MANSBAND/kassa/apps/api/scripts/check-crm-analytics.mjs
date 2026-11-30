@@ -339,6 +339,9 @@ const sales = [
 ];
 const cases = kassaCases([won], sales, bounds.from, bounds.to);
 assert.deepEqual(cases.onlyKassa, [1]);
+const lostSale = kassaCases([{ id: 1, result: "Провал" }], [sales[1]], bounds.from, bounds.to);
+assert.equal(kassaStatus(true, lostSale), "mismatch");
+assert.deepEqual(lostSale.closedLost, [{ number: 2, leadId: 1 }]);
 assert.deepEqual(cases.amoMissing, [{ number: 3, leadId: 99 }]);
 assert.equal(cases.closedOpen.length, 0);
 assert.equal(periodCovered("results", bounds, { complete: true, closedFrom: bounds.from, closedTo: bounds.to }), true);

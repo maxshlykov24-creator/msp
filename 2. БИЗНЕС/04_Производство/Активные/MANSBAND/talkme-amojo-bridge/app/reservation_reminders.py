@@ -550,6 +550,7 @@ from app.message_templates import router as template_router, webhook_router as t
 app.include_router(template_router)
 app.include_router(template_webhook_router)
 from app.campaign import router as campaign_router
+from app import mailing_analytics
 app.include_router(campaign_router)
 
 
@@ -633,6 +634,11 @@ async def webhook(secret: str, request: Request):
         record_messages(db, body)
         from app.campaign import record_messages as campaign_messages
         campaign_messages(db, body)
+        try:
+            mailing_analytics.record_promo_replies(db, body)
+        except Exception as exc:
+            db.rollback()
+            log.error("Mailing analytics observation failed: %s", type(exc).__name__)
     except Exception as exc:
         db.rollback()
         log.error("Reminder event persistence failed: %s", type(exc).__name__)

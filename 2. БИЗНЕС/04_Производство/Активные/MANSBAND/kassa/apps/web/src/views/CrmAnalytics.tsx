@@ -84,6 +84,7 @@ export function CrmAnalytics() {
   return <section className="analytics-screen">
     <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-sm">
       <a href="#dashboard" className="text-mute-soft underline underline-offset-4">К статистике кассы</a>
+      {admin && <a href="#mailing-analytics" className="text-mute-soft underline">Рассылки</a>}
       {admin && date && (
         <DatePicker
           {...date}
@@ -92,7 +93,7 @@ export function CrmAnalytics() {
           onChange={(value) => iframe.current?.contentWindow?.postMessage({ type: "kassa-report-set-date", value }, "*")}
         />
       )}
-      {admin && <span className="rounded-full border border-ink-600 px-3 py-1 text-mute-soft">{mode === "live" ? "Боевой срез" : mode === "review" ? "Сверка не закрыта" : "Прототип · демоданные"}</span>}
+      {admin && html && <span className="rounded-full border border-ink-600 px-3 py-1 text-mute-soft">{mode === "live" ? "Боевой срез" : mode === "review" ? "Сверка не закрыта" : "Прототип · демоданные"}</span>}
     </div>
     {!admin ? <p role="status">Эта страница доступна только администраторам.</p>
       : error ? <div role="alert" className="card p-4">{error} <button className="ml-2 underline" onClick={() => setAttempt((n) => n + 1)}>Повторить</button></div>
