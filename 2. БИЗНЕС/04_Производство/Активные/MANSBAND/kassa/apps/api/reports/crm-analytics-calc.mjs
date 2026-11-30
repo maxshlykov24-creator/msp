@@ -494,6 +494,10 @@ export function overdueTasks(rows, timeZone = "Europe/Moscow") {
   return records.filter((record) => record.overdue);
 }
 
+export function isReportStage(event) {
+  return event.pipelineId == null || REPORT_PIPELINES.includes(event.pipelineId);
+}
+
 export function overdueStages(rows, nowMs) {
   const overdue = [];
   const missing = [];
@@ -504,7 +508,7 @@ export function overdueStages(rows, nowMs) {
     }
     for (let index = 0; index < deal.history.length; index += 1) {
       const event = deal.history[index];
-      if (event.stage === "Успех" || event.stage === "Провал") continue;
+      if (!isReportStage(event) || event.stage === "Успех" || event.stage === "Провал") continue;
       const until = deal.history[index + 1]?.at ?? deal.closed ?? nowMs;
       const due = deal.stageDues?.[event.stage] ?? null;
       if (!due || due.fieldId === 3279145) {
@@ -546,7 +550,7 @@ export function digestOverdue(deals, nowMs) {
 export function funnel(rows, stages) {
   const goal = stages.at(-1) ?? "";
   const known = new Set(stages);
-  const inChain = (event) => (event.pipelineId == null || REPORT_PIPELINES.includes(event.pipelineId)) && known.has(event.stage);
+  const inChain = (event) => isReportStage(event) && known.has(event.stage);
   const analysis = stages.map((stage) => {
     const visited = rows.filter((deal) => deal.historyComplete && deal.history.some((event) => inChain(event) && event.stage === stage));
     const hit = visited.filter((deal) => {
@@ -733,8 +737,8 @@ export function medianHours(rows, stages) {
   const samples = [];
   for (const deal of rows) {
     if (!deal.historyComplete) continue;
-    const from = deal.history.find((event) => event.stage === start);
-    const to = from && deal.history.find((event) => event.stage === goal && event.at >= from.at);
+    const from = deal.history.find((event) => isReportStage(event) && event.stage === start);
+    const to = from && deal.history.find((event) => isReportStage(event) && event.stage === goal && event.at >= from.at);
     if (from && to) samples.push({ id: deal.id, hours: (to.at - from.at) / 3600000 });
   }
   samples.sort((a, b) => a.hours - b.hours);

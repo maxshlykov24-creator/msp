@@ -242,17 +242,17 @@ class Autoru:
         rooms = data.get("rooms") or []
         return rooms[0] if rooms else {}
 
-    async def messages(self, room_id: str, count: int = 50) -> list[dict]:
+    async def messages(self, room_id: str, count: int = 50, *, latest: bool = False) -> list[dict]:
         if self._use_cabinet():
             data = await self._cabinet(
                 "chat/chatMessages",
-                {"room_id": room_id, "count": count, "asc": True},
+                {"room_id": room_id, "count": count, "asc": not latest},
             )
             return list(data.get("messages") or [])
         data = await self._call(
             "GET",
             "/chat/message",
-            params={"room_id": room_id, "count": count, "asc": "true"},
+            params={"room_id": room_id, "count": count, "asc": "false" if latest else "true"},
         )
         return list(data.get("messages") or [])
 
@@ -279,7 +279,7 @@ class Autoru:
 
     async def own_offers(self, force: bool = False) -> dict[str, dict]:
         now = time.time()
-        if self._own and not force and now - self._own_at < OFFER_TTL:
+        if self._own_at and not force and now - self._own_at < OFFER_TTL:
             return self._own
         out: dict[str, dict] = {}
         page = 1
@@ -289,7 +289,12 @@ class Autoru:
                 "/user/offers/cars",
                 params={"status": "ACTIVE", "page_size": 50, "page": page},
             )
-            for offer in data.get("offers") or []:
+            if not isinstance(data, dict) or not isinstance(data.get("pagination"), dict):
+                raise AutoruError("GET /user/offers/cars: отсутствует пагинация")
+            offers = data.get("offers", [])
+            if not isinstance(offers, list) or (not offers and data["pagination"].get("total_offers_count") != 0):
+                raise AutoruError("GET /user/offers/cars: неполный список объявлений")
+            for offer in offers:
                 item = listing_from_offer(offer)
                 item["checked_at"] = now
                 if item.get("item_id"):

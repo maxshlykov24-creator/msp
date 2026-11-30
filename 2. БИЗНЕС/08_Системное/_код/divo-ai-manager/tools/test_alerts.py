@@ -4344,3 +4344,98 @@ def test_nov17_failed_delivery_keeps_clarification():
                 else:raise AssertionError('expected delivery failure')
             assert store.load_doc(cid)['crm'].get('clarification_pending')
     asyncio.run(run())
+
+
+def test_autoru_empty_catalog_cache():
+    import asyncio
+    from unittest.mock import AsyncMock, patch
+    from bot.autoru import Autoru, AutoruError, OFFER_TTL
+
+    async def run():
+        api = Autoru()
+        try:
+            empty = {"pagination": {"total_offers_count": 0, "total_page_count": 0}}
+            with patch.object(api, "_call", AsyncMock(return_value=empty)) as get:
+                with patch("bot.autoru.time.time", return_value=1000):
+                    assert await api.own_offers() == {}
+                    assert await api.own_offers() == {}
+                    assert get.await_count == 1
+                with patch("bot.autoru.time.time", return_value=1000 + OFFER_TTL):
+                    get.return_value = {"raw": "invalid response"}
+                    try:
+                        await api.own_offers()
+                    except AutoruError:
+                        pass
+                    else:
+                        raise AssertionError("malformed catalog treated as empty")
+                    get.return_value = {"offers": [{"id": "123"}], "pagination": {"total_page_count": 1}}
+                    assert "123" in await api.own_offers()
+        finally:
+            await api.close()
+    asyncio.run(run())
+
+
+def test_autoru_known_chat_after_delisting():
+    import asyncio
+    import httpx
+    from unittest.mock import AsyncMock, Mock, patch
+    from tools.rehearse import Sandbox
+    from bot import autoru_loop as ar, crm, store
+
+    def room(cid, oid, mid, when):
+        return {"room_type": "ROOM_TYPE_OFFER", "id": cid, "me": "seller",
+                "subject": {"offer": {"source": {"id": oid}}},
+                "last_message": {"id": mid, "created": when, "author": "buyer",
+                                 "payload": {"content_type": "TEXT_PLAIN", "value": "Вопрос по машине"}}}
+
+    async def run():
+        known = room("known", "123-a", "previously-skipped", 100)
+        wrong = room("wrong", "456-b", "foreign", 101)
+        new = room("new", "789-c", "unverified", 101)
+        rooms = [known, wrong, new]
+        with Sandbox(), patch.object(crm, "capture_if_urgent", AsyncMock(return_value="")):
+            for row in (known, wrong):
+                cid = row["id"]
+                store.save_doc("ar:" + cid, {"autoru": {"chat_id": cid, "item_id": "123-a", "vin": "known-vin"}})
+            ar.save_state({"cursor": {"known": 100}, "cursor_ids": {"known": ["older-second"]},
+                           "allow": ["known", "wrong"], "foreign": ["123-a"]})
+            api = Mock(rooms=AsyncMock(return_value=rooms), own_offers=AsyncMock(return_value={}),
+                       messages=AsyncMock(return_value=[known["last_message"]]))
+            schedule = Mock()
+            channel = Mock(notify_owner=AsyncMock())
+            pending = {}
+            await ar.poll_once(api, channel, schedule, pending)
+            assert not pending and not schedule.called
+            assert ar.load_state()["cursor"] == {"known": 100}
+            known["last_message"] = room("known", "123-a", "fresh", 102)["last_message"]
+            api.messages.return_value = [known["last_message"]]
+            api.own_offers.side_effect = httpx.ReadTimeout("offline")
+            await ar.poll_once(api, channel, schedule, pending)
+            assert pending == {"ar:known": ["Вопрос по машине"]}
+            assert ar.load_state()["cursor"] == {"known": 102}
+            doc = store.load_doc("ar:known")
+            assert doc["autoru"]["vin"] == "known-vin" and not doc["autoru"]["checked_at"]
+            await ar.poll_once(api, channel, schedule, pending)
+            assert schedule.call_count == 1 and api.own_offers.await_count == 2
+            assert api.rooms.await_count == 3
+            assert all(call.args[0] == "known" for call in api.messages.await_args_list)
+    asyncio.run(run())
+
+
+def test_autoru_latest_messages_requests_tail():
+    import asyncio
+    from unittest.mock import AsyncMock
+    from bot.autoru import Autoru
+
+    async def run():
+        api = Autoru()
+        api._use_cabinet = lambda: True
+        api._cabinet = AsyncMock(return_value={"messages": [{"id": "last"}]})
+        try:
+            assert await api.messages("room", count=10, latest=True) == [{"id": "last"}]
+            api._cabinet.assert_awaited_once_with("chat/chatMessages", {"room_id": "room", "count": 10, "asc": False})
+            await api.messages("room")
+            assert api._cabinet.await_args.args[1]["asc"] is True
+        finally:
+            await api.close()
+    asyncio.run(run())

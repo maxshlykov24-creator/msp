@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import {
   DIGEST_PIPELINES, REPORT_PIPELINES, WON, LOST, acceptance, canonicalStage, catalogProblems,
   chain, checkboxDisagreements, classifyTouch, digestOverdue, funnel, general, isKassaWeekSuccess,
-  isQual, isTarget, kassaCases, kassaComparableSale, kassaNumberFromLink, kassaStatus, liveStageNames, normalizeLead, queueArchiveStart,
+  isQual, isReportStage, isTarget, kassaCases, kassaComparableSale, kassaNumberFromLink, kassaStatus, liveStageNames, normalizeLead, queueArchiveStart,
   overdueStages, overdueTasks, periodBounds, reopenGate,
 } from "../reports/crm-analytics-calc.mjs";
 
@@ -679,7 +679,7 @@ const meta = {
     checkbox: checkbox.length,
     noType: results.all.filter((deal) => deal.pipelineId === REPORT_PIPELINES[0] && deal.lane === "unknown" && !deal.laneConflict).length,
     noReason: results.fail.filter((deal) => deal.reason === "Причина не указана").length,
-    stageWithoutQual: results.all.filter((deal) => deal.historyComplete && deal.qualAt == null && deal.result !== "Успех" && deal.history.some((event) => ["Встреча назначена", "Передан на сборку", "Сертификат оплачен"].includes(event.stage))).length,
+    stageWithoutQual: results.all.filter((deal) => deal.historyComplete && deal.qualAt == null && deal.result !== "Успех" && deal.history.some((event) => isReportStage(event) && ["Встреча назначена", "Передан на сборку", "Сертификат оплачен"].includes(event.stage))).length,
     missingDue: stageRows.missing.length,
     touchUnknown: results.all.filter((deal) => deal.touch === "unknown").length,
     laneConflict: results.all.filter((deal) => deal.laneConflict).length,

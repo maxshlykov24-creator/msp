@@ -98,12 +98,6 @@ def remember_legacy(state: dict, chat_id: str) -> None:
     _put(state, "legacy", chat_id)
 
 
-def remember_foreign(state: dict, offer_id: str) -> None:
-    if not offer_id:
-        return
-    _put(state, "foreign", offer_id)
-
-
 def created_of(msg: dict) -> int:
     raw = msg.get("created")
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
@@ -180,8 +174,6 @@ def we_sell(room: dict, own: dict[str, dict], state: dict) -> bool:
     num = oid.split("-", 1)[0]
     if num and any(key.split("-", 1)[0] == num for key in own):
         return True
-    if oid in set(state.get("foreign") or []):
-        return False
     return False
 
 
@@ -217,14 +209,15 @@ class AutoruChannel:
         await self.tg.notify_owner(text)
 
 
-async def _classify_new_offer(api: Autoru, oid: str, own: dict, state: dict) -> dict:
-    if oid in own or oid in set(state.get("foreign") or []):
-        return own
-    fresh = await api.own_offers(force=True)
-    if oid not in fresh:
-        remember_foreign(state, oid)
-        save_state(state)
-    return fresh
+def _known_seller_room(room: dict, state: dict) -> bool:
+    """Доверяем сохранённой паре чат + объявление ранее принятого диалога."""
+    cid = str(room.get("id") or "")
+    oid = source_id(room)
+    if not cid or not oid or not allowed(cid, state):
+        return False
+    saved = store.load_doc(store_id(cid)).get("autoru") or {}
+    saved_oid = saved.get("source_item_id") or saved.get("item_id")
+    return saved.get("chat_id") == cid and saved_oid == oid
 
 
 async def prime_cursor(api: Autoru) -> None:
@@ -232,26 +225,13 @@ async def prime_cursor(api: Autoru) -> None:
     state = load_state()
     if state.get("cursor"):
         return
-    own = await api.own_offers(force=True)
     rooms = await api.rooms()
-    cursor = {}
-    for room in rooms:
-        cid = str(room.get("id") or "")
-        if not cid:
-            continue
-        last = room.get("last_message") or {}
-        cursor[cid] = created_of(last)
-        oid = source_id(room)
-        if oid and oid not in own:
-            remember_foreign(state, oid)
-    state["cursor"] = cursor
+    state["cursor"] = {
+        str(room["id"]): created_of(room.get("last_message") or {})
+        for room in rooms if room.get("id")
+    }
     save_state(state)
-    log.info(
-        "авто.ру: курсор на %d чатах, своих объявлений %d, чужих диалогов %d",
-        len(cursor),
-        len(own),
-        len(state.get("foreign") or []),
-    )
+    log.info("авто.ру: начальный курсор на %d чатах", len(state["cursor"]))
 
 
 async def remember_listing(chat_key: str, room: dict, catalog: dict[str, dict]) -> None:
@@ -259,10 +239,15 @@ async def remember_listing(chat_key: str, room: dict, catalog: dict[str, dict]) 
     last = room.get("last_message") or {}
     customer_id = str(last.get("author") or "") if not is_out(last, str(room.get("me") or "")) else ""
     listing = listing_from_room(room, catalog)
+    previous = doc.get("autoru") or {}
+    if (not listing.get("checked_at") and source_id(room)
+            and (previous.get("source_item_id") or previous.get("item_id")) == source_id(room)):
+        for key in ("vin", "url", "title"):
+            if not listing.get(key) and previous.get(key):
+                listing[key] = previous[key]
     title = listing.get("title") or ""
     price = listing.get("price") or ""
     url = listing.get("url") or ""
-    previous = doc.get("autoru") or {}
     doc["autoru"] = {
         **previous,
         **listing,
@@ -277,6 +262,7 @@ async def remember_listing(chat_key: str, room: dict, catalog: dict[str, dict]) 
         "price": price,
         "url": url,
         "item_id": listing.get("item_id") or "",
+        "source_item_id": source_id(room),
         "focus": avito_match.focus_block(
             title,
             price,
@@ -339,15 +325,20 @@ async def poll_once(api: Autoru, channel: AutoruChannel, schedule, pending: dict
     state = load_state()
     cursor: dict = dict(state.get("cursor") or {})
     health = state.get("health") or {}
-    if time.time() < health.get("retry_at", 0):
+    catalog_stage = "список объявлений API"
+    waiting = time.time() < health.get("retry_at", 0)
+    if waiting and health.get("stage") != catalog_stage:
         return
-    stage = "список объявлений API"
+    rooms = None
+    own = None
+    stage = "список чатов кабинета" if api._use_cabinet() else "список чатов API"
     try:
-        own = await api.own_offers()
-        stage = "список чатов кабинета" if api._use_cabinet() else "список чатов API"
         rooms = await api.rooms()
+        if not waiting:
+            stage = catalog_stage
+            own = await api.own_offers()
     except (AutoruError, httpx.RequestError) as exc:
-        log.warning("авто.ру чаты: %s", exc)
+        log.warning("авто.ру чаты: %s, %s", stage, type(exc).__name__)
         now = time.time()
         if health.pop("recovered_since", None) is not None:
             health["failed_since"] = now
@@ -377,8 +368,9 @@ async def poll_once(api: Autoru, channel: AutoruChannel, schedule, pending: dict
             health["incident_notified"] = True
         state["health"] = health
         save_state(state)
-        return
-    if health:
+        if rooms is None:
+            return
+    if health and own is not None:
         now = time.time()
         health["retry_at"] = 0
         health["consecutive_failures"] = 0
@@ -396,23 +388,20 @@ async def poll_once(api: Autoru, channel: AutoruChannel, schedule, pending: dict
         else:
             state["health"] = health
         save_state(state)
+    catalog = own or {}
     changed = False
     boundary = state.setdefault("cursor_ids", {})
     for room in rooms:
         cid = str(room.get("id") or "")
         if not cid or not is_offer_room(room):
             continue
+        owner = ((room.get("subject") or {}).get("offer") or {}).get("owner")
+        if owner and room.get("me") and owner != room["me"]:
+            continue
         await recover_customer_identity(api, room)
         oid = source_id(room)
-        if oid and oid not in own and oid not in set(state.get("foreign") or []):
-            own = await _classify_new_offer(api, oid, own, state)
-        if not we_sell(room, own, state):
-            last = room.get("last_message") or {}
-            last_at = created_of(last)
-            seen = int(cursor.get(cid) or 0)
-            if last_at > seen:
-                cursor[cid] = last_at
-                changed = True
+        if not we_sell(room, catalog, state) and not _known_seller_room(room, state):
+            # Новый чат остаётся на площадке до подтверждения объявления. Курсор не двигаем.
             continue
         last = room.get("last_message") or {}
         last_at = created_of(last)
@@ -420,7 +409,8 @@ async def poll_once(api: Autoru, channel: AutoruChannel, schedule, pending: dict
         if last_at < seen or (last_at == seen and str(last.get("id") or "") in boundary.get(cid, [])):
             continue
         me = str(room.get("me") or "")
-        if is_out(last, me):
+        # На старой границе сначала сверяем ID, в том числе для исходящих.
+        if is_out(last, me) and last_at > seen:
             from bot import crm
 
             crm.on_foreign_out(store_id(cid), {
@@ -443,12 +433,26 @@ async def poll_once(api: Autoru, channel: AutoruChannel, schedule, pending: dict
             continue
         try:
             need = 50 if not allowed(cid, state) else 10
-            msgs = await api.messages(cid, count=need)
-        except AutoruError as exc:
-            log.warning("авто.ру сообщения %s: %s", cid, exc)
+            msgs = await api.messages(cid, count=need, latest=True)
+            if len(msgs) >= need and min(created_of(m) for m in msgs) >= seen:
+                # При длинном перерыве дочитываем историю до сохранённой границы.
+                limit = 1000
+                msgs = await api.messages(cid, count=limit, latest=True)
+                if len(msgs) >= limit and min(created_of(m) for m in msgs) >= seen:
+                    log.warning("авто.ру сообщения %s: история не покрыла курсор", cid)
+                    continue
+            if last.get("id") and not any(m.get("id") == last["id"] for m in msgs):
+                log.warning("авто.ру сообщения %s: последнее сообщение ещё не видно в истории", cid)
+                continue
+        except (AutoruError, httpx.RequestError) as exc:
+            log.warning("авто.ру сообщения %s: %s", cid, type(exc).__name__)
             continue
         incoming = []
-        seen_ids = set(boundary.get(cid, [str(m.get("id") or "") for m in msgs if created_of(m) == seen]))
+        at_cursor = {str(m.get("id") or "") for m in msgs if created_of(m) == seen}
+        seen_ids = set(boundary.get(cid, at_cursor))
+        # Старая ветка «чужое» сдвигала секунду, оставляя ID от прежней секунды.
+        if oid in state.get("foreign", []) and not seen_ids.intersection(at_cursor):
+            seen_ids = at_cursor
         max_at = seen
         for msg in msgs:
             at = created_of(msg)
@@ -477,10 +481,10 @@ async def poll_once(api: Autoru, channel: AutoruChannel, schedule, pending: dict
             cursor[cid] = max(max_at, last_at)
             continue
         texts = [t for _, t in incoming]
-        listing = listing_from_room(room, own)
+        listing = listing_from_room(room, catalog)
         title = listing.get("title") or "объявление"
         chat_key = store_id(cid)
-        await remember_listing(chat_key, room, own)
+        await remember_listing(chat_key, room, catalog)
         if state.get("arm_next") and not allowed(cid, state):
             remember_allow(state, cid)
             state["arm_next"] = False
@@ -544,7 +548,7 @@ def status_text() -> str:
     expire = (settings.autoru_session_expire or "")[:10]
     return (
         "Авто.ру: %s\nновые чаты по нашим объявлениям: беру сам\n"
-        "live-чаты: %s\nстарые с перепиской: %s\nчужие объявления: %s\n"
+        "live-чаты: %s\nстарые с перепиской: %s\nстарые метки чужих объявлений: %s\n"
         "next: %s\nкурсор чатов: %s\nсессия до: %s"
         % (
             "вкл" if settings.autoru_enabled else "выкл",

@@ -161,7 +161,7 @@ function home() {
   const closed = periodCovered("results", period, meta.coverage) ? cohort(deals, "results", period, {}) : [];
   const logistics = chain("logistics", state.lane, new Set(meta.liveStages));
   const goal = logistics.at(-1) ?? "";
-  const delivered = closed.filter((deal) => deal.lane === state.lane && deal.historyComplete && deal.history.some((event) => event.stage === goal));
+  const delivered = closed.filter((deal) => deal.lane === state.lane && deal.historyComplete && deal.history.some((event) => isReportStage(event) && event.stage === goal));
   const queue = meta.queueComplete ? queueAt(deals, builtAt) : [];
   const trail = archivedQueue();
   return `<p class="main-period">Срез ${stamp(builtAt)} · ${meta.week.label}</p><div class="cards">${openButton("crm", "entry hero", `<h2>Статистика CRM</h2><div class="cardfoot"><div><div class="big">${closed.length ? fmt(closed.length) : "—"}</div><div class="caption">${closed.length ? "завершено за период" : "период вне среза"}</div></div></div>`)}${openButton("log", "entry log", `<h2>Логистика</h2><div class="cardfoot"><div><div class="big">${closed.length ? fmt(delivered.length) : "—"}</div><div class="caption">${esc(CHANNEL[state.lane] + " · " + (goal || "цель не найдена в живой воронке"))}</div></div></div>`)}</div>` +
@@ -305,7 +305,7 @@ function qualityLine(group) {
     ["Конфликт чекбокса «Целевой»", checkboxDisagreements(group)],
     ["Нет типа клиента", group.filter((deal) => deal.pipelineId === 9601214 && deal.lane === "unknown" && !deal.laneConflict)],
     ["Нет причины провала", group.filter((deal) => deal.result === "Провал" && deal.reason === "Причина не указана")],
-    ["Этап был, дата квалификации не записана", group.filter((deal) => deal.historyComplete && deal.qualAt == null && deal.result !== "Успех" && deal.history.some((event) => ["Встреча назначена", "Передан на сборку", "Сертификат оплачен"].includes(event.stage)))],
+    ["Этап был, дата квалификации не записана", group.filter((deal) => deal.historyComplete && deal.qualAt == null && deal.result !== "Успех" && deal.history.some((event) => isReportStage(event) && ["Встреча назначена", "Передан на сборку", "Сертификат оплачен"].includes(event.stage)))],
     ["Касание не определено", group.filter((deal) => deal.touch === "unknown")],
     ["Конфликт воронки и типа клиента", group.filter((deal) => deal.laneConflict)],
   ].filter(([, rows]) => rows.length);

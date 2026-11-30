@@ -17,6 +17,9 @@ export default async function statsRoutes(app: FastifyInstance) {
       return reply.code(403).send({ message: "Доступ только для администратора с действующей учётной записью" });
     }
     const report = readCrmAnalytics();
+    if (report.mode === "demo") {
+      return reply.code(503).send({ message: "Срез amoCRM недоступен. Обнови отчёт после следующей синхронизации." });
+    }
     return report;
   });
   const canStore = (user: {role:string;store?:string}, store:string) => ["admin","rop"].includes(user.role) || user.store === store;
