@@ -1,13 +1,15 @@
 """Read models for marketing campaigns. Operational and test messages are excluded."""
+import logging
 from collections import Counter
 from datetime import datetime, timedelta
 from hashlib import sha256
 
-from fastapi import Depends, HTTPException, Query
+from fastapi import BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy import func, select, text
 
 from app import campaign as camp
 from app import message_templates as templates
+from app import vk_mailing_analytics as vk
 
 PAGE = 50
 SEGMENTS = {1: 'VIP', 2: 'Лояльные активные', 3: 'Свежие одноразовые', 4: 'Лояльные уснувшие',
@@ -18,6 +20,35 @@ VIEWS = {'all', 'attention', 'sent', 'reply', 'interest', 'buyer', 'review', 're
 def control(db, key):
     entry = db.get(camp.Control, key)
     return entry.data if entry else {}
+
+
+def refresh_vk():
+    from app.reservation_reminders import Clients, ReminderSettings
+    with camp.get_session_factory()() as db:
+        # Session lock survives an OAuth refresh commit.
+        with db.get_bind().connect() as lock:
+            if not lock.scalar(text('SELECT pg_try_advisory_lock(:id)'), {'id': vk.LOCK}):
+                return
+            try:
+                record = db.get(camp.Control, vk.STORE)
+                prev = record.data if record else {}
+                until = int(camp.now().timestamp())
+                if until - prev.get('through', 0) < 3600:
+                    return
+                client = Clients(db, ReminderSettings())
+                try:
+                    snap = vk.build_snapshot(client, prev, until)
+                finally:
+                    client.close()
+                if not record:
+                    record = camp.Control(id=vk.STORE, data={})
+                    db.add(record)
+                record.data = snap
+                db.commit()
+            except Exception as exc:
+                logging.getLogger(__name__).warning('VK analytics refresh failed (%s)', type(exc).__name__)
+            finally:
+                lock.execute(text('SELECT pg_advisory_unlock(:id)'), {'id': vk.LOCK})
 
 
 def report_templates(db):
@@ -76,8 +107,7 @@ def catalog(db):
         result.append(dict(key='promo/' + doc.id, name=meta.get('name') or rule.get('name') or doc.id,
                            created=meta.get('created_at') or (camp.aware(first).isoformat() if first else None),
                            finished=end, status='Завершена' if end else 'Идёт' if (doc.active or {}).get('enabled') else 'На паузе'))
-    result.append(dict(key='external/vk-2026-11-09', name='ВКонтакте · 9 ноября', created=None, finished=None,
-                       status='Нужен реестр отправки'))
+    result.append(vk.item(control(db, vk.STORE)))
     return result
 
 
@@ -189,17 +219,22 @@ def purchase_documents(records):
 
 
 def details(db, key, view='all', page=1, segment=0, lead=0):
-    if view not in VIEWS or page<1 or segment<0 or lead<0:
+    if (view not in VIEWS and not (key == vk.KEY and view == 'moved')) or page<1 or segment<0 or lead<0:
         raise HTTPException(400,'Некорректный фильтр')
     item=next((x for x in catalog(db) if x['key']==key),None)
     if not item:
         raise HTTPException(404,'Рассылка не найдена')
     stamp=camp.now()
-    if key.startswith('external/'):
-        return dict(item=item,unavailable='Для этой рассылки нет подтверждённого списка сообщений VK с привязкой к кампании. Этап сделки и личная переписка в отправки не входят.')
     kind,code=key.split('/',1)
     audience=kind=='audience'
-    rows=[dict(r) for r in db.execute(text(AUDIENCE if audience else PROMOS),{'campaign':code,'collection':camp.CAMPAIGN}).mappings()]
+    is_vk=key==vk.KEY
+    vk_snapshot=control(db, vk.STORE) if is_vk else {}
+    if is_vk:
+        if not vk_snapshot.get('through'):
+            raise HTTPException(503,'Обновляем данные ВКонтакте')
+        rows=list(vk.report_rows(vk_snapshot))
+    else:
+        rows=[dict(r) for r in db.execute(text(AUDIENCE if audience else PROMOS),{'campaign':code,'collection':camp.CAMPAIGN}).mappings()]
     feed=control(db,'purchase-sync-verified')
     last=feed.get('at')
     fresh=bool(last and timedelta(0)<=stamp-datetime.fromisoformat(last)<timedelta(minutes=30))
@@ -208,7 +243,7 @@ def details(db, key, view='all', page=1, segment=0, lead=0):
     for doc in feed.get('promo_documents',[]):
         at=datetime.fromisoformat(doc['after'])
         after[doc['lead']]=max(after.get(doc['lead'],at),at)
-    if not audience:
+    if kind == "promo":
         # Several legitimate triggers on one sale still represent one recipient.
         grouped = {}
         for row in rows:
@@ -237,14 +272,18 @@ def details(db, key, view='all', page=1, segment=0, lead=0):
         flags={'all':True,'sent':bool(sent),'reply':reply,'interest':category=='interest',
                'buyer':buyer and purchase_known,'review':category in ('review','unclassified'),'attention':problem or category in ('review','unclassified'),
                'refusal':category=='refusal','unsubscribe':category=='unsubscribe'}
+        if is_vk:
+            flags['moved']=row['moved']
         counts.update(k for k,v in flags.items() if v)
-        seg=segments.setdefault(row['segment'],{'name':SEGMENTS.get(row['segment'],str(row['segment'])) if audience else 'По вебхуку amoCRM',
+        seg=segments.setdefault(row['segment'],{'name':SEGMENTS.get(row['segment'],str(row['segment'])) if audience else 'ВКонтакте' if is_vk else 'По вебхуку amoCRM',
                                                 'id':row['segment'],'total':0,'sent':0})
         seg['total']+=1
         seg['sent']+=int(bool(sent))
         if flags[view] and (not segment or row['segment']==segment) and (not lead or row['lead_id']==lead):
             filtered.append({**row,'buyer':buyer if purchase_known else None,'needs_review':flags['attention']})
     stats={k:counts[k] for k in VIEWS}
+    if is_vk:
+        stats.update(moved=counts['moved'], interest=None, refusal=None, unsubscribe=None)
     if not purchase_known:
         stats['buyer']=None
     conditions=[]
@@ -256,14 +295,15 @@ def details(db, key, view='all', page=1, segment=0, lead=0):
         if current:
             conditions.append('План на сегодня: '+str(camp.day_budget(db,current,stamp))+' получателей')
         conditions.append('Окна по Москве: '+', '.join(f'{a:02}:00–{b:02}:00' for a,b in camp.campaign_windows(today)))
-    elif not audience:
+    elif kind == 'promo':
         doc=db.get(templates.Document,code)
         rule=doc.active or doc.draft or {}
         conditions.append('Включение получателя: '+('вебхук amoCRM' if (rule.get('trigger') or {}).get('type')=='webhook' else 'по правилу шаблона'))
         if code==templates.FRIDAY_ID:
             conditions.append('Один раз на сделку. Промокод до '+templates.FRIDAY_UNTIL.strftime('%d.%m.%Y'))
     return dict(item=item,at=stamp,stats=stats,segments=list(segments.values()),conditions=conditions,
-                purchase_at=last,purchase_known=purchase_known,reply_partial=not audience,
+                purchase_at=last,purchase_known=purchase_known,reply_partial=kind=="promo",
+                source_at=vk.instant(vk_snapshot.get("through")) if is_vk else stamp,
                 purchase_rule=('Заказ создан и оплачен по данным кассы и МойСклад, отгрузка проведена. Заказ и отгрузка после сообщения. '
                                + ('Связь по сделке или однозначному покупателю.' if audience else 'Связь по той же сделке amoCRM.')
                                +' Полный возврат исключён.'),
@@ -271,7 +311,9 @@ def details(db, key, view='all', page=1, segment=0, lead=0):
 
 
 @camp.router.get('/internal/templates/mailing-analytics',dependencies=[Depends(camp.admin)])
-def analytics(key: str='', view: str='all', page: int=Query(1,ge=1), segment: int=0, lead: int=0):
+def analytics(background_tasks: BackgroundTasks, key: str='', view: str='all', page: int=Query(1,ge=1), segment: int=0, lead: int=0):
     with camp.get_session_factory()() as db:
         db.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))
+        if key in ('', vk.KEY) and camp.now().timestamp() - control(db, vk.STORE).get('through', 0) >= 3600:
+            background_tasks.add_task(refresh_vk)
         return details(db,key,view,page,segment,lead) if key else {'campaigns':catalog(db)}

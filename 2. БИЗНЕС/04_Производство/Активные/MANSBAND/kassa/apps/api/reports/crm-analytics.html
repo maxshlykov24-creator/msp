@@ -89,6 +89,24 @@ body.report .stage.taskname>span:first-child{grid-column:1/-1}
 body.report .stage.taskname .track{grid-column:1;min-width:0}
 body.report .stage.taskname .alignr{grid-column:2}
 body.report.embedded .shell{padding-bottom:12px}
+
+.shell,body.embedded .shell{max-width:58rem;margin-inline:auto;padding-inline:clamp(12px,2.5vw,28px)}
+.report-entries{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.report-entries .entry,.three .entry{min-height:60px;justify-content:center;background:var(--panel);padding:15px 18px}
+.report-entries .entry h2,.three .entry h2{font-size:19px;margin:0;font-weight:600;letter-spacing:normal}
+.entry-reading{display:flex;align-items:baseline;gap:.5rem;margin-top:4px}.entry-reading strong{font-size:22px;font-variant-numeric:tabular-nums}.entry-reading span{font-size:13px;color:var(--mute)}
+.report .item,.dlgbody .item{grid-template-columns:fit-content(65%) auto;justify-content:start;column-gap:12px}
+.report .item.timed,.dlgbody .item.timed{grid-template-columns:minmax(0,1fr) auto auto;max-width:34rem}
+.stage{max-width:38rem}.panel .stack,.dlgbody .stack{max-width:40rem}.panel .rowhead{justify-content:flex-start;gap:12px}
+.report .metric,.hub .metric{min-height:88px;padding:12px 14px}.metric strong{font-variant-numeric:tabular-nums}
+@media(max-width:560px){.report-entries{grid-template-columns:1fr}.report-entries .entry{padding:12px 14px}.entry-reading strong{font-size:20px}}
+
+body.embedded{--bg:#000;--panel:#0e0e0e;--panel2:#161616;--line:#343434;--text:#fff;--mute:#c4c4c4;--quiet:#999;--accent:#e6e6e6;background:var(--bg)}
+html[data-theme=light]{color-scheme:light}
+html[data-theme=light] body.embedded{--bg:#ededed;--panel:#fff;--panel2:#f4f4f4;--line:#cecece;--text:#141416;--mute:#555;--quiet:#646464;--accent:#343434;--sand:#716340;--red:#913b36}
+body.embedded{color:var(--text)}.embedded .entry,.embedded .metric,.embedded .panel,.embedded .stage,.embedded .item,.embedded .drawer,.embedded dialog,.embedded .reasonmenu,.embedded .reason-trigger,.embedded select,.embedded input,.embedded .date{background:var(--panel);border-color:var(--line);color:var(--text)}
+.embedded .stage,.embedded .item{background:var(--panel2)}.embedded .seg,.embedded .filterbar,.embedded .subnav{background:var(--bg)}.embedded .seg button[aria-pressed=true],.embedded .subnav button[aria-current=page]{background:var(--accent);color:var(--bg)}
+.embedded button:hover{border-color:var(--mute)}.embedded .stage{grid-template-columns:fit-content(62%) auto;justify-content:start;gap:4px 12px}.embedded .stage .alignr{grid-area:1/2;text-align:left}.embedded .stage .track{grid-area:2/1/3/3;width:100%;max-width:16rem}
 </style></head><body>
 <header class="mast"><div class="mastin"><button class="brand" data-page="home" aria-label="MANSBAND, к выбору статистики"><svg aria-hidden="true" viewBox="0 0 14 14"><path fill="currentColor" d="M1 10H13V4H9L7 8 5 4H1Z"/></svg>MANSBAND <small>Касса</small></button><div class="identity"><span class="demo">Демоданные</span><span class="avatar">А</span><span>Администратор</span></div></div></header>
 <main class="shell" id="app"></main>

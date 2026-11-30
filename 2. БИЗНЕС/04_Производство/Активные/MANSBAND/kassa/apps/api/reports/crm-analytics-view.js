@@ -17,16 +17,6 @@ const stamp = (ms) => `${dateFmt(ms)} · ${new Intl.DateTimeFormat("ru-RU", { ti
 const CHANNEL = { off: "Офлайн", on: "Онлайн", unknown: "Канал не определён" };
 const touchText = { yes: "С касанием", no: "Без касания", unknown: "Касание не определено" };
 const titles = { home: "Статистика", crm: "Статистика CRM", quality: "Качество работы CRM", general: "Общая статистика", effect: "Эффективность CRM", log: "Логистика", queue: "Сейчас в работе", review: "Границы среза" };
-const intro = {
-  home: "Цифры этого среза из amoCRM.",
-  crm: "",
-  quality: "Задачи, этапы и ответ Wazzup по закрытым сделкам.",
-  general: "",
-  effect: "",
-  log: "",
-  queue: "Открытые заявки трёх воронок, включая неразобранное.",
-  review: "",
-};
 const icons = { crm: '<path d="M4 19V5m0 14h16M8 15v-4m5 4V7m5 8v-6"/>', log: '<path d="M3 6h11v10H3zM14 10h4l3 4v2h-7z"/><circle cx="7" cy="18" r="2"/><circle cx="18" cy="18" r="2"/>', queue: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 4v16m4-11h5m-5 4h3"/>', right: '<path d="m9 5 7 7-7 7"/>', left: '<path d="m15 5-7 7 7 7"/>', goods: '<path d="m3 8 9-5 9 5v9l-9 5-9-5zM3 8l9 5 9-5m-9 5v9"/>', users: '<circle cx="10" cy="8" r="3"/><path d="M3 20v-2a7 7 0 0 1 14 0v2m-1-15a3 3 0 0 1 0 6m3 3c1 .8 2 2.5 2 5"/>', quality: '<path d="m3 12 4 0 3-7 4 14 3-7h4"/>', general: '<path d="M3 5h18l-7 8v5l-4 2v-7z"/>', effect: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="4"/><path d="m12 12 8-8"/>' };
 const ic = (name) => `<svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${icons[name] ?? ""}</svg>`;
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
@@ -145,12 +135,6 @@ function methodology() {
   show("Как читать статистику", "Правила расчёта", `<div class="stack"><section><h3>Результаты</h3><p class="note">Качество, общая статистика, эффективность и логистика берут сделки, закрытые в выбранный период. Успех и провал в сумме дают все закрытые. Возврат и обмен уже закрытый успех не уменьшают.</p></section><section><h3>Источники</h3><p class="note">Сделки группируются по дате создания. Успех и провал берутся из событий этапа на конец периода. Если история обрывается, заявка остаётся в общем числе и не попадает ни в успех, ни в провал.</p></section><section><h3>Целевые и квалы</h3><p class="note">Целевая: дата взятия в работу не позже границы или успех уже наступил. Квал: дата квалификации или успех. Провал «Спам» квалом не считается. Чекбокс «Целевой» число не меняет. Квал без даты взятия в работу в целевые не дописывается.</p></section><section><h3>Сроки</h3><p class="note">В просрочку периода входят только сроки, которые сохранились на карточке или в задаче. Срок задачи раньше 10:00 считается с 10:00. Срок с 23:00 считается со следующих 10:00. «Сейчас просрочено» считается отдельно и с закрытым периодом не складывается. Ответ Wazzup идёт с 10:00 до 23:00.</p></section></div>`);
 }
 const openButton = (target, cls, body) => `<button class="${cls}" data-page="${target}">${body}</button>`;
-function spark(values) {
-  if (!values.length) return "";
-  const max = Math.max(1, ...values);
-  const width = 100 / values.length;
-  return `<svg aria-hidden="true" class="spark" viewBox="0 0 100 32" preserveAspectRatio="none">${values.map((value, index) => `<rect x="${index * width}" y="${32 - 30 * value / max}" width="${Math.max(0.8, width - 1.7)}" height="${Math.max(0, 30 * value / max)}" rx="1" opacity="${0.5 + 0.5 * (index + 1) / values.length}" fill="currentColor"/>`).join("")}</svg>`;
-}
 function archivedQueue() {
   const from = Number(meta.queueArchiveFrom);
   if (!meta.queueComplete || !Number.isFinite(from)) return [];
@@ -163,10 +147,15 @@ function home() {
   const goal = logistics.at(-1) ?? "";
   const delivered = closed.filter((deal) => deal.lane === state.lane && deal.historyComplete && deal.history.some((event) => isReportStage(event) && event.stage === goal));
   const queue = meta.queueComplete ? queueAt(deals, builtAt) : [];
-  const trail = archivedQueue();
-  return `<p class="main-period">Срез ${stamp(builtAt)} · ${meta.week.label}</p><div class="cards">${openButton("crm", "entry hero", `<h2>Статистика CRM</h2><div class="cardfoot"><div><div class="big">${closed.length ? fmt(closed.length) : "—"}</div><div class="caption">${closed.length ? "завершено за период" : "период вне среза"}</div></div></div>`)}${openButton("log", "entry log", `<h2>Логистика</h2><div class="cardfoot"><div><div class="big">${closed.length ? fmt(delivered.length) : "—"}</div><div class="caption">${esc(CHANNEL[state.lane] + " · " + (goal || "цель не найдена в живой воронке"))}</div></div></div>`)}</div>` +
-    openButton("queue", "entry wide", `<div class="cardtitle"><div><h2>Сейчас в работе</h2></div></div><div class="flex">${spark(trail.map((point) => point.ids.length))}<strong class="big">${meta.queueComplete ? fmt(queue.length) : "—"}</strong></div>`) +
-    `<h2 class="sectiontitle">Следующие разделы</h2><div class="futuregrid">${["Товары", "Консультанты"].map((label) => `<div class="future"><h3>${label}</h3><span class="chip">В планах</span></div>`).join("")}</div>`;
+  const covered = periodCovered("results", period, meta.coverage);
+  const entry = (target, title, value, subtitle) => openButton(target, "entry", `<h2>${title}</h2><div class="entry-reading"><strong>${value}</strong> <span>${esc(subtitle)}</span></div>`);
+  const mailings = embedded ? `<button class="entry" ${reg(() => parent.postMessage({ type: "kassa-report-mailings" }, "*"))}><h2>Рассылки</h2></button>`
+    : '<a class="entry" href="https://mansband-kassa.ru/#crm-analytics/mailings"><h2>Рассылки</h2></a>';
+  return `<p class="main-period">${esc(meta.week.label)}</p><div class="report-entries">` +
+    entry("crm", "CRM", covered ? fmt(closed.length) : "—", "закрыто за период") +
+    entry("log", "Логистика", covered && goal ? fmt(delivered.length) : "—", CHANNEL[state.lane] + (goal ? " · " + goal : "")) +
+    entry("queue", "Сейчас в работе", meta.queueComplete ? fmt(queue.length) : "—", "сделок") +
+    mailings + "</div>";
 }
 function crm() { return `<div class="three">${[["quality", "Качество работы"], ["general", "Общая статистика"], ["effect", "Эффективность"]].map(([target, title]) => openButton(target, "entry", `<h2>${title}</h2>`)).join("")}</div>`; }
 function segment(key, options) { return `<div class="seg">${options.map(([value, label]) => `<button aria-pressed="${state[key] === value}" ${reg(() => { state[key] = value; render(); })}>${label}</button>`).join("")}</div>`; }
@@ -427,10 +416,9 @@ function render() {
   const report = inCrm || page === "log";
   const crumbs = `<nav class="crumbs" aria-label="Путь раздела"><span>Касса</span>${ic("right")}${page === "home" ? "<b>Статистика</b>" : `<button data-page="home">Статистика</button>${ic("right")}${inCrm ? `<button data-page="crm">CRM</button>${ic("right")}` : ""}<b>${titles[page]}</b>`}</nav>`;
   const content = { home, crm, quality: qualityReport, general: generalReport, effect: () => funnelReport(false), log: () => funnelReport(true), queue: queueReport, review }[page];
-  const lead = intro[page] ? `<p class="aside">${intro[page]}</p>` : "";
-  app.innerHTML = crumbs + `<header class="intro"><h1>${titles[page]}</h1>${lead}</header>` +
+  app.innerHTML = crumbs + `<header class="intro"><h1>${titles[page]}</h1></header>` +
     (inCrm ? `<nav class="subnav" aria-label="Отчёты CRM">${[["quality", "Качество"], ["general", "Общая статистика"], ["effect", "Эффективность"]].map(([key, label]) => `<button data-page="${key}" ${page === key ? 'aria-current="page"' : ""}>${label}</button>`).join("")}</nav>` : "") +
-    (report ? toolbar() : "") + content() + `<footer class="footer"><span>${meta.accepted ? "Боевой срез" : "Сверка не закрыта"} · ${stamp(builtAt)}</span><div class="flex"><label class="switch"><input type="checkbox" id="explain" ${state.explain ? "checked" : ""}><span>Пояснения</span></label><button class="link" data-page="review">Границы среза</button><button class="link" ${reg(methodology)}>Как читать статистику</button></div></footer>`;
+    (report ? toolbar() : "") + content() + `<footer class="footer"><span>${meta.accepted ? "Обновлено" : "Сверка не закрыта"} · ${stamp(builtAt)}</span><div class="flex"><label class="switch"><input type="checkbox" id="explain" ${state.explain ? "checked" : ""}><span>Пояснения</span></label><button class="link" data-page="review">Границы среза</button><button class="link" ${reg(methodology)}>Как читать статистику</button></div></footer>`;
   document.title = titles[page] + " · MANSBAND";
   placeReasonMenu();
   if (state.reasonFocus) {

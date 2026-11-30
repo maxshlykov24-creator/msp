@@ -9,7 +9,6 @@ import { Certificates } from "./views/Certificates";
 import { EdwinQueue } from "./views/EdwinQueue";
 import { MishaQueue } from "./views/MishaQueue";
 import { Dashboard } from "./views/Dashboard";
-import { MailingAnalytics } from "./views/MailingAnalytics";
 import { CrmAnalytics } from "./views/CrmAnalytics";
 import { ShiftClose } from "./views/ShiftClose";
 import { ProductCheck } from "./views/ProductCheck";
@@ -82,10 +81,8 @@ function Screens({
       return <ShiftClose />;
     case "dashboard":
       return <Dashboard />;
-    case "mailing-analytics":
-      return <MailingAnalytics />;
     case "crm-analytics":
-      return <CrmAnalytics />;
+      return <CrmAnalytics mailings={window.location.hash === "#crm-analytics/mailings"} />;
     case "products":
       return <ProductCheck />;
     case "suits":
@@ -117,7 +114,6 @@ const ROUTES: Route[] = [
   "shift",
   "dashboard",
   "crm-analytics",
-  "mailing-analytics",
   "products",
   "suits",
   "suit-front-review",
@@ -160,6 +156,10 @@ function parseHash(): HashState {
       window.location.replace("#tasks/crm/pending");
     }
     return { ...EMPTY, route: "tasks" };
+  }
+  if (base === "mailing-analytics") {
+    window.history.replaceState(null, "", "#crm-analytics/mailings");
+    return { ...EMPTY, route: "crm-analytics" };
   }
   const route = (ROUTES.includes(base as Route) ? base : "board") as Route;
   if (route === "board") {

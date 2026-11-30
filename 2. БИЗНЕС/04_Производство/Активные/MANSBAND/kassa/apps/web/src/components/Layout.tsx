@@ -41,7 +41,6 @@ export type Route =
   | "shift"
   | "dashboard"
   | "crm-analytics"
-  | "mailing-analytics"
   | "products"
   | "suits"
   | "suit-front-review"
