@@ -235,7 +235,24 @@ function toolbar() {
   const dates = state.dateDraft ?? current;
   const backDisabled = state.range || period.from <= coveragePeriod.from ? "disabled" : "";
   const forwardDisabled = state.range || period.to >= builtAt ? "disabled" : "";
-  return `<div class="toolbar">${segment("kind", [["day", "День"], ["week", "Неделя"], ["month", "Месяц"], ["year", "Год"]])}<div class="report-range" id="report-range" role="group" aria-label="Период" data-from="${current.from}" data-to="${current.to}"><div class="report-range-controls"><div class="range-steps"><button type="button" class="step" aria-label="Предыдущий период" ${backDisabled} ${reg(() => shift(-1))}>${ic("left")}</button><button type="button" class="step" aria-label="Следующий период" ${forwardDisabled} ${reg(() => shift(1))}>${ic("right")}</button></div><div class="range-dates">${[["from", "От"], ["to", "До"]].map(([key, label]) => `<label class="range-date"><span>${label}</span><input class="date" type="date" name="${key}" min="${min}" max="${max}" value="${esc(dates[key])}" required></label>`).join("")}</div><button type="button" class="pill range-apply" ${reg(applyRange)} ${dates.from === current.from && dates.to === current.to ? "disabled" : ""}>Применить</button></div><p class="range-error" role="alert" hidden></p></div></div>`;
+  const presets = segment("kind", [["day", "День"], ["week", "Неделя"], ["month", "Месяц"], ["year", "Год"]]);
+  const fields = [["from", "От"], ["to", "До"]].map(([key, label]) =>
+    `<label class="range-date"><span>${label}</span><input class="date" type="date" name="${key}" min="${min}" max="${max}" value="${esc(dates[key])}" required></label>`
+  ).join("");
+  const unchanged = dates.from === current.from && dates.to === current.to;
+  return `<div class="toolbar">${presets}
+    <div class="report-range" id="report-range" role="group" aria-label="Период" data-from="${current.from}" data-to="${current.to}">
+      <div class="report-range-controls">
+        <div class="range-steps">
+          <button type="button" class="step" aria-label="Предыдущий период" ${backDisabled} ${reg(() => shift(-1))}>${ic("left")}</button>
+          <button type="button" class="step" aria-label="Следующий период" ${forwardDisabled} ${reg(() => shift(1))}>${ic("right")}</button>
+        </div>
+        <div class="range-dates">${fields}</div>
+        <button type="button" class="pill range-apply" ${reg(applyRange)} ${unchanged ? "disabled" : ""}>Применить</button>
+      </div>
+      <p class="range-error" role="alert" hidden></p>
+    </div>
+  </div>`;
 }
 function dateBounds(value) {
   const [y, m, d] = value.split("-").map(Number);
@@ -293,14 +310,23 @@ function closeFilter(restoreFocus = false) {
 }
 function filterDropdown(key, label, summary, isAll, items, before = "", after = "") {
   const open = state.filterMenu === key;
-  return `<div class="reasonbox${open ? " is-open" : ""}" data-filter="${key}"><button type="button" id="trigger-${key}" class="reason-trigger" aria-haspopup="listbox" aria-expanded="${open}" ${open ? `aria-controls="options-${key}"` : ""} ${reg(() => {
+  const toggle = reg(() => {
     if (state.filterMenu === key) { closeFilter(true); return; }
     state.filterMenu = key;
     state.reasonQuery = "";
     render();
     const menu = document.querySelector(".reasonbox.is-open");
     (menu?.querySelector(".reason-search") ?? menu?.querySelector('[aria-selected="true"]') ?? menu?.querySelector(".reason-item") ?? menu?.querySelector(".reason-trigger"))?.focus();
-  })}><span class="reason-kicker">${label}</span><span class="reason-value${isAll ? " is-all" : ""}">${esc(summary)}</span><svg class="reason-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>${open ? `<div class="reason-menu">${before}<div class="reason-list" id="options-${key}" role="listbox" aria-labelledby="trigger-${key}" ${key === "reasons" ? 'aria-multiselectable="true"' : ""}>${items}</div>${after}</div>` : ""}</div>`;
+  });
+  const menu = open ? `<div class="reason-menu">${before}
+    <div class="reason-list" id="options-${key}" role="listbox" aria-labelledby="trigger-${key}" ${key === "reasons" ? 'aria-multiselectable="true"' : ""}>${items}</div>
+    ${after}</div>` : "";
+  return `<div class="reasonbox${open ? " is-open" : ""}" data-filter="${key}">
+    <button type="button" id="trigger-${key}" class="reason-trigger" aria-haspopup="listbox" aria-expanded="${open}" ${open ? `aria-controls="options-${key}"` : ""} ${toggle}>
+      <span class="reason-kicker">${label}</span><span class="reason-value${isAll ? " is-all" : ""}">${esc(summary)}</span>
+      <svg class="reason-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </button>${menu}
+  </div>`;
 }
 function filterItem(name, selected, onSelect, count = "") {
   return `<button type="button" class="reason-item${selected ? " is-on" : ""}" role="option" aria-selected="${selected}" title="${esc(name)}" ${reg(onSelect)}><span class="reason-check" aria-hidden="true"></span><span class="reason-name">${esc(name)}</span>${count === "" ? "" : `<span class="reason-count">${fmt(count)}</span>`}</button>`;
