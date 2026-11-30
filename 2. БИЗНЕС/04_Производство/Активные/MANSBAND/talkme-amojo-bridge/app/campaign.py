@@ -742,20 +742,23 @@ class PurchaseBatch(BaseModel):
 def purchase_feed(body: PurchaseBatch):
     if len(body.records)>10000 or body.checked_at.tzinfo is None:raise HTTPException(400)
     with get_session_factory()() as db:
-        valid={str(r.get('document_id')) for r in body.records if r.get('paid') and r.get('posted') and not r.get('test') and not r.get('cancelled')}
-        for purchase in db.scalars(select(Purchase)):
-            if purchase.id.startswith('kassa:') and purchase.id[6:] not in valid:
-                purchase.evidence={**purchase.evidence,'active':False,'invalidated_at':now().isoformat()}
-        db.commit()
-        result=ingest_purchases(db,body.records)
+        # A full verified feed replaces the previous observations atomically.
+        db.execute(text('SELECT pg_advisory_xact_lock(674001953)'))
         row=db.get(Control,'purchase-sync-verified')
+        if row and body.checked_at <= datetime.fromisoformat(row.data['at']):
+            return row.data.get('result',{})
+        matched=set()
+        result=ingest_purchases(db,body.records,matched=matched)
+        for purchase in db.scalars(select(Purchase)):
+            if purchase.id.startswith('kassa:') and purchase.id not in matched:
+                purchase.evidence={**purchase.evidence,'active':False,'invalidated_at':body.checked_at.isoformat()}
         if not row:row=Control(id='purchase-sync-verified',data={});db.add(row)
         from app.mailing_analytics import purchase_documents
         row.data={'at':body.checked_at.isoformat(),'source':'kassa','coverage':'observed_kassa_documents',
                   'result':result,'promo_documents':purchase_documents(body.records)};db.commit()
         return result
 
-def ingest_purchases(db,records):
+def ingest_purchases(db,records,*,matched=None):
     jobs=list(db.scalars(select(Recipient).where(Recipient.test==False,Recipient.sent_at.is_not(None))))
     result={'linked':0,'observed':0,'ignored':0,'ambiguous':0}
     for record in records:
@@ -767,18 +770,20 @@ def ingest_purchases(db,records):
             if not stamp.tzinfo or not created.tzinfo or amount<=0 or refund<0 or refund>amount:raise ValueError()
         except (KeyError,ValueError,TypeError):result['ignored']+=1;continue
         person=record.get('person')
-        candidates=[j for j in jobs if (j.person==person or j.lead_id==record.get('amo_lead_id')) and aware(j.sent_at)<=stamp and aware(j.sent_at)<=created]
+        candidates=[j for j in jobs if ((person and j.person==person) or (j.lead_id and j.lead_id==record.get('amo_lead_id'))) and aware(j.sent_at)<=stamp and aware(j.sent_at)<=created]
         if len(candidates)!=1:
             result['ambiguous' if candidates else 'ignored']+=1;continue
         j=candidates[0];identity='kassa:'+str(record['document_id'])
-        linked=j.lead_id==record.get('amo_lead_id')
+        linked=bool(j.lead_id and j.lead_id==record.get('amo_lead_id'))
         p=db.get(Purchase,identity)
         if p and p.recipient_id!=j.id:result['ambiguous']+=1;continue
         if not p:p=Purchase(id=identity,recipient_id=j.id,at=stamp);db.add(p)
         p.amount_kopecks,p.refund_kopecks,p.linked=amount,refund,linked
         p.evidence={k:record[k] for k in ('document_id','order_id','amo_lead_id','at','order_created_at','payment_ids') if k in record}|{'active':True}
+        if matched is not None:matched.add(identity)
         result['linked' if linked else 'observed']+=1
-    db.commit();return result
+    if matched is None:db.commit()
+    return result
 
 
 def purchase_sync_fresh(db):
