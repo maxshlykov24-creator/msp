@@ -9,6 +9,8 @@ import {
   AMO_PIPELINE_COMPLAINTS,
   AMO_PIPELINE_SALES,
   AMO_SYSTEM_STATUS_IDS,
+  cartLineTotal,
+  countSuitsInLines,
   RENTAL_OVERDUE_STAGE,
   RENTAL_SERVICE_PRICE,
   STAGE_ALIASES,
@@ -26,6 +28,7 @@ import { getEnv } from "../env.js";
 import { prepareAmoEdit } from "./amoEditQueue.js";
 import { KNOWN_TYPED_PIPELINE_IDS, knownTypedPipelineIds, readTypedLead, typedExecutionKind } from "./amoRouting.js";
 import { mergeInboundAmoStage } from "./amoStatusPolicy.js";
+import { suitPartsByMsIds } from "./catalog.js";
 import * as financeQueue from "./queue.js";
 import { readAmoEditableFields, buildEditedLeadFields, buildLeadCustomFields, scheduleKassaLinkBackfill } from "./amoMapping.js";
 
@@ -561,11 +564,19 @@ export async function convertDealKind(
 
   let items = deal.items ?? [];
   if (nextKind === "rental" && !items.some((it) => it.productId === "rent")) {
+    const suitParts = await suitPartsByMsIds(items.map((it) => it.productId));
+    const { suits } = countSuitsInLines(items.filter((it) => !it.isReturn).map((it) => ({
+      qty: it.qty,
+      part: suitParts.get(it.productId)?.part ?? null,
+      variation: suitParts.get(it.productId)?.variation ?? null,
+    })));
     items = [
-      { productId: "rent", name: "Аренда комплекта", price: RENTAL_SERVICE_PRICE, qty: 1 },
+      { productId: "rent", name: "Аренда комплекта", price: RENTAL_SERVICE_PRICE, qty: Math.max(1, suits) },
       ...items.map((it) => ({ ...it, noPrice: true, price: it.noPrice ? it.price : 0 })),
     ];
   }
+  const rentLine = items.find((it) => it.productId === "rent");
+  const total = nextKind === "rental" && rentLine ? cartLineTotal(rentLine) : deal.total;
 
   const stage = convertedStage(deal.stage, nextKind);
   const atelierAmount = patch.atelierAmount ?? deal.atelierAmount;
@@ -576,6 +587,7 @@ export async function convertDealKind(
     ...(nextKind === "delivery" ? { deliveryCity: patch.deliveryCity!.trim(), recipientName: deal.clientName, recipientPhone: deal.clientPhone } : {}),
     stage,
     items,
+    total,
     // Авторство (созвон 20.08): отложка консультанта остаётся его продажей —
     // непустое поле не трогаем. Отложка колл-менеджера до продажи не принадлежит
     // никому — продавцом становится тот, кто провёл конвертацию.
@@ -605,7 +617,7 @@ export async function convertDealKind(
           issueDate: patch.issueDate || deal.issueDate,
           returnDate: patch.returnDate || deal.returnDate,
           rentalStatus:
-            deal.paid >= (deal.total || 0) && (deal.total || 0) > 0
+            deal.paid >= total && total > 0
               ? "paid"
               : deal.rentalStatus ?? "reserved",
           photoAttached: true,
@@ -620,14 +632,6 @@ export async function convertDealKind(
       },
     ],
   };
-
-  // Пересчёт total для аренды: услуга + комплекты без цены.
-  if (nextKind === "rental") {
-    const rentLine = updated.items.find((it) => it.productId === "rent");
-    const rentPrice = rentLine?.price ?? 0;
-    updated.total = rentPrice;
-    // paid оставляем — аванс отложки идёт в оплату аренды.
-  }
 
   if(updated.stage === "Сертификат оплачен" && deal.stage !== updated.stage && (updated.kind === "cert_digital" || updated.kind === "cert_plastic")) {
     const {issueCertificateIfNeeded}=await import("./sale.js");await issueCertificateIfNeeded(updated);

@@ -246,7 +246,7 @@ interface SuitPriceGroupApi {
  * Возвращает снимок групп по `groupId` — используется и для применения цены,
  * и для рендера (название, часть каждой позиции, признак «не сматчилось»).
  */
-function useSuitGrouping(items: CartItem[], onChange: (items: CartItem[]) => void) {
+function useSuitGrouping(items: CartItem[], onChange: (items: CartItem[]) => void, enabled: boolean) {
   const [meta, setMeta] = useState<Record<string, SuitPriceGroupApi>>({});
 
   const payload = useMemo(
@@ -258,7 +258,7 @@ function useSuitGrouping(items: CartItem[], onChange: (items: CartItem[]) => voi
   );
 
   useEffect(() => {
-    if (USE_MOCK || payload.length === 0) return;
+    if (!enabled || USE_MOCK || payload.length === 0) return;
     let alive = true;
     const t = setTimeout(() => {
       api
@@ -352,7 +352,7 @@ function useSuitGrouping(items: CartItem[], onChange: (items: CartItem[]) => voi
     };
     // payload сравнивается по значению через JSON в зависимости эффекта ниже
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [JSON.stringify(payload)]);
+  }, [enabled, JSON.stringify(payload)]);
 
   return meta;
 }
@@ -391,7 +391,7 @@ export function ProductPicker({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const watchRef = useRef<{ productId: string; at: number; seenGroup?: string; needs: boolean } | null>(null);
-  const suitGroupMeta = useSuitGrouping(items, onChange);
+  const suitGroupMeta = useSuitGrouping(items, onChange, dealKind !== "rental");
   const [expandedSuits, setExpandedSuits] = useState<Record<string, boolean>>({});
   const [q, setQ] = useState("");
   const [open, setOpen] = useState(false);

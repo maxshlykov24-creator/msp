@@ -749,6 +749,7 @@ export function DealWorkspace({
           <ProductPicker
             items={items}
             onChange={setItems}
+            noPrice={live.kind === "rental"}
             dealNumber={live.number}
             dealKind={live.kind}
             movementStore={live.store || "На Бауманской"}

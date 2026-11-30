@@ -1,5 +1,5 @@
 import { DatePicker } from "../../components/DatePicker";
-import { defaultPromiseUntil, isHoldStage } from "@kassa/shared";
+import { defaultPromiseUntil, isHoldStage, RENTAL_SERVICE_PRICE } from "@kassa/shared";
 import { useEffect, useRef, useState } from "react";
 import { UserCheck } from "lucide-react";
 import { useStore } from "../../store";
@@ -35,7 +35,8 @@ import {
   type TipsInfo,
   type TopUpInfo,
 } from "./common";
-import { RENTAL_SERVICE_PRICE, STORE_ADDRESS } from "../../data/mock";
+import { STORE_ADDRESS } from "../../data/mock";
+import { api, USE_MOCK } from "../../api/client";
 import { money } from "../../lib/format";
 import { attachmentsToUpload, type PhotoAttachment } from "../../lib/photo";
 import type { CartItem, Deal, Payment } from "../../data/types";
@@ -87,6 +88,33 @@ export function RentalForm({ onDone, onBack = onDone }: { onDone: () => void; on
 
   // Комплект без цены — контроль движения товара
   const [items, setItems] = useState<CartItem[]>([]);
+  const [manualQuantity, setManualQuantity] = useState<string | null>(null);
+  const [countedCart, setCountedCart] = useState<{ key: string; suits: number | null } | null>(null);
+  const cartKey = JSON.stringify(items.map(({ productId, qty }) => ({ productId, qty })));
+  const countedSuits = countedCart?.key === cartKey ? countedCart.suits : undefined;
+  const autoCounting = manualQuantity === null && items.length > 0 && !USE_MOCK;
+  const countPending = autoCounting && countedSuits === undefined;
+  const countFailed = autoCounting && countedSuits === null;
+  const mockSuits = USE_MOCK
+    ? items.reduce((sum, item) => sum + (item.category?.startsWith("Костюмы /") ? item.qty : 0), 0)
+    : 0;
+  const automaticQuantity = Math.max(1, countedSuits ?? mockSuits);
+  const enteredQuantity = Number(manualQuantity);
+  const validManualQuantity = Number.isSafeInteger(enteredQuantity) && enteredQuantity > 0;
+  const rentalQuantity = validManualQuantity ? enteredQuantity : automaticQuantity;
+
+  useEffect(() => {
+    if (!autoCounting) return;
+    let cancelled = false;
+    api.post<{ suits: number }>("/suits/cart-check", { store: activeStore, items: JSON.parse(cartKey) })
+      .then(({ suits }) => {
+        if (!cancelled) setCountedCart({ key: cartKey, suits });
+      })
+      .catch(() => {
+        if (!cancelled) setCountedCart({ key: cartKey, suits: null });
+      });
+    return () => { cancelled = true; };
+  }, [activeStore, autoCounting, cartKey]);
 
   // Сроки аренды: начало (план) → конец = авто (+2 дня, редактируемый).
   // Выдача / возврат (факт) — без дефолта.
@@ -102,7 +130,7 @@ export function RentalForm({ onDone, onBack = onDone }: { onDone: () => void; on
 
   // Скидка + оплата
   const [disc, setDisc] = useState<DiscountState>({ discPct: "", discRub: "" });
-  const subtotal = RENTAL_SERVICE_PRICE;
+  const subtotal = RENTAL_SERVICE_PRICE * rentalQuantity;
   const discount = calcDiscount(subtotal, disc);
   const total = Math.max(0, subtotal - discount);
 
@@ -135,6 +163,8 @@ export function RentalForm({ onDone, onBack = onDone }: { onDone: () => void; on
     !isHoldStage(stage) && !from && "Дата начала аренды",
     !isHoldStage(stage) && !to && "Дата конца аренды",
     stage !== "Дано обещание" && items.length === 0 && "Комплект",
+    countPending && "Подождите расчёта количества комплектов",
+    (countFailed || (manualQuantity !== null && !validManualQuantity)) && "Укажите количество аренд целым числом от 1",
     !isHoldStage(stage) && photos.length === 0 && "Фото паспорта",
     stage === "Аренда оплачена" && totalPaid < total && "Полная оплата аренды",
     ...changeTipsMissing(paid, total, changeInfo, tips),
@@ -170,7 +200,7 @@ export function RentalForm({ onDone, onBack = onDone }: { onDone: () => void; on
       channel: client.channel,
       purpose: client.purpose,
       items: [
-        { productId: "rent", name: "Аренда комплекта", price: RENTAL_SERVICE_PRICE, qty: 1 },
+        { productId: "rent", name: "Аренда комплекта", price: RENTAL_SERVICE_PRICE, qty: rentalQuantity },
         ...items,
       ],
       payments: [...payments, ...topUp.payments],
@@ -268,9 +298,39 @@ export function RentalForm({ onDone, onBack = onDone }: { onDone: () => void; on
       {/* Товары, стоимость и скидка */}
       <Card>
         <SectionTitle>{stage === "Дано обещание" ? "Интересующие товары" : "Товары, стоимость и скидка"}</SectionTitle>
-        <div className="flex items-center justify-between rounded-lg bg-ink-900 border border-ink-700 px-4 py-3 mb-3">
-          <span className="text-white text-sm">Аренда комплекта</span>
-          <span className="text-gold-soft font-semibold">{money(RENTAL_SERVICE_PRICE)}</span>
+        <div className="rounded-lg bg-ink-900 border border-ink-700 px-4 py-3 mb-3">
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-white text-sm">Аренда комплекта</span>
+            <span className="text-gold-soft font-semibold">{money(subtotal)}</span>
+          </div>
+          <div className="flex flex-wrap items-end gap-3 mt-3">
+            <Field label="Количество аренд">
+              <input
+                className="input w-24"
+                type="number"
+                inputMode="numeric"
+                min={1}
+                step={1}
+                aria-invalid={manualQuantity !== null && !validManualQuantity}
+                value={manualQuantity ?? automaticQuantity}
+                onChange={(event) => setManualQuantity(event.target.value)}
+              />
+            </Field>
+            {manualQuantity !== null && (
+              <button
+                type="button"
+                className="text-sm text-mute-soft underline hover:text-white py-2"
+                onClick={() => {
+                  setCountedCart(null);
+                  setManualQuantity(null);
+                }}
+              >
+                По составу комплекта
+              </button>
+            )}
+          </div>
+          {countPending && <p role="status" className="mt-2 text-sm text-mute-soft">Считаем комплекты…</p>}
+          {countFailed && <p role="status" className="mt-2 text-sm text-mute-soft">Не удалось посчитать комплекты. Укажи количество вручную.</p>}
         </div>
         <div className="field-label mb-2">Состав комплекта</div>
         <ProductPicker

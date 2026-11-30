@@ -407,7 +407,7 @@ test("hold payment threshold is shared by dates, CRM and validation", async () =
 });
 
 
-test("online conversion preserves the order and queues assembly after CRM stage sync", async () => {
+test("online conversion preserves the order and rental conversion prices all suits", async () => {
   const { readFileSync } = await import("node:fs");
   const { createRequire } = await import("node:module");
   const { runInNewContext } = await import("node:vm");
@@ -445,6 +445,11 @@ test("online conversion preserves the order and queues assembly after CRM stage 
       "../db/index.js": { db }, "../db/schema.js": schema,
       "../clients/amo.js": { getLead: async () => ({ pipeline_id: 99 }), updateLead: async (...args) => writes.push(args), addLeadNote: async () => {} },
       "./bootstrap.js": {}, "../ws/hub.js": { broadcast: () => {} }, "./queue.js": {}, "./amoMapping.js": {},
+      "./catalog.js": { suitPartsByMsIds: async () => new Map([
+        ["jacket", { part: "jacket", variation: "model" }],
+        ["trousers", { part: "trousers", variation: "model" }],
+        ["vest", { part: "vest", variation: "model" }],
+      ]) },
       "./sale.js": {}, "./amoRouting.js": {readTypedLead: () => null}, "./audit.js": { appendSystemAudit: async () => {} },
       "./amoStatusPolicy.js": { mergeInboundAmoStage: (deal) => ({ deal, changed: false }) },
       "../lib/idempotency.js": { withOperationLock: async (_key, fn) => fn() },
@@ -478,6 +483,21 @@ test("online conversion preserves the order and queues assembly after CRM stage 
     assert.equal(state.tasks.filter(t => t.kind === "take_to_cdek").length, 1);
     assert.equal(state.deals[0].data.stage, "Собран");
 
+    state.deals[0].data = {
+      ...original, paid: 10000, payments: [{ ...original.payments[0], amount: 10000 }],
+      items: [
+        { productId: "jacket", name: "Пиджак", price: 5000, qty: 2 },
+        { productId: "trousers", name: "Брюки", price: 5000, qty: 2 },
+        { productId: "vest", name: "Жилет", price: 5000, qty: 2 },
+      ],
+    };
+    const rental = await deals.convertDealKind("9100", { kind: "rental" }, "Автор");
+    assert.equal(rental.items[0].productId, "rent");
+    assert.equal(rental.items[0].qty, 2);
+    assert.equal(rental.total, shared.RENTAL_SERVICE_PRICE * 2);
+    assert.equal(rental.paid, 10000);
+    assert.equal(rental.rentalStatus, "reserved");
+    assert.ok(rental.items.slice(1).every(item => item.noPrice));
   }
 });
 

@@ -48,7 +48,12 @@ export async function listStaffDirectory(): Promise<Array<{ name: string; role: 
     .select({ name: users.name, role: users.role, store: users.store })
     .from(users)
     .orderBy(users.name);
-  return rows.filter((row) => row.role === "consultant" || row.role === "crm");
+  // Нина выходит в зал, а доступ к шаблонам определяется ролью её учётки.
+  return rows
+    .map((row) => row.role === "admin" && row.name.trim() === "Нина"
+      ? { ...row, role: "consultant" }
+      : row)
+    .filter((row) => row.role === "consultant" || row.role === "crm");
 }
 
 export async function updateUserRole(id: string, role: User["role"]): Promise<User | null> {
