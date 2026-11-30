@@ -16,10 +16,9 @@ const dateFmt = (ms, month = "short") => new Intl.DateTimeFormat("ru-RU", { time
 const stamp = (ms) => `${dateFmt(ms)} · ${new Intl.DateTimeFormat("ru-RU", { timeZone: tz, hour: "2-digit", minute: "2-digit" }).format(ms)}`;
 const CHANNEL = { off: "Офлайн", on: "Онлайн", unknown: "Канал не определён" };
 const touchText = { yes: "С касанием", no: "Без касания", unknown: "Касание не определено" };
-const titles = { home: "Статистика", crm: "Статистика CRM", quality: "Качество работы CRM", general: "Общая статистика", effect: "Эффективность CRM", log: "Логистика", queue: "Сейчас в работе", review: "Границы среза" };
+const titles = { home: "Статистика", quality: "Качество работы CRM", general: "Общая статистика", effect: "Эффективность CRM", log: "Логистика", queue: "Сейчас в работе", review: "Границы среза" };
 const intro = {
   home: "Цифры этого среза из amoCRM.",
-  crm: "",
   quality: "Задачи, этапы и ответ Wazzup по закрытым сделкам.",
   general: "",
   effect: "",
@@ -34,14 +33,35 @@ const app = document.querySelector("#app");
 const drawer = document.querySelector("#drawer");
 const embedded = window.self !== window.top;
 if (embedded) document.body.classList.add("embedded");
-let page = Object.hasOwn(titles, location.hash.slice(1)) ? location.hash.slice(1) : "home";
+function standalonePage() {
+  const target = location.hash.slice(1);
+  if (target === "crm") return "general";
+  return Object.hasOwn(titles, target) ? target : "home";
+}
+let page = embedded ? "home" : standalonePage();
 let actions = new Map();
 let dialogActions = new Map();
 let serial = 0;
 const state = { kind: "week", date: meta.week.from + 3600000, mode: "results", source: "*", touch: "*", lane: "off", explain: false, outcomes: new Set(["success", "fail", "open"]), reasons: new Set(), reasonMenu: false, reasonQuery: "", reasonFocus: false, reasonCaret: 0 };
 function reg(fn, dialog = false) { const key = String(++serial); (dialog ? dialogActions : actions).set(key, fn); return `data-act="${key}"`; }
-function nav(next) { if (!Object.hasOwn(titles, next)) return; if (next === "queue" && page === "home") state.date = builtAt; if (drawer.open) closeDrawer(); state.reasonMenu = false; state.reasonQuery = ""; if (!embedded && location.hash !== "#" + next) { location.hash = next; return; } page = next; render(); window.scrollTo(0, 0); }
-addEventListener("hashchange", () => { page = Object.hasOwn(titles, location.hash.slice(1)) ? location.hash.slice(1) : "home"; if (drawer.open) closeDrawer(); render(); window.scrollTo(0, 0); });
+function nav(next, notifyParent = true) {
+  if (!Object.hasOwn(titles, next) || next === page) return;
+  if (!embedded && notifyParent) { location.hash = next; return; }
+  if (next === "queue" && page === "home") state.date = builtAt;
+  if (drawer.open) closeDrawer();
+  state.reasonMenu = false;
+  state.reasonQuery = "";
+  page = next;
+  render();
+  window.scrollTo(0, 0);
+  if (embedded && notifyParent) parent.postMessage({ type: "kassa-report-page", page }, "*");
+}
+addEventListener("hashchange", () => { if (!embedded) nav(standalonePage(), false); });
+addEventListener("message", event => {
+  if (!embedded || event.source !== parent || event.data?.type !== "kassa-report-set-page" ||
+      typeof event.data.page !== "string") return;
+  nav(event.data.page, false);
+});
 document.addEventListener("click", (event) => { const el = event.target.closest("[data-page],[data-act]"); if (!el) return; if (el.dataset.page) nav(el.dataset.page); else (dialogActions.get(el.dataset.act) ?? actions.get(el.dataset.act))?.(); });
 document.addEventListener("click", (event) => { if (!state.reasonMenu || event.target.closest(".reasonbox")) return; state.reasonMenu = false; state.reasonQuery = ""; if (!event.target.closest("[data-act],[data-page],input,button,a,label")) render(); }, true);
 document.addEventListener("input", (event) => { const input = event.target; if (!input.classList?.contains("reason-search")) return; state.reasonQuery = input.value; state.reasonCaret = input.selectionStart ?? input.value.length; state.reasonMenu = true; state.reasonFocus = true; render(); });
@@ -158,7 +178,8 @@ function archivedQueue() {
   return queueHistory(deals, builtAt, tz).filter((point) => point.at >= from);
 }
 function home() {
-  const period = bounds();
+  const { from, to } = meta.week;
+  const period = { from, to, cut: Math.min(to, builtAt) };
   const covered = periodCovered("results", period, meta.coverage);
   const closed = covered ? cohort(deals, "results", period, {}) : [];
   const logistics = chain("logistics", state.lane, new Set(meta.liveStages));
@@ -166,17 +187,16 @@ function home() {
   const delivered = closed.filter((deal) => deal.lane === state.lane && deal.historyComplete && deal.history.some((event) => isReportStage(event) && event.stage === goal));
   const queue = meta.queueComplete ? queueAt(deals, builtAt) : [];
   const trail = archivedQueue();
-  const crm = openButton("crm", "entry hero", `<h2>Статистика CRM</h2><div class="cardfoot"><div><div class="big">${covered ? fmt(closed.length) : "—"}</div><div class="caption">${covered ? "завершено за период" : "период вне среза"}</div></div></div>`);
+  const crm = openButton("general", "entry hero", `<h2>Статистика CRM</h2><div class="cardfoot"><div><div class="big">${covered ? fmt(closed.length) : "—"}</div><div class="caption">${covered ? "завершено за прошлую неделю" : "период вне среза"}</div></div></div>`);
   const log = openButton("log", "entry log", `<h2>Логистика</h2><div class="cardfoot"><div><div class="big">${covered && goal ? fmt(delivered.length) : "—"}</div><div class="caption">${esc(CHANNEL[state.lane] + " · " + (goal || "цель не найдена в живой воронке"))}</div></div></div>`);
   const mailingCard = '<h2>Рассылки</h2><div class="cardfoot"><span class="caption">Отправки, ответы и покупки</span></div>';
   const mailings = embedded
     ? `<button type="button" class="entry mailings" ${reg(() => parent.postMessage({ type: "kassa-report-mailings" }, "*"))}>${mailingCard}</button>`
     : `<a class="entry mailings" href="https://mansband-kassa.ru/#crm-analytics/mailings">${mailingCard}</a>`;
-  return `<p class="main-period">Срез ${stamp(builtAt)}</p><div class="cards overview-cards">${crm}${log}${mailings}</div>` +
+  return `<div class="cards overview-cards">${crm}${log}${mailings}</div>` +
     openButton("queue", "entry wide", `<div class="cardtitle"><div><h2>Сейчас в работе</h2></div></div><div class="flex">${spark(trail.map((point) => point.ids.length))}<strong class="big">${meta.queueComplete ? fmt(queue.length) : "—"}</strong></div>`) +
     `<h2 class="sectiontitle">Следующие разделы</h2><div class="futuregrid">${["Товары", "Консультанты"].map((label) => `<div class="future"><h3>${label}</h3><span class="chip">В планах</span></div>`).join("")}</div>`;
 }
-function crm() { return `<div class="three">${[["quality", "Качество работы"], ["general", "Общая статистика"], ["effect", "Эффективность"]].map(([target, title]) => openButton(target, "entry", `<h2>${title}</h2>`)).join("")}</div>`; }
 function segment(key, options) { return `<div class="seg">${options.map(([value, label]) => `<button aria-pressed="${state[key] === value}" ${reg(() => { state[key] = value; if (key === "kind" && value === "year") state.date = Math.max(builtAt, Date.now()); render(); })}>${label}</button>`).join("")}</div>`; }
 function shift(dir) { const period = bounds(); state.date = dir < 0 ? period.from - 3600000 : period.to + 3600000; render(); }
 function toolbar() {
@@ -451,12 +471,12 @@ function render() {
   document.body.classList.toggle("report", page !== "home");
   document.body.classList.toggle("explain", state.explain);
   const inCrm = ["quality", "general", "effect"].includes(page);
-  const report = inCrm || ["home", "log", "queue"].includes(page);
-  const crumbs = `<nav class="crumbs" aria-label="Путь раздела"><span>Касса</span>${ic("right")}${page === "home" ? "<b>Статистика</b>" : `<button data-page="home">Статистика</button>${ic("right")}${inCrm ? `<button data-page="crm">CRM</button>${ic("right")}` : ""}<b>${titles[page]}</b>`}</nav>`;
-  const content = { home, crm, quality: qualityReport, general: generalReport, effect: () => funnelReport(false), log: () => funnelReport(true), queue: queueReport, review }[page];
+  const report = inCrm || ["log", "queue"].includes(page);
+  const crumbs = embedded ? "" : `<nav class="crumbs" aria-label="Путь раздела"><span>Касса</span>${ic("right")}${page === "home" ? "<b>Статистика</b>" : `<button data-page="home">Статистика</button>${ic("right")}<b>${titles[page]}</b>`}</nav>`;
+  const content = { home, quality: qualityReport, general: generalReport, effect: () => funnelReport(false), log: () => funnelReport(true), queue: queueReport, review }[page];
   const lead = intro[page] ? `<p class="aside">${intro[page]}</p>` : "";
   app.innerHTML = crumbs + `<header class="intro"><h1>${titles[page]}</h1>${lead}</header>` +
-    (inCrm ? `<nav class="subnav" aria-label="Отчёты CRM">${[["quality", "Качество"], ["general", "Общая статистика"], ["effect", "Эффективность"]].map(([key, label]) => `<button data-page="${key}" ${page === key ? 'aria-current="page"' : ""}>${label}</button>`).join("")}</nav>` : "") +
+    (inCrm ? `<nav class="subnav" aria-label="Отчёты CRM">${[["general", "Общая статистика"], ["quality", "Качество"], ["effect", "Эффективность"]].map(([key, label]) => `<button data-page="${key}" ${page === key ? 'aria-current="page"' : ""}>${label}</button>`).join("")}</nav>` : "") +
     (report ? toolbar() : "") + content() + `<footer class="footer"><span>${meta.accepted ? "Боевой срез" : "Сверка не закрыта"} · ${stamp(builtAt)}</span><div class="flex"><label class="switch"><input type="checkbox" id="explain" ${state.explain ? "checked" : ""}><span>Пояснения</span></label><button class="link" data-page="review">Границы среза</button><button class="link" ${reg(methodology)}>Как читать статистику</button></div></footer>`;
   document.title = titles[page] + " · MANSBAND";
   placeReasonMenu();

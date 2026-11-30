@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { MailingAnalytics } from "./MailingAnalytics";
 import { DatePicker } from "../components/DatePicker";
 import { api, ApiError } from "../api/client";
@@ -36,46 +36,94 @@ function connectReportCalendar(html: string): string {
   </script></body>`);
 }
 
-export function CrmAnalytics({ mailings = false }: { mailings?: boolean }) {
-  return mailings ? <MailingAnalytics /> : <CrmReport />;
+const reportPages = ["home", "general", "quality", "effect", "log", "queue", "review"] as const;
+type ReportPage = typeof reportPages[number];
+export type AnalyticsPage = ReportPage | "mailings";
+function isReportPage(value: unknown): value is ReportPage {
+  return reportPages.some(page => page === value);
+}
+export function parseAnalyticsPage(value?: string): AnalyticsPage {
+  if (value === "mailings" || isReportPage(value)) return value;
+  return "home";
+}
+function analyticsHref(page: AnalyticsPage) {
+  return page === "home" ? "#crm-analytics" : `#crm-analytics/${page}`;
+}
+const crmPages: ReportPage[] = ["general", "quality", "effect"];
+const destinations = [
+  { page: "general", title: "CRM" },
+  { page: "log", title: "Логистика" },
+  { page: "mailings", title: "Рассылки" },
+  { page: "queue", title: "Очередь" },
+] satisfies { page: AnalyticsPage; title: string }[];
+
+export function CrmAnalytics({ page }: { page: AnalyticsPage }) {
+  const { user } = useAuth();
+  const [openedReport, setOpenedReport] = useState(page !== "mailings");
+  const [openedMailings, setOpenedMailings] = useState(page === "mailings");
+  const mailings = page === "mailings";
+  useEffect(() => {
+    if (mailings) setOpenedMailings(true);
+    else setOpenedReport(true);
+  }, [mailings]);
+
+  if (user?.role !== "admin") return <section className="analytics-screen">
+    <p role="status">Эта страница доступна только администраторам.</p>
+    <a href="#dashboard" className="underline">Статистика по кассе</a>
+  </section>;
+
+  return <section className="analytics-screen">
+    <nav className="analytics-menu" aria-label="Разделы статистики">
+      <a className="analytics-overview" href={analyticsHref("home")} aria-current={page === "home" ? "page" : undefined}>Обзор</a>
+      <div className="analytics-destinations">
+        {destinations.map(({ page: target, title }) => {
+          const active = target === "general" ? crmPages.some(item => item === page) : target === page;
+          return <a key={target} href={analyticsHref(target)} aria-current={active ? "page" : undefined}>{title}</a>;
+        })}
+      </div>
+      <a className="analytics-cash" href="#dashboard">Статистика по кассе</a>
+    </nav>
+    {(openedReport || !mailings) && <div className="analytics-pane" hidden={mailings}>
+      <CrmReport page={mailings ? null : page} />
+    </div>}
+    {(openedMailings || mailings) && <div className="analytics-pane" hidden={!mailings}>
+      <MailingAnalytics />
+    </div>}
+  </section>;
 }
 
-function CrmReport() {
+function CrmReport({ page }: { page: ReportPage | null }) {
   const { user } = useAuth();
   const [attempt, setAttempt] = useState(0);
   const iframe = useRef<HTMLIFrameElement>(null);
   const [date, setDate] = useState<ReportDate | null>(null);
   const [html, setHtml] = useState("");
-  const [mode, setMode] = useState<"demo" | "review" | "live">("demo");
   const [error, setError] = useState("");
-  const admin = user?.role === "admin";
 
   useEffect(() => {
     let active = true;
     setHtml("");
     setDate(null);
-    setMode("demo");
     setError("");
-    if (admin) {
-      api.get<{ html: string; mode: "demo" | "review" | "live" }>("/stats/crm-preview").then((report) => {
-        if (active) {
-          setHtml(connectReportCalendar(report.html));
-          setMode(report.mode);
-        }
-      }).catch((err: unknown) => {
-        if (active) setError(err instanceof ApiError ? err.message : "Не удалось открыть аналитику");
-      });
-    }
+    api.get<{ html: string }>("/stats/crm-preview").then(report => {
+      if (active) setHtml(connectReportCalendar(report.html));
+    }).catch((err: unknown) => {
+      if (active) setError(err instanceof ApiError ? err.message : "Не удалось открыть аналитику");
+    });
     return () => { active = false; };
-  }, [admin, user?.id, attempt]);
+  }, [user?.id, attempt]);
 
   useEffect(() => {
-    if (!admin) return;
     function receiveReportMessage(event: MessageEvent) {
       const source = iframe.current?.contentWindow;
       if (!source || event.source !== source) return;
       if (event.data?.type === "kassa-report-mailings") {
-        window.location.hash = "crm-analytics/mailings";
+        window.location.hash = analyticsHref("mailings");
+        return;
+      }
+      if (event.data?.type === "kassa-report-page" && isReportPage(event.data.page)) {
+        const target = analyticsHref(event.data.page);
+        if (window.location.hash !== target) window.location.hash = target;
         return;
       }
       if (event.data?.type !== "kassa-report-date") return;
@@ -89,25 +137,29 @@ function CrmReport() {
     }
     window.addEventListener("message", receiveReportMessage);
     return () => window.removeEventListener("message", receiveReportMessage);
-  }, [admin]);
+  }, []);
 
+  const showPage = useCallback(() => {
+    if (page) iframe.current?.contentWindow?.postMessage({ type: "kassa-report-set-page", page }, "*");
+  }, [page]);
+
+  useEffect(() => {
+    if (html) showPage();
+  }, [html, showPage]);
+
+  const datedPage = page && page !== "home" && page !== "review";
   return <section className="analytics-screen">
-    <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-sm">
-      <a href="#dashboard" className="text-mute-soft underline underline-offset-4">К статистике кассы</a>
-      {admin && date && (
-        <DatePicker
-          {...date}
-          required
-          aria-label="Дата внутри периода"
-          onChange={(value) => iframe.current?.contentWindow?.postMessage({ type: "kassa-report-set-date", value }, "*")}
-        />
-      )}
-      {admin && html && <span className="rounded-full border border-ink-600 px-3 py-1 text-mute-soft">{mode === "live" ? "Боевой срез" : mode === "review" ? "Сверка не закрыта" : "Прототип · демоданные"}</span>}
-    </div>
-    {!admin ? <p role="status">Эта страница доступна только администраторам.</p>
-      : error ? <div role="alert" className="card p-4">{error} <button className="ml-2 underline" onClick={() => setAttempt((n) => n + 1)}>Повторить</button></div>
-      : html ? <iframe ref={iframe} title="Аналитика CRM и логистики" sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox" srcDoc={html}
-          className="block w-full rounded-xl border-0" />
+    {datedPage && date && <div className="analytics-date">
+      <DatePicker
+        {...date}
+        required
+        aria-label="Дата внутри периода"
+        onChange={(value) => iframe.current?.contentWindow?.postMessage({ type: "kassa-report-set-date", value }, "*")}
+      />
+    </div>}
+    {error ? <div role="alert" className="card p-4">{error} <button className="ml-2 underline" onClick={() => setAttempt((n) => n + 1)}>Повторить</button></div>
+      : html ? <iframe ref={iframe} title="Аналитика CRM и логистики" sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
+          srcDoc={html} onLoad={showPage} className="block w-full rounded-xl border-0" />
       : <p role="status">Загружаем аналитику…</p>}
   </section>;
 }

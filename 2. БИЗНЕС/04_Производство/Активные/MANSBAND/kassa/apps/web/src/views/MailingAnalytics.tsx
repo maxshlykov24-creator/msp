@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { ChevronLeft, ChevronRight, ExternalLink, RefreshCw } from "lucide-react";
+import { ChevronRight, ExternalLink, RefreshCw } from "lucide-react";
 import { api } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
 import { DatePicker } from "../components/DatePicker";
@@ -197,10 +197,7 @@ export function MailingAnalytics() {
     <div className="mail-scroll">
       <div className="mail-layout">
         <div className="mail-top">
-          <div>
-            <a className="mail-back" href="#crm-analytics"><ChevronLeft size={16} aria-hidden="true" />Статистика</a>
-            <h1>Рассылки</h1>
-          </div>
+          <h1>Рассылки</h1>
           {admin && <Button variant="outline" onClick={() => setRetry(n => n + 1)} disabled={pending}>
             <RefreshCw size={15} aria-hidden="true" />Обновить
           </Button>}

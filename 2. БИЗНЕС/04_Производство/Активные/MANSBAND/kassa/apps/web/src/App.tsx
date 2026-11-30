@@ -9,7 +9,7 @@ import { Certificates } from "./views/Certificates";
 import { EdwinQueue } from "./views/EdwinQueue";
 import { MishaQueue } from "./views/MishaQueue";
 import { Dashboard } from "./views/Dashboard";
-import { CrmAnalytics } from "./views/CrmAnalytics";
+import { CrmAnalytics, parseAnalyticsPage, type AnalyticsPage } from "./views/CrmAnalytics";
 import { ShiftClose } from "./views/ShiftClose";
 import { ProductCheck } from "./views/ProductCheck";
 import { SuitFrontReview } from "./views/SuitFrontReview";
@@ -22,6 +22,7 @@ const PhotoReview = lazy(() => import("./views/PhotoReview"));
 
 function Screens({
   route,
+  analyticsPage,
   setRoute,
   kind,
   sourceDealNumber,
@@ -34,6 +35,7 @@ function Screens({
   goNew,
 }: {
   route: Route;
+  analyticsPage: AnalyticsPage;
   setRoute: (r: Route) => void;
   kind?: DealKind | null;
   sourceDealNumber?: number | null;
@@ -82,7 +84,7 @@ function Screens({
     case "dashboard":
       return <Dashboard />;
     case "crm-analytics":
-      return <CrmAnalytics mailings={window.location.hash === "#crm-analytics/mailings"} />;
+      return <CrmAnalytics page={analyticsPage} />;
     case "products":
       return <ProductCheck />;
     case "suits":
@@ -128,6 +130,7 @@ const ROUTES: Route[] = [
 
 interface HashState {
   route: Route;
+  analyticsPage: AnalyticsPage;
   kind: DealKind | null;
   sourceDealNumber: number | null;
   boardGroup: string | null;
@@ -138,6 +141,7 @@ interface HashState {
 }
 
 const EMPTY: Omit<HashState, "route"> = {
+  analyticsPage: "home",
   kind: null,
   sourceDealNumber: null,
   boardGroup: null,
@@ -159,9 +163,10 @@ function parseHash(): HashState {
   }
   if (base === "mailing-analytics") {
     window.history.replaceState(null, "", "#crm-analytics/mailings");
-    return { ...EMPTY, route: "crm-analytics" };
+    return { ...EMPTY, route: "crm-analytics", analyticsPage: "mailings" };
   }
   const route = (ROUTES.includes(base as Route) ? base : "board") as Route;
+  if (route === "crm-analytics") return { ...EMPTY, route, analyticsPage: parseAnalyticsPage(parts[1]) };
   if (route === "board") {
     return {
       ...EMPTY,
@@ -238,6 +243,7 @@ export default function App() {
       >
         <Screens
           route={state.route}
+          analyticsPage={state.analyticsPage}
           setRoute={setRoute}
           kind={state.kind}
           sourceDealNumber={state.sourceDealNumber}

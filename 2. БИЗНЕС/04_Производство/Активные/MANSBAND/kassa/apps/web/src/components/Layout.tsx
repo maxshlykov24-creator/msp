@@ -306,6 +306,7 @@ export function Layout({
                 onLogout={logout}
                 onNavigate={setRoute}
                 activeRoute={route}
+                statisticsRoute={user?.role === "admin" ? "crm-analytics" : "dashboard"}
               />
             </div>
           </div>
@@ -328,6 +329,7 @@ export function Layout({
               onLogout={logout}
               onNavigate={setRoute}
               activeRoute={route}
+              statisticsRoute={user?.role === "admin" ? "crm-analytics" : "dashboard"}
             />
           </div>
         </header>
@@ -424,12 +426,14 @@ function UserMenu({
   onLogout,
   onNavigate,
   activeRoute,
+  statisticsRoute,
   compact = false,
 }: {
   displayName: string;
   onLogout: () => void;
   onNavigate: (r: Route) => void;
   activeRoute: Route;
+  statisticsRoute: "dashboard" | "crm-analytics";
   compact?: boolean;
 }) {
   const [open, setOpen] = useState(false);
@@ -531,9 +535,9 @@ function UserMenu({
             </div>
             <div className="h-px bg-ink-700 my-1.5" />
             <button
-              className={`${itemCls} ${activeRoute === "dashboard" ? "bg-ink-800 text-white" : ""}`}
+              className={`${itemCls} ${activeRoute === "dashboard" || activeRoute === "crm-analytics" ? "bg-ink-800 text-white" : ""}`}
               onClick={() => {
-                onNavigate("dashboard");
+                onNavigate(statisticsRoute);
                 close();
               }}
             >
