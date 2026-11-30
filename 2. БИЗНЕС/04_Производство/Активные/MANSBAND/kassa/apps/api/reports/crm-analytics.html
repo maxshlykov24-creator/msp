@@ -96,6 +96,9 @@ body.report.embedded .shell{padding-bottom:12px}
 @media (max-width:760px) {
   .cards.overview-cards { grid-template-columns:1fr; }
 }
+/* Горизонтальные поля встроенного отчёта задаёт касса. */
+body.embedded .shell { width:100%; max-width:none; margin:0; padding-inline:0; }
+body.embedded .shell :focus-visible { outline-offset:-2px; }
 </style></head><body>
 <header class="mast"><div class="mastin"><button class="brand" data-page="home" aria-label="MANSBAND, к выбору статистики"><svg aria-hidden="true" viewBox="0 0 14 14"><path fill="currentColor" d="M1 10H13V4H9L7 8 5 4H1Z"/></svg>MANSBAND <small>Касса</small></button><div class="identity"><span class="demo">Демоданные</span><span class="avatar">А</span><span>Администратор</span></div></div></header>
 <main class="shell" id="app"></main>

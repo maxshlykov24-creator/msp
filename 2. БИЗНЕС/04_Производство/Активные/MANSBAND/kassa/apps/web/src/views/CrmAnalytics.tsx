@@ -72,7 +72,7 @@ export function CrmAnalytics({ page }: { page: AnalyticsPage }) {
     <a href="#dashboard" className="underline">Статистика по кассе</a>
   </section>;
 
-  return <section className="analytics-screen">
+  return <section className={`analytics-screen analytics-workspace${mailings ? " analytics-workspace-mailings" : ""}`}>
     <nav className="analytics-menu" aria-label="Разделы статистики">
       <a className="analytics-overview" href={analyticsHref("home")} aria-current={page === "home" ? "page" : undefined}>Обзор</a>
       <div className="analytics-destinations">
@@ -159,7 +159,7 @@ function CrmReport({ page }: { page: ReportPage | null }) {
     </div>}
     {error ? <div role="alert" className="card p-4">{error} <button className="ml-2 underline" onClick={() => setAttempt((n) => n + 1)}>Повторить</button></div>
       : html ? <iframe ref={iframe} title="Аналитика CRM и логистики" sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
-          srcDoc={html} onLoad={showPage} className="block w-full rounded-xl border-0" />
+          srcDoc={html} onLoad={showPage} className="block w-full border-0" />
       : <p role="status">Загружаем аналитику…</p>}
   </section>;
 }
