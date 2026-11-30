@@ -135,8 +135,8 @@ export function DealsBoard({
     return () => { active = false; window.clearInterval(timer); };
   }, []);
   const myOverdue = useMemo(() => new Set(deals.filter((d) =>
-    isOverdue(d, today) && isDealRelevantToUser(d, user, attentionTasks)
-  ).map((d) => d.number)), [deals, today, user, attentionTasks]);
+    isOverdue(d, today) && (isLogist || isDealRelevantToUser(d, user, attentionTasks))
+  ).map((d) => d.number)), [deals, today, isLogist, user, attentionTasks]);
   const [q, setQ] = useState("");
   const [kindGroup, setKindGroup] = useState<string>(initialGroup ?? "all");
   const [statusFilter, setStatusFilter] = useState<string>(

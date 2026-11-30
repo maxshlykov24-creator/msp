@@ -70,7 +70,7 @@ const MOBILE_NAV_FINANCE: { id: Route; label: string; icon: ReactNode; badge?: "
   icon: <Send {...ICO} />,
   badge: "queue",
 };
-const STATISTICS_NAV: (typeof MOBILE_NAV_BASE)[number] = { id: "dashboard", label: "Статистика", icon: <BarChart3 {...ICO} /> };
+const STATISTICS_NAV = { id: "dashboard", label: "Статистика", icon: <BarChart3 {...ICO} /> } as const;
 
 type RailItem = {
   id: string;
@@ -106,7 +106,7 @@ export function Layout({
   ).length;
   const canSeeMoney = canSeeFinanceQueues(user?.role);
   const isLogist = user?.role === "logist";
-  const mobileNav = isLogist
+  const mobileNav: typeof MOBILE_NAV_BASE = isLogist
     ? [...MOBILE_NAV_BASE.filter(item => item.id !== "new"), STATISTICS_NAV]
     : canSeeMoney ? [...MOBILE_NAV_BASE, MOBILE_NAV_FINANCE] : MOBILE_NAV_BASE;
 
@@ -199,7 +199,7 @@ export function Layout({
 
   const workNav = isLogist ? [
     ...work.filter(item => item.id !== "new" && item.id !== "certificates"),
-    { ...STATISTICS_NAV, badge: undefined, active: route === "dashboard", onClick: () => setRoute("dashboard") },
+    { ...STATISTICS_NAV, active: route === "dashboard", onClick: () => setRoute("dashboard") },
   ] : work;
 
   const backoffice: RailItem[] = [
