@@ -26,7 +26,7 @@ const labels: Record<string, string> = {
   review: "Ответы на разбор", delivery_issue: "Проблемы отправки", duplicate: "Повторные отправки",
   repeat_request: "Повторные заявки", payment_issue: "Расхождения оплаты", tests: "Тестовые заявки",
   history: "Отправки вне списка формы", outside_form: "Вне списка действующих заявок формы",
-  attention: "Все случаи для проверки",
+  attention: "Все случаи для проверки", deleted: "Сделка удалена из amoCRM", uncertain: "Исход отправки неизвестен",
 };
 const reasons: Record<string,string> = {
   all_channels_exhausted: "Исчерпаны доступные каналы", provider_confirmation_timeout: "Нет подтверждения провайдера",
@@ -37,7 +37,7 @@ const issueNames: Record<string,string> = {
   shipment_unposted: "Отгрузка не проведена", order_payment: "Расхождение с оплатой заказа",
 };
 const attention = ["attention", "review", "delivery_issue", "duplicate", "payment_issue"];
-const results = ["all", "won", "open", "lost", "sent", "received", "sent_only", "failed", "missing", "before_launch",
+const results = ["all", "won", "open", "lost", "sent", "received", "sent_only", "failed", "uncertain", "missing", "before_launch",
   "after_end", "pending", "reply", "interest", "refusal", "unsubscribe", "buyer", "repeat_request", "tests", "history"];
 const money = (n: number) => (n / 100).toLocaleString("ru-RU", { style: "currency", currency: "RUB", maximumFractionDigits: 2 });
 const date = (s: string) => new Date(s).toLocaleString("ru-RU", { timeZone: "Europe/Moscow", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
@@ -45,7 +45,9 @@ const percent = (a: number, b: number) => b ? (a / b).toLocaleString("ru-RU", { 
 const dealUrl = (id: number) => "https://mansband.amocrm.ru/leads/detail/" + id;
 const size = 50;
 
-export function FridayReport({ report }: { report: FridaySnapshot }) {
+export function FridayReport({ report: latest }: { report: FridaySnapshot }) {
+  const [pinned, setPinned] = useState<FridaySnapshot | null>(null);
+  const report = pinned ?? latest;
   const [tab, setTab] = useState<"overview" | "list" | "attention">("overview");
   const [view, setView] = useState("all");
   const [search, setSearch] = useState("");
@@ -53,6 +55,7 @@ export function FridayReport({ report }: { report: FridaySnapshot }) {
   const titles = { ...labels, ...Object.fromEntries(report.pipelines.map(p => [p.view, "Успех · " + p.name])) };
   const count = (key: string) => report.stats[key] ?? 0;
   const go = (key: string, next: typeof tab = "list") => {
+    setPinned(next === "overview" ? null : report);
     setTab(next); setView(key); setSearch(""); setPage(1);
   };
   const filtered = report.friday_rows.filter(row => row.flags.includes(view) && (!search || String(row.id) === search));
@@ -81,7 +84,7 @@ export function FridayReport({ report }: { report: FridaySnapshot }) {
       </div>
       <section className="mail-panel"><h3>Успех по воронкам</h3>
         {report.pipelines.length ? group(report.pipelines.map(p => p.view)) : <p>Успешных сделок пока нет.</p>}</section>
-      <section className="mail-panel"><h3>Доставка промокода</h3>{group(["received", "sent_only", "failed", "missing", "pending", "before_launch", "after_end"].filter(k => count(k) > 0))}</section>
+      <section className="mail-panel"><h3>Доставка промокода</h3>{group(["received", "sent_only", "failed", "uncertain", "missing", "pending", "before_launch", "after_end"].filter(k => count(k) > 0))}</section>
       <section className="mail-panel"><h3>Требуют внимания</h3>{group(attention.slice(1), "attention")}</section>
       <details className="mail-note"><summary>Как считаются показатели</summary><div>
         <p>Одна заявка формы — одна сделка. Успех считается от всех рабочих заявок по текущему этапу в любой воронке.</p>
@@ -99,7 +102,7 @@ export function FridayReport({ report }: { report: FridaySnapshot }) {
       <section className="mail-panel mail-recipients"><h3>{titles[view]} <span>{filtered.length}</span></h3>
         {filtered.slice((current - 1) * size, current * size).map(row => <div className="mail-recipient" key={row.id}>
           <div><a href={dealUrl(row.id)} target="_blank" rel="noreferrer">Сделка №{row.id}<ExternalLink size={13} /></a>
-            {row.pipeline && <span>{row.pipeline} · {titles[row.outcome ?? ""]}</span>}</div>
+            {row.pipeline && <span>{row.pipeline} · {row.outcome === "won" ? "Успех" : titles[row.outcome ?? ""]}</span>}</div>
           <ul><li>{titles[row.state] ?? row.state}</li>{row.created && <li>Заявка {date(row.created)}</li>}
             {row.sent_at && <li>Отправлено {date(row.sent_at)}</li>}{row.reply && <li>Ответ {date(row.reply)}</li>}
             {row.flags.includes("buyer") && <li>Покупка подтверждена</li>}

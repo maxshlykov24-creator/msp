@@ -22,7 +22,7 @@ STALE = timedelta(minutes=30)
 VIEWS = reports.VIEWS | {'won', 'received', 'sent_only', 'failed', 'before_launch',
                          'after_end', 'missing', 'pending', 'duplicate', 'repeat_request',
                          'payment_issue', 'tests', 'history', 'delivery_issue',
-                         'open', 'lost'}
+                         'open', 'lost', 'uncertain'}
 
 
 def pages(client, path, params):
@@ -113,14 +113,16 @@ from mids m join message_template_outbound_evidence e on e.id=m.mid and e.status
 """
 
 
-def assemble(crm, pipelines, jobs, proofs, test_ids, feed, launched):
+def assemble(crm, pipelines, jobs, proofs, test_ids, feed, launched, deleted_ids=frozenset()):
     grouped = defaultdict(list)
     for job in jobs:
         grouped[job['lead_id']].append(job)
     by_job = defaultdict(dict)
     for proof in proofs:
-        if proof['level']:
-            by_job[proof['id']][proof['mid']] = proof
+        messages = by_job[proof['id']]
+        previous = messages.get(proof['mid'])
+        if proof['level'] and (not previous or proof['level'] > previous['level']):
+            messages[proof['mid']] = proof
     sales = defaultdict(list)
     for doc in feed['promo_documents']:
         sales[doc['lead']].append(datetime.fromisoformat(doc['after']))
@@ -142,7 +144,9 @@ def assemble(crm, pipelines, jobs, proofs, test_ids, feed, launched):
             delivery = 'received'
         elif level:
             delivery = 'sent_only'
-        elif states & {'failed','blocked','uncertain','cancelled','expired'}:
+        elif 'uncertain' in states:
+            delivery = 'uncertain'
+        elif states & {'failed','blocked','cancelled','expired'}:
             delivery = 'failed'
         elif entries:
             delivery = 'pending'
@@ -155,7 +159,7 @@ def assemble(crm, pipelines, jobs, proofs, test_ids, feed, launched):
         flags = {delivery}
         if sent:
             flags.add('sent')
-        if delivery in {'missing','failed'}:
+        if delivery in {'missing','failed','uncertain'}:
             flags.update(('attention', 'delivery_issue'))
         if len(messages) > 1:
             flags.update(('attention', 'duplicate'))
@@ -202,7 +206,10 @@ def assemble(crm, pipelines, jobs, proofs, test_ids, feed, launched):
         if lead in test_ids or not grouped[lead]:
             continue
         dates = [p['at'] for j in grouped[lead] for p in by_job[j['id']].values()]
-        output.append(dict(id=lead,lead_id=lead,state='outside_form',segment=1, flags=['history'],
+        if not dates:
+            continue
+        state = 'deleted' if lead in deleted_ids else 'outside_form'
+        output.append(dict(id=lead,lead_id=lead,state=state,segment=1, flags=['history'],
                            sent_at=min(dates).isoformat() if dates else None, related=[], issues=[],
                            buyer=False,reply=None,category=None,needs_review=False,reason=''))
     return output
@@ -216,9 +223,16 @@ def collect():
             prior = reports.control(db, STORE)
             now = camp.now()
             ids = reports.test_lead_ids()
+            journal_ids = set(db.scalars(select(templates.Job.lead_id).where(
+                templates.Job.rule_id == templates.FRIDAY_ID, ~templates.Job.occurrence.like('test-%'))))
             client = Clients(db, ReminderSettings())
             try:
                 crm, pipes, full_date = collect_crm(client, prior, now)
+                deleted = set()
+                for orphan in sorted(journal_ids - {r['id'] for r in crm} - ids):
+                    missing = client.get('/api/v4/leads/' + str(orphan), **{'with': 'only_deleted'})
+                    if missing.get('id') == orphan and missing.get('is_deleted'):
+                        deleted.add(orphan)
             finally:
                 client.close()
             db.rollback()
@@ -235,7 +249,7 @@ def collect():
                 raise RuntimeError('Campaign launch time unavailable')
             jobs = db.execute(text(reports.PROMOS), {'campaign':templates.FRIDAY_ID}).mappings().all()
             proofs = db.execute(text(PROOFS), {'rule':templates.FRIDAY_ID}).mappings().all()
-            rows = assemble(crm,pipes,jobs,proofs,ids,feed,launch)
+            rows = assemble(crm,pipes,jobs,proofs,ids,feed,launch,deleted)
             snapshot = dict(through=int(now.timestamp()), full_date=full_date, crm=crm,
                             at=now.isoformat(), purchase_at=feed['at'], rows=rows,
                             pipelines={str(k):v for k,v in pipes.items()})

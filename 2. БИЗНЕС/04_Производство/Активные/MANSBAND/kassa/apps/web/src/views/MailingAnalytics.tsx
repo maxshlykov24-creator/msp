@@ -70,7 +70,7 @@ function useRead<T>(url: string, retry: number) {
     if (!url) return;
     let active = true;
     api.get<T>(url).then(data => { if (active) setState({ url, retry, data }); })
-      .catch((error: Error) => { if (active) setState({ url, retry, error: error.message || "Не удалось загрузить данные" }); });
+      .catch((error: Error) => { if (active) setState(previous => ({ url, retry, data: previous?.url === url ? previous.data : undefined, error: error.message || "Не удалось загрузить данные" })); });
     return () => { active = false; };
   }, [url, retry]);
   const current = state?.url === url ? state : undefined;
@@ -159,6 +159,20 @@ export function MailingAnalytics() {
     return value && (!from || formatted(value, day) >= from) && (!to || formatted(value, day) <= to);
   });
   const campaign = campaigns.find(item => item.key === selection) ?? campaigns[0];
+  const campaignKey = campaign?.key;
+  useEffect(() => {
+    if (campaignKey !== "promo/friday-2026") return;
+    let checked = Date.now();
+    const refresh = () => {
+      if (document.visibilityState === "visible" && Date.now() - checked >= 15 * 60_000) {
+        checked = Date.now();
+        setRetry(n => n + 1);
+      }
+    };
+    const timer = window.setInterval(refresh, 60_000);
+    document.addEventListener("visibilitychange", refresh);
+    return () => { window.clearInterval(timer); document.removeEventListener("visibilitychange", refresh); };
+  }, [campaignKey]);
   const reportUrl = campaign ? endpoint + "?" + new URLSearchParams({ key: campaign.key }) : "";
   const overview = useRead<Report>(reportUrl, retry);
   const report = overview.data;
