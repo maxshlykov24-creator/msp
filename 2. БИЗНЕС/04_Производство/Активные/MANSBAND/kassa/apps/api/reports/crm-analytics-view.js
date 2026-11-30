@@ -435,7 +435,7 @@ function sourceTableHtml() {
 }
 function openSourceTableDialog() {
   dialogActions.clear();
-  show("Что дал каждый источник?", "Таблица по источникам", sourceTableHtml());
+  show("Результаты по источникам", "", sourceTableHtml());
 }
 function generalFilters(sources) {
   return `<div class="filterbar">${segment("mode", [["results", "Результаты"], ["created", "Источники"]])}${selectFilter("touch", "Касание", [["*", "Все заявки"], ["yes", "С касанием"], ["no", "Без касания"]])}${state.mode === "created" ? selectFilter("source", "Источник", [["*", "Все источники"], ...sources.map((source) => [source, source])]) : ""}</div>`;
@@ -459,14 +459,14 @@ function generalReport() {
   html += `<div class="metrics">${order.map(([key, label], index) => metric(label, fmt(groups[key].length), key === "all" ? allCaption : percent(groups[key].length, den[key]) + " " + suffix[key], () => list(label, groups[key], ""), index === 3 ? "accent" : index === 4 ? "bad" : "")).join("")}</div>`;
   if (state.mode === "created") {
     const outside = qualOutsideTarget(groups, "sources", period);
-    html += panel("Что дал каждый источник?", "", sourceTableHtml());
+    html += panel("Результаты по источникам", "", sourceTableHtml());
     const tails = [];
     if (groups.unknown.length) tails.push(`исход неизвестен ${fmt(groups.unknown.length)}`);
     if (outside.length) tails.push(`квалы без даты ${fmt(outside.length)}`);
     if (tails.length) html += `<p class="note">${tails.join(", ")}</p>`;
   } else {
     const reasons = [...new Set(groups.fail.map((deal) => deal.reason))].map((reason) => [reason, groups.fail.filter((deal) => deal.reason === reason)]).sort((a, b) => b[1].length - a[1].length);
-    html += panel("Почему сделки закрыли в провал?", "", reasons.length ? `<div class="stack">${reasons.map(([reason, group]) => barRow(reason, group.length, groups.fail.length, () => list(reason, group, ""))).join("")}</div>` : empty("Провалов за период нет."));
+    html += panel("Причины провалов", "", reasons.length ? `<div class="stack">${reasons.map(([reason, group]) => barRow(reason, group.length, groups.fail.length, () => list(reason, group, ""))).join("")}</div>` : empty("Провалов за период нет."));
     if (!addedOpen && state.outcomes.size === 3 && state.reasons.size === 0 && groups.success.length + groups.fail.length !== groups.all.length) html += `<p class="hintline">Ошибка расчёта: успех и провал не дают сумму закрытых сделок.</p>`;
   }
   return html + qualityLine(groups.all);
@@ -478,7 +478,7 @@ function qualityLine(group) {
     ["Конфликт чекбокса «Целевой»", checkboxDisagreements(group)],
     ["Нет типа клиента", group.filter((deal) => deal.pipelineId === 9601214 && deal.lane === "unknown" && !deal.laneConflict)],
     ["Нет причины провала", group.filter((deal) => deal.result === "Провал" && deal.reason === "Причина не указана")],
-    ["Этап был, дата квалификации не записана", group.filter((deal) => deal.historyComplete && deal.qualAt == null && deal.result !== "Успех" && deal.history.some((event) => isReportStage(event) && ["Встреча назначена", "Передан на сборку", "Сертификат оплачен"].includes(event.stage)))],
+    ["Этап без даты квалификации", group.filter((deal) => deal.historyComplete && deal.qualAt == null && deal.result !== "Успех" && deal.history.some((event) => isReportStage(event) && ["Встреча назначена", "Передан на сборку", "Сертификат оплачен"].includes(event.stage)))],
     ["Касание не определено", group.filter((deal) => deal.touch === "unknown")],
     ["Конфликт воронки и типа клиента", group.filter((deal) => deal.laneConflict)],
   ].filter(([, rows]) => rows.length);
@@ -521,7 +521,7 @@ function qualityReport() {
   const digest = meta.digest?.complete
     ? `<p class="note">Сейчас просрочено: задачи ${fmt(meta.digest.tasks)}, этапы ${fmt(meta.digest.stages)}.</p>`
     : `<p class="note">Сейчас просрочено в этот срез не вошло. Список открытых задач собран не полностью.</p>`;
-  return `${outcomeBar(closed, "results", period)}<div class="metrics">${cards.join("")}</div><div class="double">${groupPanel("Какие задачи просрочили?", byName, tasks.length, "taskname")}${groupPanel("На каких этапах задержались?", byStage, stages.overdue.length)}</div>${quiet.length ? `<p class="note aside">${quiet.join(", ")}</p>` : ""}${digest}`;
+  return `${outcomeBar(closed, "results", period)}<div class="metrics">${cards.join("")}</div><div class="double">${groupPanel("Просрочки по задачам", byName, tasks.length, "taskname")}${groupPanel("Просрочки по этапам", byStage, stages.overdue.length)}</div>${quiet.length ? `<p class="note aside">${quiet.join(", ")}</p>` : ""}${digest}`;
 }
 function groupPanel(title, map, total, rowClass = "") {
   const entries = [...map.entries()].sort((a, b) => b[1].length - a[1].length);
@@ -540,7 +540,7 @@ function funnelReport(logistics) {
   const rowsHtml = report.analysis.map((item) => `<button class="stage" ${reg(() => stageDetail(item, report.goal))}><span><strong>${esc(item.stage)}</strong><small>Побывали · ${item.visited.length}</small></span><span class="track"><i style="width:${item.visited.length ? 100 * item.hit.length / item.visited.length : 0}%"></i></span><span class="alignr"><b>${item.hit.length}</b><small>до цели · ${percent(item.hit.length, item.visited.length)}</small></span></button>`).join("");
   const rest = `<div class="stack">${barRow("Не были ни на одном этапе цепочки", report.remainder.length, group.length, () => list("Вне цепочки", report.remainder, ""))}${barRow("История этапа неполная", report.incomplete.length, group.length, () => list("История неполная", report.incomplete, ""))}</div>`;
   const speed = logistics && stages.length ? medianHours(group, stages) : null;
-  const speedPanel = speed ? panel("Сколько времени занимает путь?", `От «${stages[0]}» до «${stages.at(-1)}».`, `<button class="item" ${reg(() => list("Полный путь", speed.ids.map((id) => byId.get(id)).filter(Boolean), ""))}><span>Медианное время<small>${fmt(speed.ids.length)} заявок с полным путём</small></span><strong>${speed.hours == null ? "—" : fmt(speed.hours) + " ч"}</strong></button>`) : "";
+  const speedPanel = speed ? panel("Время до цели", `От «${stages[0]}» до «${stages.at(-1)}».`, `<button class="item" ${reg(() => list("Полный путь", speed.ids.map((id) => byId.get(id)).filter(Boolean), ""))}><span>Медианное время<small>${fmt(speed.ids.length)} заявок с полным путём</small></span><strong>${speed.hours == null ? "—" : fmt(speed.hours) + " ч"}</strong></button>`) : "";
   return `${logistics ? "" : outcomeBar(closed, "results", period)}<div class="filterbar">${segment("lane", [["off", "Офлайн"], ["on", "Онлайн"]])}<span class="periodlabel">По дате завершения</span></div>` +
     panel("Цель · " + (report.goal || "в живой воронке не найдена"), "", stages.length ? `<div class="stack">${rowsHtml}</div>` : empty("В живой воронке нет этапов этой цепочки.")) +
     speedPanel +
@@ -556,7 +556,7 @@ function stageDetail(item, goal) {
   }
   const why = [...byReason.entries()].sort((a, b) => b[1] - a[1]).map(([name, count]) => `<li>${esc(name)} · ${count}</li>`).join("");
   const returnTo = () => stageDetail(item, goal);
-  show(item.stage, "Цель · " + goal, `<div class="stack">${[["Побывали на этапе", item.visited], ["Дошли до цели", item.hit], ["Не дошли до цели", missed]].map(([label, group]) => `<button class="item" ${reg(() => list(label, group, "", null, returnTo), true)}><span>${label}</span><strong>${group.length}</strong></button>`).join("")}</div>${why ? `<h3 class="sectiontitle">Почему не дошли</h3><ul class="reasonlist">${why}</ul>` : ""}`);
+  show(item.stage, "Цель · " + goal, `<div class="stack">${[["Побывали на этапе", item.visited], ["Дошли до цели", item.hit], ["Не дошли до цели", missed]].map(([label, group]) => `<button class="item" ${reg(() => list(label, group, "", null, returnTo), true)}><span>${label}</span><strong>${group.length}</strong></button>`).join("")}</div>${why ? `<h3 class="sectiontitle">Причины и исходы</h3><ul class="reasonlist">${why}</ul>` : ""}`);
 }
 function queuePoint(point, limit = 40) {
   const records = point.ids.map((id) => byId.get(id)).filter(Boolean).sort((a, b) => a.created - b.created);
@@ -586,7 +586,7 @@ function queueReport() {
   const max = Math.max(...trail.map((point) => point.ids.length), 1);
   const chart = trail.length ? panel(monthly ? "Очередь на конец месяца" : "Очередь на конец дня", trail.some(point => point.uncertain) ? "Только сделки с восстановленной историей" : "", `<div class="chart">${trail.map((point) => `<button title="${dateFmt(point.at)} · ${point.ids.length}" aria-label="${dateFmt(point.at)}: ${point.ids.length} в работе" ${reg(() => queuePoint(point))}><i style="height:${Math.max(2, 100 * point.ids.length / max)}%"></i></button>`).join("")}</div><div class="axis"><span>${dateFmt(trail[0].at)} · ${fmt(trail[0].ids.length)}</span><span>${dateFmt(trail.at(-1).at)} · ${fmt(trail.at(-1).ids.length)}</span></div>`) : `<p class="note">Для выбранного периода нет точек истории очереди.</p>`;
   return `<p class="note">Очередь на ${stamp(at)}</p><div class="metrics">${metric("Открытые заявки", fmt(open.length), history.uncertain ? "без полной истории " + fmt(history.uncertain) : "включая неразобранное", () => list("Все открытые заявки", open.slice().sort((a, b) => a.created - b.created), ""))}</div>${chart}` +
-    panel("На каких этапах накопились заявки?", "", `<div class="stack">${entries.map(([stage, group]) => barRow(stage, group.length, open.length, () => list(stage, group, ""))).join("")}</div>`);
+    panel("Очередь по этапам", "", `<div class="stack">${entries.map(([stage, group]) => barRow(stage, group.length, open.length, () => list(stage, group, ""))).join("")}</div>`);
 }
 function kassaLine() {
   const cases = meta.kassaCases ?? { onlyKassa: [], closedOpen: [], amoMissing: [] };
@@ -597,7 +597,7 @@ function kassaLine() {
 function review() {
   const blockers = meta.blockers?.length ? `<ul class="reasonlist">${meta.blockers.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>` : `<p class="note">Список расхождений среза пуст.</p>`;
   const fields = meta.fieldProblems?.length ? `<p class="note">${meta.fieldProblems.map((item) => esc(item)).join("<br>")}</p>` : "";
-  return panel("Почему бейдж сверки ещё на экране", meta.reopen?.note ?? "", blockers + fields) +
+  return panel("Статус сверки", meta.reopen?.note ?? "", blockers + fields) +
     panel("Время ответа", "", meta.chat === "wazzup" ? `<p class="note aside">Сообщения Wazzup. Звонки не входят.</p>` : `<p class="note">${QUALITY_SOURCES.response.reason}</p>`) +
     panel("Касса", "", `<p class="note">${kassaLine()}</p>`) +
     `<p class="note">Период среза: ${esc(coveragePeriod.label)}. Закрыто ${fmt(coveragePeriod.closed)}, создано ${fmt(coveragePeriod.created)}. Расхождений с фильтром amo: ${fmt(coveragePeriod.discrepancies)}. Расхождений чекбокса «Целевой»: ${fmt(coveragePeriod.checkbox)}. Сдвоенных карточек: ${fmt(coveragePeriod.duplicates)}.</p>`;
