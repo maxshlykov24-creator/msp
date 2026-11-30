@@ -20,11 +20,12 @@ function findEnv(start) {
   }
   throw new Error("Файл доступа amo не найден");
 }
+const yearMode = process.argv.includes("--year");
 const probeOnly = process.argv.includes("--probe");
 const dir = process.env.CRM_ANALYTICS_DIR || "/root/.config/mansband";
 const snapshotPath = path.join(dir, "crm-analytics-snapshot.json");
 const reviewPath = path.join(dir, "crm-analytics-review.json");
-const checkpointPath = path.join(dir, "crm-analytics-checkpoint.json");
+const checkpointPath = path.join(dir, yearMode ? "crm-analytics-year-checkpoint.json" : "crm-analytics-checkpoint.json");
 
 function loadEnv(file) {
   const env = {};
@@ -56,7 +57,7 @@ async function amo(pathname, query = {}) {
   let last = 0;
   for (let attempt = 0; attempt < 6; attempt += 1) {
     try {
-      const response = await fetch(url, { headers: { Authorization: `Bearer ${env.AMOCRM_LONG_LIVED_TOKEN}` } });
+      const response = await fetch(url, { headers: { Authorization: `Bearer ${env.AMOCRM_LONG_LIVED_TOKEN}` }, signal: AbortSignal.timeout(30000) });
       last = response.status;
       if (response.status === 204) return null;
       if (response.status === 429 || response.status >= 500) {
@@ -144,7 +145,10 @@ const weekStartConfirmed = weekKey != null && Number.isInteger(Number(settings[w
 const weekStartsOn = weekStartConfirmed ? Number(settings[weekKey]) : 1;
 const now = Date.now();
 const current = periodBounds("week", now, now, timeZone, weekStartsOn);
-const week = periodBounds("week", current.from - 1, now, timeZone, weekStartsOn);
+const previousWeek = periodBounds("week", current.from - 1, now, timeZone, weekStartsOn);
+const year = periodBounds("year", now, now, timeZone);
+const week = yearMode ? { from: Math.min(year.from, previousWeek.from), to: now } : previousWeek;
+const periodLabel = (from, to) => `${new Date(from).toLocaleDateString("ru-RU", { timeZone })} — ${new Date(to - 1).toLocaleDateString("ru-RU", { timeZone })}`;
 const pipelines = (await amo("/leads/pipelines"))?._embedded?.pipelines ?? [];
 const fields = (await pages("/leads/custom_fields", "custom_fields", {}, 20)).rows;
 const fieldProblems = catalogProblems(fields);
@@ -205,16 +209,24 @@ if (probeOnly && !process.argv.includes("--full")) {
   process.exit(0);
 }
 
-async function leadsBetween(field, fromMs, toMs) {
+async function pipelineLeads(pipeline, field, from, to) {
+  const page = await pages("/leads", "leads", {
+    "filter[pipeline_id]": pipeline,
+    [`filter[${field}][from]`]: Math.floor(from / 1000),
+    [`filter[${field}][to]`]: Math.floor((to - 1) / 1000),
+    with: "contacts",
+  }, 80);
+  if (page.complete || !yearMode || to - from <= 86400000) return page;
+  const middle = Math.floor((from + to) / 2000) * 1000;
+  const first = await pipelineLeads(pipeline, field, from, middle);
+  const second = await pipelineLeads(pipeline, field, middle, to);
+  return { rows: [...first.rows, ...second.rows], complete: first.complete && second.complete };
+}
+async function leadsBetween(field, from, to) {
   const rows = [];
   let complete = true;
   for (const pipeline of REPORT_PIPELINES) {
-    const page = await pages("/leads", "leads", {
-      "filter[pipeline_id]": pipeline,
-      [`filter[${field}][from]`]: Math.floor(fromMs / 1000),
-      [`filter[${field}][to]`]: Math.floor((toMs - 1) / 1000),
-      with: "contacts",
-    }, 80);
+    const page = await pipelineLeads(pipeline, field, from, to);
     rows.push(...page.rows);
     complete &&= page.complete;
   }
@@ -262,7 +274,7 @@ let checkpoint = null;
 if (fs.existsSync(checkpointPath)) {
   try {
     const saved = JSON.parse(fs.readFileSync(checkpointPath, "utf8"));
-    if (saved.weekFrom === week.from && saved.weekTo === week.to && saved.leads) checkpoint = saved;
+    if (saved.weekFrom === week.from && (yearMode || saved.weekTo === week.to) && saved.leads) checkpoint = saved;
   } catch {
     checkpoint = null;
   }
@@ -349,6 +361,59 @@ function wazzupMessages(rows, byTalk = new Map()) {
   }
   return messages;
 }
+async function readYearCards(ids) {
+  const eligible = ids.filter(id => byId.has(id));
+  for (let index = 0; index < eligible.length; index += 40) {
+    const group = eligible.slice(index, index + 40);
+    const members = new Set(group);
+    const tasks = new Map(group.map(id => [id, []]));
+    if (tasksAvailable) {
+      for (const completed of [0, 1]) {
+        const res = await pages("/tasks", "tasks", {
+          "filter[entity_type]": "leads", "filter[entity_id][]": group, "filter[is_completed]": completed,
+        });
+        if (!res.complete || res.rows.some(row => !members.has(Number(row.entity_id)) || row.entity_type !== "leads"))
+          throw new Error("incomplete year tasks");
+        for (const task of res.rows) tasks.get(Number(task.entity_id)).push(task);
+      }
+    }
+    const needEvents = group.filter(id => {
+      const saved = checkpoint.leads[id];
+      return !saved?.eventsComplete || saved.updatedAt !== byId.get(id).updated_at;
+    });
+    for (let offset = 0; eventsAvailable && offset < needEvents.length; offset += 10) {
+      const slice = needEvents.slice(offset, offset + 10);
+      const wanted = new Set(slice);
+      const res = await pages("/events", "events", {
+        "filter[entity]": "lead", "filter[entity_id][]": slice, "filter[type]": "lead_status_changed",
+      });
+      if (!res.complete || res.rows.some(row => !wanted.has(Number(row.entity_id)) || row.entity_type !== "lead"))
+        throw new Error("incomplete year stages");
+      const perLead = new Map(slice.map(id => [id, []]));
+      for (const e of res.rows) perLead.get(Number(e.entity_id)).push({
+        id: e.id, created_at: e.created_at, value_before: e.value_before, value_after: e.value_after,
+      });
+      for (const id of slice) checkpoint.leads[id] = {
+        ...checkpoint.leads[id], events: perLead.get(id), eventsComplete: true, updatedAt: byId.get(id).updated_at,
+      };
+    }
+    for (const id of group) checkpoint.leads[id] = {
+      ...checkpoint.leads[id],
+      tasksComplete: tasksAvailable,
+      tasks: [...new Map(tasks.get(id).map(task => [task.id, task])).values()].map(task => ({
+        id: task.id, text: taskTitle(task.text), complete_till: task.complete_till, is_completed: task.is_completed,
+        updated_at: task.updated_at, responsible_user_id: task.responsible_user_id, entity_id: task.entity_id,
+      })),
+    };
+    if (index % 400 === 0) {
+      writePrivate(checkpointPath, checkpoint);
+      console.log(JSON.stringify({ yearCards: Math.min(index + 40, eligible.length), total: eligible.length }));
+    }
+  }
+  writePrivate(checkpointPath, checkpoint);
+  return true;
+}
+
 async function storeCard(id, allowDisable) {
   const savedLead = checkpoint.leads[id];
   const needsEvents = eventsAvailable && !savedLead?.eventsComplete;
@@ -394,6 +459,7 @@ async function storeCard(id, allowDisable) {
   return "read";
 }
 async function readCards(ids, allowDisable) {
+  if (yearMode) return readYearCards(ids);
   let done = 0;
   for (const id of ids) {
     const status = await storeCard(id, allowDisable);
@@ -408,53 +474,9 @@ async function readCards(ids, allowDisable) {
   writePrivate(checkpointPath, checkpoint);
   return true;
 }
-const weekIds = [...byId.keys()];
-await readCards(weekIds, true);
-const unread = weekIds.filter((id) => {
-  const saved = checkpoint.leads[id];
-  if (!saved) return eventsAvailable || tasksAvailable;
-  return (eventsAvailable && !saved.eventsComplete) || (tasksAvailable && !saved.tasksComplete);
-});
-if (unread.length) {
-  writePrivate(reviewPath, { partial: true, reason: "Карточки прочитаны не до конца, срез не опубликован", count: unread.length, at: new Date().toISOString() });
-  throw new Error(`incomplete cards ${unread.length}`);
-}
-const chatFrom = week.from - CHAT_LOOKBACK_DAYS * 24 * 60 * 60 * 1000;
-for (const id of weekIds) {
-  const saved = checkpoint.leads[id];
-  if (!saved) continue;
-  saved.messages = [];
-  saved.messagesComplete = false;
-}
-try {
-  const journal = await collectWazzup(weekIds, chatFrom, now + 1000);
-  const marks = await pages("/events", "events", {
-    "filter[type][]": ["conversation_answered", "talk_closed"],
-    "filter[created_at][from]": Math.floor(chatFrom / 1000),
-    "filter[created_at][to]": Math.floor((now + 1000) / 1000),
-  }, 40);
-  if (journal.complete && marks.complete) {
-    const byTalk = talkMarks(marks.rows);
-    let leadsWithMessages = 0;
-    let dismissals = 0;
-    for (const id of weekIds) {
-      const saved = checkpoint.leads[id];
-      if (!saved) continue;
-      saved.messages = wazzupMessages(journal.byLead.get(Number(id)) ?? [], byTalk);
-      saved.messagesComplete = true;
-      dismissals += saved.messages.filter((item) => item.dir === "dismiss").length;
-      if (saved.messages.length) leadsWithMessages += 1;
-    }
-    console.log(JSON.stringify({ chat: "wazzup", leadsWithMessages, dismissals, markEvents: marks.rows.length }));
-  } else {
-    console.log(JSON.stringify({ chat: journal.complete ? "marks-partial" : "partial", markEvents: marks.rows.length, marksComplete: marks.complete }));
-  }
-} catch (error) {
-  console.log(JSON.stringify({ chat: "error", message: error.message }));
-}
-writePrivate(checkpointPath, checkpoint);
-const archiveFrom = queueArchiveStart(now, timeZone);
-const archiveFetch = await leadsBetween("closed_at", archiveFrom, now + 1000);
+const rangeIds = [...byId.keys()];
+const archiveFrom = yearMode ? week.from : queueArchiveStart(now, timeZone);
+const archiveFetch = yearMode ? closedFetch : await leadsBetween("closed_at", archiveFrom, now + 1000);
 const openFetch = await openLeads();
 const extraIds = [];
 function takeLead(lead) {
@@ -465,7 +487,7 @@ function takeLead(lead) {
 if (archiveFetch.complete) for (const lead of archiveFetch.rows) takeLead(lead);
 if (openFetch.complete) for (const lead of openFetch.rows) takeLead(lead);
 let extraCards = true;
-if (extraIds.length) {
+if (extraIds.length && !yearMode) {
   try {
     extraCards = await readCards(extraIds, false);
   } catch (error) {
@@ -482,29 +504,98 @@ console.log(JSON.stringify({
   extraCards,
 }));
 
+const weekIds = yearMode ? [...byId.keys()] : rangeIds;
+await readCards(weekIds, true);
+const unread = weekIds.filter((id) => {
+  const saved = checkpoint.leads[id];
+  if (!saved) return eventsAvailable || tasksAvailable;
+  return (eventsAvailable && !saved.eventsComplete) || (tasksAvailable && !saved.tasksComplete);
+});
+if (unread.length) {
+  writePrivate(reviewPath, { partial: true, reason: "Карточки прочитаны не до конца, срез не опубликован", count: unread.length, at: new Date().toISOString() });
+  throw new Error(`incomplete cards ${unread.length}`);
+}
+const chatFrom = week.from - CHAT_LOOKBACK_DAYS * 24 * 60 * 60 * 1000;
+async function chatPeriod(ids, from, to) {
+  const merged = new Map();
+  const marks = [];
+  // Each range is independently paginated. Adjacent ranges share no seconds.
+  for (let cursor = from; cursor < to; ) {
+    const end = yearMode ? Math.min(to, cursor + 14 * 86400000) : to;
+    const journal = await collectWazzup(ids, cursor, end - 1);
+    const slice = await pages("/events", "events", {
+      "filter[type][]": ["conversation_answered", "talk_closed"],
+      "filter[created_at][from]": Math.floor(cursor / 1000),
+      "filter[created_at][to]": Math.floor((end - 1) / 1000),
+    }, yearMode ? 120 : 40);
+    if (!journal.complete || !slice.complete) return { complete: false };
+    for (const [id, batch] of journal.byLead) {
+      const list = merged.get(id) ?? [];
+      list.push(...batch);
+      merged.set(id, list);
+    }
+    marks.push(...slice.rows);
+    cursor = end;
+  }
+  return { complete: true, byLead: merged, marks };
+}
+for (const id of weekIds) {
+  const saved = checkpoint.leads[id];
+  if (!saved) continue;
+  saved.messages = [];
+  saved.messagesComplete = false;
+}
+try {
+  const journal = await chatPeriod(weekIds, chatFrom, now + 1000);
+  if (journal.complete) {
+    const byTalk = talkMarks(journal.marks);
+    let leadsWithMessages = 0;
+    let dismissals = 0;
+    for (const id of weekIds) {
+      const saved = checkpoint.leads[id];
+      if (!saved) continue;
+      saved.messages = wazzupMessages(journal.byLead.get(Number(id)) ?? [], byTalk);
+      saved.messagesComplete = true;
+      dismissals += saved.messages.filter((item) => item.dir === "dismiss").length;
+      if (saved.messages.length) leadsWithMessages += 1;
+    }
+    console.log(JSON.stringify({ chat: "wazzup", leadsWithMessages, dismissals, markEvents: journal.marks.length }));
+  } else {
+    console.log(JSON.stringify({ chat: "partial" }));
+  }
+} catch (error) {
+  console.log(JSON.stringify({ chat: "error", message: error.message }));
+}
+if (yearMode) checkpoint.leads = Object.fromEntries(weekIds.map(id => [id, checkpoint.leads[id]]));
+writePrivate(checkpointPath, checkpoint);
 function build(lead) {
   const saved = checkpoint.leads[lead.id] ?? { events: [], tasks: [], eventsComplete: false, tasksComplete: false };
   const created = Number(lead.created_at) * 1000;
   const history = historyFrom(saved.events, names, created);
-  const terminal = history.some((event) => event.stage === "Успех" || event.stage === "Провал");
+  const stage = names.get(`${lead.pipeline_id}:${lead.status_id}`) ?? "";
   const closedStatus = lead.status_id === WON || lead.status_id === LOST;
-  const historyComplete = saved.eventsComplete && (!closedStatus || terminal);
+  const last = history.at(-1);
+  const terminal = history.some((event) => event.stage === "Успех" || event.stage === "Провал");
+  const historyComplete = saved.eventsComplete && (yearMode
+    ? (last?.pipelineId === lead.pipeline_id && last?.stage === stage) || (!last && !closedStatus && !!stage)
+    : (!closedStatus || terminal));
+  if (yearMode && historyComplete && !last) history.push({ stage, at: created, pipelineId: lead.pipeline_id });
   const createdInTerminal = historyComplete && history.length > 0 && history.every((event) => event.stage === "Успех" || event.stage === "Провал");
   const link = linkField ? (lead.custom_fields_values ?? []).find((field) => field.field_id === linkField.id)?.values?.[0]?.value : null;
   const kassaNumber = kassaNumberFromLink(link, lead.id);
   const touch = classifyTouch({
     historyComplete, history, createdInTerminal, kassaCreated: false, priorOpenLead: false, priorLeadKnown: null,
   });
-  const stage = names.get(`${lead.pipeline_id}:${lead.status_id}`) ?? "";
   return normalizeLead(lead, users, {
     history, historyComplete, touch: touch.touch, stage,
     unsorted: types.get(`${lead.pipeline_id}:${lead.status_id}`) === 1,
     kassaNumber: kassaNumber,
-    tasks: saved.tasks.map((task) => ({
+    tasks: (saved.tasks ?? []).map((task) => ({
       id: task.id, name: task.text || "Задача", due: Number(task.complete_till) * 1000,
       done: task.is_completed ? Number(task.updated_at) * 1000 : null,
       responsibleId: task.responsible_user_id, completion: "updated_at",
     })),
+    tasksComplete: saved.tasksComplete,
     messages: saved.messagesComplete ? (saved.messages ?? []) : null,
   });
 }
@@ -515,8 +606,8 @@ const results = general(deals, "results", bounds, {});
 const sources = general(deals, "sources", bounds, {});
 const disagreements = [];
 for (const deal of results.all) {
-  const target = isTarget(deal, bounds.cut, "results");
-  const qual = isQual(deal, bounds.cut, "results");
+  const target = isTarget(deal, bounds.cut - 1, "results");
+  const qual = isQual(deal, bounds.cut - 1, "results");
   if (results.target.some((row) => row.id === deal.id) !== target) disagreements.push({ id: deal.id, kind: "target" });
   if (results.qual.some((row) => row.id === deal.id) !== qual) disagreements.push({ id: deal.id, kind: "qual" });
   if ((deal.result === "Успех") !== results.success.some((row) => row.id === deal.id)) disagreements.push({ id: deal.id, kind: "success" });
@@ -552,8 +643,8 @@ for (const deal of results.all) {
 const checkbox = checkboxDisagreements(deals.filter((deal) => deal.closed != null && deal.closed >= week.from && deal.closed < week.to));
 const reopenScan = await pages("/events", "events", {
   "filter[entity]": "lead", "filter[type]": "lead_status_changed",
-  "filter[created_at][from]": Math.floor(week.from / 1000),
-  "filter[created_at][to]": Math.floor((week.to - 1) / 1000),
+  "filter[created_at][from]": Math.floor(previousWeek.from / 1000),
+  "filter[created_at][to]": Math.floor((previousWeek.to - 1) / 1000),
 }, 12);
 const reopened = reopenScan.rows.find((event) => {
   const before = Number(event.value_before?.[0]?.lead_status?.id);
@@ -644,9 +735,10 @@ const meta = {
   builtAt: new Date(now).toISOString(),
   timeZone, timezoneConfirmed, weekStartsOn, weekStartConfirmed, fieldProblems, eventsAvailable, tasksAvailable,
   kassa: kassaState, accepted: gate.accepted, blockers: gate.blockers,
-  week: {
+  week: { from: previousWeek.from, to: previousWeek.to, label: periodLabel(previousWeek.from, previousWeek.to) },
+  range: {
     from: week.from, to: week.to,
-    label: `${new Date(week.from).toLocaleDateString("ru-RU", { timeZone })} — ${new Date(week.to - 1).toLocaleDateString("ru-RU", { timeZone })}`,
+    label: periodLabel(week.from, week.to),
     closed: results.all.length, created: sources.all.length, discrepancies: disagreements.length,
     checkbox: checkbox.length, duplicates: results.all.filter((deal) => deal.duplicate).length,
     unknownTouch: results.all.filter((deal) => deal.touch === "unknown").length,
@@ -657,6 +749,7 @@ const meta = {
     complete: true, closedFrom: week.from, closedTo: week.to, createdFrom: week.from, createdTo: week.to,
   },
   queueHistory: archiveFetch.complete && openFetch.complete ? "closed_at" : "not_archive",
+  yearCoverage: yearMode,
   queueArchiveFrom: archiveFetch.complete && openFetch.complete ? archiveFrom : null,
   queueComplete: openFetch.complete,
   chat: weekIds.every((id) => checkpoint.leads[id]?.messagesComplete) ? "wazzup" : "missing",
@@ -701,7 +794,7 @@ writePrivate(reviewPath, {
 });
 console.log(JSON.stringify({
   accepted: gate.accepted, blockers: gate.blockers, closed: results.all.length, created: sources.all.length,
-  discrepancies: disagreements.length, checkbox: checkbox.length, duplicates: meta.week.duplicates,
+  discrepancies: disagreements.length, checkbox: checkbox.length, duplicates: meta.range.duplicates,
   unknownTouch: meta.week.unknownTouch,
   kassa: kassaState, onlyKassa: kassa.onlyKassa.length, amoMissing: kassa.amoMissing.length, closedOpen: kassa.closedOpen.length,
   reopenVerified,

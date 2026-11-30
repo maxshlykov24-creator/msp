@@ -40,7 +40,7 @@ let dialogActions = new Map();
 let serial = 0;
 const state = { kind: "week", date: meta.week.from + 3600000, mode: "results", source: "*", touch: "*", lane: "off", explain: false, outcomes: new Set(["success", "fail", "open"]), reasons: new Set(), reasonMenu: false, reasonQuery: "", reasonFocus: false, reasonCaret: 0 };
 function reg(fn, dialog = false) { const key = String(++serial); (dialog ? dialogActions : actions).set(key, fn); return `data-act="${key}"`; }
-function nav(next) { if (!Object.hasOwn(titles, next)) return; if (drawer.open) closeDrawer(); state.reasonMenu = false; state.reasonQuery = ""; if (!embedded && location.hash !== "#" + next) { location.hash = next; return; } page = next; render(); window.scrollTo(0, 0); }
+function nav(next) { if (!Object.hasOwn(titles, next)) return; if (next === "queue" && page === "home") state.date = builtAt; if (drawer.open) closeDrawer(); state.reasonMenu = false; state.reasonQuery = ""; if (!embedded && location.hash !== "#" + next) { location.hash = next; return; } page = next; render(); window.scrollTo(0, 0); }
 addEventListener("hashchange", () => { page = Object.hasOwn(titles, location.hash.slice(1)) ? location.hash.slice(1) : "home"; if (drawer.open) closeDrawer(); render(); window.scrollTo(0, 0); });
 document.addEventListener("click", (event) => { const el = event.target.closest("[data-page],[data-act]"); if (!el) return; if (el.dataset.page) nav(el.dataset.page); else (dialogActions.get(el.dataset.act) ?? actions.get(el.dataset.act))?.(); });
 document.addEventListener("click", (event) => { if (!state.reasonMenu || event.target.closest(".reasonbox")) return; state.reasonMenu = false; state.reasonQuery = ""; if (!event.target.closest("[data-act],[data-page],input,button,a,label")) render(); }, true);
@@ -75,6 +75,7 @@ function show(title, note, html, scroll = 0, back = null) {
   drawer.querySelector(".sheet").scrollTop = scroll;
 }
 const empty = (text) => `<div class="empty"><strong>Нет записей</strong>${text}</div>`;
+const coveragePeriod = meta.range ?? meta.week;
 const bounds = () => periodBounds(state.kind, state.date, builtAt, tz, meta.weekStartsOn);
 const modeOf = () => state.mode === "created" ? "sources" : "results";
 const ready = () => periodCovered(modeOf(), bounds(), meta.coverage);
@@ -128,7 +129,7 @@ function list(title, records, explain, timeOf, returnTo) {
 }
 function detail(deal, back) {
   dialogActions.clear();
-  const cut = bounds().cut;
+  const cut = bounds().cut - 1;
   const target = isTarget(deal, cut, modeOf());
   const qual = isQual(deal, cut, modeOf());
   const props = [["Создана", stamp(deal.created)], ["Канал", CHANNEL[deal.lane] ?? "Канал не определён"], ["Источник", deal.source], ["Касание", touchText[deal.touch] ?? touchText.unknown], ["Ответственный", deal.owner], ["Целевая · квал", `${target ? "Да" : "Нет"} · ${qual ? "Да" : "Нет"}`]];
@@ -158,29 +159,33 @@ function archivedQueue() {
 }
 function home() {
   const period = bounds();
-  const closed = periodCovered("results", period, meta.coverage) ? cohort(deals, "results", period, {}) : [];
+  const covered = periodCovered("results", period, meta.coverage);
+  const closed = covered ? cohort(deals, "results", period, {}) : [];
   const logistics = chain("logistics", state.lane, new Set(meta.liveStages));
   const goal = logistics.at(-1) ?? "";
   const delivered = closed.filter((deal) => deal.lane === state.lane && deal.historyComplete && deal.history.some((event) => isReportStage(event) && event.stage === goal));
   const queue = meta.queueComplete ? queueAt(deals, builtAt) : [];
   const trail = archivedQueue();
-  const crm = openButton("crm", "entry hero", `<h2>Статистика CRM</h2><div class="cardfoot"><div><div class="big">${closed.length ? fmt(closed.length) : "—"}</div><div class="caption">${closed.length ? "завершено за период" : "период вне среза"}</div></div></div>`);
-  const log = openButton("log", "entry log", `<h2>Логистика</h2><div class="cardfoot"><div><div class="big">${closed.length ? fmt(delivered.length) : "—"}</div><div class="caption">${esc(CHANNEL[state.lane] + " · " + (goal || "цель не найдена в живой воронке"))}</div></div></div>`);
+  const crm = openButton("crm", "entry hero", `<h2>Статистика CRM</h2><div class="cardfoot"><div><div class="big">${covered ? fmt(closed.length) : "—"}</div><div class="caption">${covered ? "завершено за период" : "период вне среза"}</div></div></div>`);
+  const log = openButton("log", "entry log", `<h2>Логистика</h2><div class="cardfoot"><div><div class="big">${covered && goal ? fmt(delivered.length) : "—"}</div><div class="caption">${esc(CHANNEL[state.lane] + " · " + (goal || "цель не найдена в живой воронке"))}</div></div></div>`);
   const mailingCard = '<h2>Рассылки</h2><div class="cardfoot"><span class="caption">Отправки, ответы и покупки</span></div>';
   const mailings = embedded
     ? `<button type="button" class="entry mailings" ${reg(() => parent.postMessage({ type: "kassa-report-mailings" }, "*"))}>${mailingCard}</button>`
     : `<a class="entry mailings" href="https://mansband-kassa.ru/#crm-analytics/mailings">${mailingCard}</a>`;
-  return `<p class="main-period">Срез ${stamp(builtAt)} · ${meta.week.label}</p><div class="cards overview-cards">${crm}${log}${mailings}</div>` +
+  return `<p class="main-period">Срез ${stamp(builtAt)}</p><div class="cards overview-cards">${crm}${log}${mailings}</div>` +
     openButton("queue", "entry wide", `<div class="cardtitle"><div><h2>Сейчас в работе</h2></div></div><div class="flex">${spark(trail.map((point) => point.ids.length))}<strong class="big">${meta.queueComplete ? fmt(queue.length) : "—"}</strong></div>`) +
     `<h2 class="sectiontitle">Следующие разделы</h2><div class="futuregrid">${["Товары", "Консультанты"].map((label) => `<div class="future"><h3>${label}</h3><span class="chip">В планах</span></div>`).join("")}</div>`;
 }
 function crm() { return `<div class="three">${[["quality", "Качество работы"], ["general", "Общая статистика"], ["effect", "Эффективность"]].map(([target, title]) => openButton(target, "entry", `<h2>${title}</h2>`)).join("")}</div>`; }
-function segment(key, options) { return `<div class="seg">${options.map(([value, label]) => `<button aria-pressed="${state[key] === value}" ${reg(() => { state[key] = value; render(); })}>${label}</button>`).join("")}</div>`; }
+function segment(key, options) { return `<div class="seg">${options.map(([value, label]) => `<button aria-pressed="${state[key] === value}" ${reg(() => { state[key] = value; if (key === "kind" && value === "year") state.date = builtAt; render(); })}>${label}</button>`).join("")}</div>`; }
 function shift(dir) { const period = bounds(); state.date = dir < 0 ? period.from - 3600000 : period.to + 3600000; render(); }
 function toolbar() {
   const period = bounds();
   const cut = period.cut < period.to;
-  return `<div class="toolbar">${segment("kind", [["day", "День"], ["week", "Неделя"], ["month", "Месяц"], ["year", "Год"]])}<div class="cal"><button class="step" aria-label="Предыдущий период" ${reg(() => shift(-1))}>${ic("left")}</button><input class="date" type="date" id="anchor" aria-label="Дата внутри периода" value="${dayKey(state.date)}"><button class="step" aria-label="Следующий период" ${reg(() => shift(1))}>${ic("right")}</button></div><span class="periodlabel">${dateFmt(period.from)} – ${dateFmt(period.cut - 1)}${cut ? " · период обрезан временем среза" : ""}</span></div>`;
+  const rangeText = period.cut > period.from ? `${dateFmt(period.from)} – ${dateFmt(period.cut - 1)}` : "Период ещё не начался";
+  const backDisabled = period.from <= coveragePeriod.from ? "disabled" : "";
+  const forwardDisabled = period.to >= builtAt ? "disabled" : "";
+  return `<div class="toolbar">${segment("kind", [["day", "День"], ["week", "Неделя"], ["month", "Месяц"], ["year", "Год"]])}<div class="cal"><button class="step" aria-label="Предыдущий период" ${backDisabled} ${reg(() => shift(-1))}>${ic("left")}</button><input class="date" type="date" id="anchor" aria-label="Дата внутри периода" min="${dayKey(coveragePeriod.from)}" max="${dayKey(builtAt)}" value="${dayKey(state.date)}"><button class="step" aria-label="Следующий период" ${forwardDisabled} ${reg(() => shift(1))}>${ic("right")}</button></div><span class="periodlabel">${rangeText}${cut && period.cut > period.from ? " · на " + stamp(builtAt) : ""}</span></div>`;
 }
 function select(key, label, options) { return `<label class="filter">${label}<select data-select="${key}">${options.map(([value, name]) => `<option value="${esc(value)}" ${state[key] === value ? "selected" : ""}>${esc(name)}</option>`).join("")}</select></label>`; }
 document.addEventListener("change", (event) => {
@@ -243,9 +248,14 @@ function outcomeBar(rows, mode, period) {
   return `<div class="filterbar"><fieldset class="checks"><span class="checks-kicker">Исход</span>${checks}</fieldset><div class="reasonbox${state.reasonMenu ? " is-open" : ""}"><button type="button" class="reason-trigger" aria-haspopup="listbox" aria-expanded="${state.reasonMenu}" ${reg(() => { state.reasonMenu = !state.reasonMenu; if (state.reasonMenu) state.reasonFocus = true; else state.reasonQuery = ""; render(); })}><span class="reason-kicker">Причина провала</span><span class="reason-value${picked.length ? "" : " is-all"}">${esc(summary)}</span><svg class="reason-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>${menu}</div></div>`;
 }
 function pickedDeals(rows, mode, period) {
-  const openRows = mode === "results" ? queueAt(deals, Math.max(period.from, period.cut - 1)) : [];
+  const at = period.cut - 1;
+  const historical = meta.yearCoverage && period.cut < builtAt;
+  const openRows = mode !== "results" ? [] : historical
+    ? historicalQueueAt(deals, at).rows
+    : queueAt(deals, at);
   const picked = restrictDeals(rows, openRows, mode, period, { outcomes: state.outcomes, reasons: state.reasons });
-  const addedOpen = picked.some((deal) => !rows.includes(deal));
+  const closedIds = new Set(rows.map(deal => deal.id));
+  const addedOpen = picked.some(deal => !closedIds.has(deal.id));
   return { picked, addedOpen };
 }
 function metric(name, value, sub, fn, tone = "") { return `<button class="metric" ${reg(fn)}><span>${name}</span><strong class="${tone}">${value}</strong><small>${sub}</small></button>`; }
@@ -327,15 +337,19 @@ function qualityReport() {
   const group = picked;
   const tasks = overdueTasks(group, tz);
   const stages = overdueStages(group, builtAt);
-  const replies = responseSummary(group, tz);
-  const audit = replyAudit(group, tz);
+  const conversations = group.map(deal => Array.isArray(deal.messages)
+    ? { ...deal, messages: deal.messages.filter(message => message.at < period.cut) }
+    : deal);
+  const replies = responseSummary(conversations, tz);
+  const audit = replyAudit(conversations, tz);
+  const tasksReady = meta.tasksAvailable !== false && group.every(deal => deal.tasksComplete !== false);
   const missingChats = group.filter(deal => !Array.isArray(deal.messages)).length;
   const chatReady = meta.chat === "wazzup" && !missingChats;
   const chatGap = missingChats ? `Нет журнала Wazzup у сделок: ${fmt(missingChats)}` : QUALITY_SOURCES.response.reason;
   const cards = [
     metric("Среднее время ответа", chatReady ? (replies.mean == null ? "—" : fmt(replies.mean) + " мин") : "нет источника", chatReady ? (replies.count ? fmt(replies.count) + " " + plural(replies.count, "ответ", "ответа", "ответов") + " · 10–23" : "нет ответов") : chatGap, () => chatReady ? openReplyList("Ответы Wazzup", audit) : missingSource("Среднее время ответа", chatGap)),
     metric("Долгие ответы", chatReady ? fmt(audit.slow.length) : "—", chatReady ? (audit.slow.length ? `от ${fmt(Math.ceil(audit.cutoff))} мин или без ответа` : "все ответы короче порога") : chatGap, () => chatReady ? openReplyList("Долгие ответы", audit, true) : missingSource("Долгие ответы", chatGap), audit.slow.length ? "bad" : ""),
-    metric("Просроченные задачи", fmt(tasks.length), "задач", () => list("Просроченные задачи", tasks.map((row) => row.deal), "")),
+    metric("Просроченные задачи", tasksReady ? fmt(tasks.length) : "—", tasksReady ? "задач" : "история недоступна", () => tasksReady ? list("Просроченные задачи", tasks.map((row) => row.deal), "") : missingSource("Просроченные задачи", "История задач неполная.")),
     metric("Просроченные этапы", fmt(stages.overdue.length), "этапов", () => list("Просроченные этапы", stages.overdue.map((row) => row.deal), "")),
   ];
   const byName = new Map();
@@ -395,42 +409,49 @@ function queuePoint(point, limit = 40) {
     const then = stageAt(deal, point.at);
     return `<button class="item" ${reg(() => detail(deal, listBack), true)}><span><strong>${deal.id}</strong> · ${esc(then || "этап на эту дату не восстановлен")}<small>${esc(dateFmt(deal.created) + " · открыта на конец дня")}</small></span></button>`;
   }).join("");
-  show("В работе · " + dateFmt(point.at), `${fmt(records.length)} заявок`, (items || empty("На конец этого дня открытых заявок нет.")) + (limit < records.length ? `<p class="actions"><button class="pill" ${reg(() => queuePoint(point, limit + 60), true)}>Показать ещё</button></p>` : ""));
+  show("В работе · " + dateFmt(point.at), `${fmt(records.length)} заявок${point.uncertain ? " · без полной истории " + fmt(point.uncertain) : ""}`, (items || empty("На конец этого дня открытых заявок нет.")) + (limit < records.length ? `<p class="actions"><button class="pill" ${reg(() => queuePoint(point, limit + 60), true)}>Показать ещё</button></p>` : ""));
 }
 function queueReport() {
   if (!meta.queueComplete) return `<div class="empty"><strong>Очередь не опубликована</strong>Список открытых сделок прочитан не полностью. Частичное число не показывается.</div>`;
-  const open = queueAt(deals, builtAt);
+  const period = bounds();
+  if (meta.yearCoverage && !periodCovered("results", period, meta.coverage)) return uncovered();
+  const at = period.cut >= builtAt || !meta.yearCoverage ? builtAt : period.cut - 1;
+  const history = at < builtAt ? historicalQueueAt(deals, at) : { rows: queueAt(deals, builtAt), uncertain: 0 };
+  const open = history.rows;
   const byStage = new Map();
-  for (const deal of open) { const stage = deal.stage || "Этап не прочитан"; const list = byStage.get(stage) ?? []; list.push(deal); byStage.set(stage, list); }
+  for (const deal of open) { const stage = (at < builtAt ? stageAt(deal, at) : deal.stage) || "Этап не прочитан"; const list = byStage.get(stage) ?? []; list.push(deal); byStage.set(stage, list); }
   const entries = [...byStage.entries()].sort((a, b) => b[1].length - a[1].length);
-  const trail = archivedQueue();
+  let trail = archivedQueue();
+  if (meta.yearCoverage && meta.queueArchiveFrom != null) {
+    trail = state.kind === "year" ? monthlyQueueHistory(deals, period, tz) : dailyQueueHistory(deals, period, tz);
+  }
   const max = Math.max(...trail.map((point) => point.ids.length), 1);
-  const chart = trail.length ? panel("Очередь на конец дня", "", `<div class="chart">${trail.map((point) => `<button title="${dateFmt(point.at)} · ${point.ids.length}" aria-label="${dateFmt(point.at)}: ${point.ids.length} в работе" ${reg(() => queuePoint(point))}><i style="height:${Math.max(2, 100 * point.ids.length / max)}%"></i></button>`).join("")}</div><div class="axis"><span>${dateFmt(trail[0].at)} · ${fmt(trail[0].ids.length)}</span><span>${dateFmt(trail.at(-1).at)} · ${fmt(trail.at(-1).ids.length)}</span></div>`) : `<p class="note">История по дням в этот срез не вошла. Список сделок, закрытых за эти дни, прочитан не полностью.</p>`;
-  return `<p class="note">Срез на ${stamp(builtAt)}</p><div class="metrics">${metric("Открытые заявки", fmt(open.length), "включая неразобранное", () => list("Все открытые заявки", open.slice().sort((a, b) => a.created - b.created), ""))}</div>${chart}` +
+  const chart = trail.length ? panel(state.kind === "year" && meta.yearCoverage ? "Очередь на конец месяца" : "Очередь на конец дня", trail.some(point => point.uncertain) ? "Только сделки с восстановленной историей" : "", `<div class="chart">${trail.map((point) => `<button title="${dateFmt(point.at)} · ${point.ids.length}" aria-label="${dateFmt(point.at)}: ${point.ids.length} в работе" ${reg(() => queuePoint(point))}><i style="height:${Math.max(2, 100 * point.ids.length / max)}%"></i></button>`).join("")}</div><div class="axis"><span>${dateFmt(trail[0].at)} · ${fmt(trail[0].ids.length)}</span><span>${dateFmt(trail.at(-1).at)} · ${fmt(trail.at(-1).ids.length)}</span></div>`) : `<p class="note">Для выбранного периода нет точек истории очереди.</p>`;
+  return `<p class="note">Очередь на ${stamp(at)}</p><div class="metrics">${metric("Открытые заявки", fmt(open.length), history.uncertain ? "без полной истории " + fmt(history.uncertain) : "включая неразобранное", () => list("Все открытые заявки", open.slice().sort((a, b) => a.created - b.created), ""))}</div>${chart}` +
     panel("На каких этапах накопились заявки?", "", `<div class="stack">${entries.map(([stage, group]) => barRow(stage, group.length, open.length, () => list(stage, group, ""))).join("")}</div>`);
 }
 function kassaLine() {
   const cases = meta.kassaCases ?? { onlyKassa: [], closedOpen: [], amoMissing: [] };
-  if (meta.kassa === "checked") return "Продажи кассы за эту неделю сверены и в число CRM не добавлялись.";
+  if (meta.kassa === "checked") return "Продажи кассы за период среза сверены.";
   if (meta.kassa === "mismatch") return `Касса расходится с amo: только в кассе ${fmt(cases.onlyKassa.length)}, сделка вне среза amo ${fmt(cases.amoMissing.length)}, касса закрыта при открытой сделке ${fmt(cases.closedOpen.length)}, при провале в amo ${cases.closedLost ? fmt(cases.closedLost.length) : "не проверено"}.`;
-  return "Касса за эту неделю не прочитана. Продажа, которая есть только в кассе, в число CRM не добавляется и в этом срезе не выдумана.";
+  return "Продажи кассы за период среза недоступны для сверки.";
 }
 function review() {
-  const blockers = meta.blockers?.length ? `<ul class="reasonlist">${meta.blockers.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>` : `<p class="note">Список расхождений этой недели пуст.</p>`;
+  const blockers = meta.blockers?.length ? `<ul class="reasonlist">${meta.blockers.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>` : `<p class="note">Список расхождений среза пуст.</p>`;
   const fields = meta.fieldProblems?.length ? `<p class="note">${meta.fieldProblems.map((item) => esc(item)).join("<br>")}</p>` : "";
   return panel("Почему бейдж сверки ещё на экране", meta.reopen?.note ?? "", blockers + fields) +
     panel("Время ответа", "", meta.chat === "wazzup" ? `<p class="note aside">Сообщения Wazzup. Звонки не входят.</p>` : `<p class="note">${QUALITY_SOURCES.response.reason}</p>`) +
     panel("Касса", "", `<p class="note">${kassaLine()}</p>`) +
-    `<p class="note">Неделя среза: ${esc(meta.week.label)}. Закрыто ${fmt(meta.week.closed)}, создано ${fmt(meta.week.created)}. Расхождений с фильтром amo: ${fmt(meta.week.discrepancies)}. Расхождений чекбокса «Целевой»: ${fmt(meta.week.checkbox)}. Сдвоенных карточек: ${fmt(meta.week.duplicates)}.</p>`;
+    `<p class="note">Период среза: ${esc(coveragePeriod.label)}. Закрыто ${fmt(coveragePeriod.closed)}, создано ${fmt(coveragePeriod.created)}. Расхождений с фильтром amo: ${fmt(coveragePeriod.discrepancies)}. Расхождений чекбокса «Целевой»: ${fmt(coveragePeriod.checkbox)}. Сдвоенных карточек: ${fmt(coveragePeriod.duplicates)}.</p>`;
 }
-function uncovered() { return `<div class="empty"><strong>Этот период в срезе не собран</strong>Срез покрывает ${esc(meta.week.label)}. Непокрытый период не показывается нулями.</div>`; }
+function uncovered() { return `<div class="empty"><strong>Этот период в срезе не собран</strong>Доступен период ${esc(coveragePeriod.label)}.</div>`; }
 function render() {
   actions.clear();
   document.body.classList.toggle("hub", page === "home");
   document.body.classList.toggle("report", page !== "home");
   document.body.classList.toggle("explain", state.explain);
   const inCrm = ["quality", "general", "effect"].includes(page);
-  const report = inCrm || page === "log";
+  const report = inCrm || ["home", "log", "queue"].includes(page);
   const crumbs = `<nav class="crumbs" aria-label="Путь раздела"><span>Касса</span>${ic("right")}${page === "home" ? "<b>Статистика</b>" : `<button data-page="home">Статистика</button>${ic("right")}${inCrm ? `<button data-page="crm">CRM</button>${ic("right")}` : ""}<b>${titles[page]}</b>`}</nav>`;
   const content = { home, crm, quality: qualityReport, general: generalReport, effect: () => funnelReport(false), log: () => funnelReport(true), queue: queueReport, review }[page];
   const lead = intro[page] ? `<p class="aside">${intro[page]}</p>` : "";

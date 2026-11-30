@@ -191,11 +191,17 @@ export function chain(kind, lane, liveNames) {
 
 const WEEKDAY = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
 
+const zonedFormatters = new Map();
 export function zonedParts(ms, timeZone) {
-  const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
-    timeZone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", second: "2-digit", weekday: "short",
-  }).formatToParts(new Date(ms)).map((part) => [part.type, part.value]));
+  let formatter = zonedFormatters.get(timeZone);
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat("en-US", {
+      timeZone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit", weekday: "short",
+    });
+    zonedFormatters.set(timeZone, formatter);
+  }
+  const parts = Object.fromEntries(formatter.formatToParts(ms).map((part) => [part.type, part.value]));
   return {
     y: Number(parts.year), m: Number(parts.month), d: Number(parts.day),
     hh: Number(parts.hour), mm: Number(parts.minute), ss: Number(parts.second),
@@ -295,6 +301,7 @@ export function normalizeLead(lead, users, extras = {}) {
     history,
     historyComplete: extras.historyComplete === true,
     tasks: extras.tasks ?? [],
+    ...(extras.tasksComplete === undefined ? {} : { tasksComplete: extras.tasksComplete }),
     stageDue: stageDue(lead, extras.stage),
     stageDues: stageDues(lead),
     fallbackDue: unixDate(fieldValue(lead, 3279145)),
@@ -384,7 +391,7 @@ export function dealOutcome(deal, mode, bounds) {
     if (deal.created < bounds.cut && (deal.closed == null || deal.closed >= bounds.cut)) return "open";
     return "unknown";
   }
-  const outcome = outcomeAt(deal, bounds.cut);
+  const outcome = outcomeAt(deal, bounds.cut - 1);
   if (outcome === "Успех") return "success";
   if (outcome === "Провал") return "fail";
   if (outcome === "В работе") return "open";
@@ -429,35 +436,24 @@ export function cohort(deals, mode, bounds, filters = {}) {
 
 export function general(deals, mode, bounds, filters = {}) {
   const rows = filters.ready ? deals : cohort(deals, mode, bounds, filters);
-  const groups = {
-    all: rows,
-    target: rows.filter((deal) => isTarget(deal, bounds.cut, mode) && outcomeAt(deal, bounds.cut) !== "unknown"),
-    qual: rows.filter((deal) => isQual(deal, bounds.cut, mode) && (mode === "results" || outcomeAt(deal, bounds.cut) !== "unknown" || (deal.qualAt != null && deal.qualAt <= bounds.cut))),
-    success: [],
-    fail: [],
-    unknown: [],
-  };
-  if (mode === "results") {
-    groups.success = rows.filter((deal) => deal.result === "Успех");
-    groups.fail = rows.filter((deal) => deal.result === "Провал");
-    groups.target = rows.filter((deal) => isTarget(deal, bounds.cut, mode));
-    groups.qual = rows.filter((deal) => isQual(deal, bounds.cut, mode));
-  } else {
-    for (const deal of rows) {
-      const outcome = outcomeAt(deal, bounds.cut);
-      if (outcome === "Успех") groups.success.push(deal);
-      else if (outcome === "Провал") groups.fail.push(deal);
-      else if (outcome === "unknown") groups.unknown.push(deal);
-    }
-    groups.target = rows.filter((deal) => (deal.takenAt != null && deal.takenAt <= bounds.cut) || groups.success.includes(deal));
-    groups.qual = rows.filter((deal) => groups.success.includes(deal) || (deal.qualAt != null && deal.qualAt <= bounds.cut && !(deal.result === "Провал" && deal.reason === SPAM && deal.closed != null && deal.closed <= bounds.cut)));
+  const groups = { all: rows, target: [], qual: [], success: [], fail: [], unknown: [] };
+  const at = bounds.cut - 1;
+  for (const deal of rows) {
+    const outcome = mode === "results" ? deal.result : outcomeAt(deal, at);
+    if (outcome === "Успех") groups.success.push(deal);
+    else if (outcome === "Провал") groups.fail.push(deal);
+    else if (outcome === "unknown") groups.unknown.push(deal);
+    if (outcome === "Успех" || (deal.takenAt != null && deal.takenAt <= at)) groups.target.push(deal);
+    const spam = deal.result === "Провал" && deal.reason === SPAM &&
+      (mode === "results" || (deal.closed != null && deal.closed <= at));
+    if (outcome === "Успех" || (!spam && deal.qualAt != null && deal.qualAt <= at)) groups.qual.push(deal);
   }
   return groups;
 }
 
 export function qualOutsideTarget(groups, mode, bounds) {
   const targetIds = new Set(groups.target.map((deal) => deal.id));
-  return groups.qual.filter((deal) => !targetIds.has(deal.id) && !(mode === "results" && deal.result === "Успех") && successBy(deal, bounds.cut) !== true);
+  return groups.qual.filter((deal) => !targetIds.has(deal.id) && !(mode === "results" && deal.result === "Успех") && successBy(deal, bounds.cut - 1) !== true);
 }
 
 export function checkboxDisagreements(deals) {
@@ -568,6 +564,48 @@ export function queueAt(deals, at) {
   return deals.filter((deal) => !deal.test && REPORT_PIPELINES.includes(deal.pipelineId) && deal.created <= at && (deal.closed == null || deal.closed > at));
 }
 
+// At historical cuts, use the actual lifecycle, including reopened deals.
+export function historicalQueueAt(deals, at) {
+  const rows = [];
+  let uncertain = 0;
+  for (const deal of deals) {
+    if (deal.test || !REPORT_PIPELINES.includes(deal.pipelineId) || deal.created > at) continue;
+    const history = deal.historyComplete ? deal.history.findLast(event => event.at <= at) : null;
+    if (!history?.stage || history.pipelineId == null) {
+      if (deal.closed == null || deal.closed > at) uncertain += 1;
+      continue;
+    }
+    if (isReportStage(history) && history.stage !== "Успех" && history.stage !== "Провал") rows.push(deal);
+  }
+  return { rows, uncertain };
+}
+
+export function monthlyQueueHistory(deals, bounds, timeZone) {
+  const start = zonedParts(bounds.from, timeZone);
+  const points = [];
+  for (let offset = 1; offset <= 12; offset += 1) {
+    const month = new Date(Date.UTC(start.y, start.m - 1 + offset, 1));
+    const at = zonedTimeToUtc(month.getUTCFullYear(), month.getUTCMonth() + 1, 1, 0, 0, 0, timeZone) - 1;
+    if (at >= bounds.cut) break;
+    const { rows, uncertain } = historicalQueueAt(deals, at);
+    points.push({ at, ids: rows.map(deal => deal.id), uncertain });
+  }
+  return points;
+}
+
+export function dailyQueueHistory(deals, bounds, timeZone) {
+  const start = zonedParts(bounds.from, timeZone);
+  const points = [];
+  for (let offset = 1; offset <= 31; offset += 1) {
+    const day = addDays(start.y, start.m, start.d, offset);
+    const at = zonedTimeToUtc(day.y, day.m, day.d, 0, 0, 0, timeZone) - 1;
+    if (at >= bounds.cut) break;
+    const { rows, uncertain } = historicalQueueAt(deals, at);
+    points.push({ at, ids: rows.map(deal => deal.id), uncertain });
+  }
+  return points;
+}
+
 /** Этап на момент времени. Пустая строка, если история оборвана: текущий этап карточки сюда не подставляется. */
 export function stageAt(deal, at) {
   if (!deal?.historyComplete || !deal.history?.length) return "";
@@ -602,7 +640,7 @@ export function periodCovered(mode, bounds, coverage) {
   if (!coverage?.complete) return false;
   const from = mode === "results" ? coverage.closedFrom : coverage.createdFrom;
   const to = mode === "results" ? coverage.closedTo : coverage.createdTo;
-  return bounds.from >= from && bounds.cut <= to;
+  return Number.isFinite(from) && Number.isFinite(to) && bounds.from < bounds.cut && bounds.from >= from && bounds.cut <= to;
 }
 
 export function kassaCases(crmDeals, sales, from, to) {
@@ -638,7 +676,7 @@ export function workingMinutes(fromMs, toMs, timeZone = "Europe/Moscow") {
   const end = zonedParts(toMs, timeZone);
   let cursor = zonedParts(fromMs, timeZone);
   let total = 0;
-  for (let guard = 0; guard < 400; guard += 1) {
+  while (true) {
     const open = zonedTimeToUtc(cursor.y, cursor.m, cursor.d, 10, 0, 0, timeZone);
     const close = zonedTimeToUtc(cursor.y, cursor.m, cursor.d, 23, 0, 0, timeZone);
     const sliceFrom = Math.max(fromMs, open);

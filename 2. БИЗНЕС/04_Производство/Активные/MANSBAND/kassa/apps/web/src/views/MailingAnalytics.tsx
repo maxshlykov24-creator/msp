@@ -228,6 +228,12 @@ export function MailingAnalytics() {
                     onChange={value => { setFrom(value); changeTab("overview"); }} /></label>
                   <label>По<DatePicker aria-label="По дату" className="input" value={to} min={from}
                     onChange={value => { setTo(value); changeTab("overview"); }} /></label>
+                  <button className="mail-text-button" onClick={() => {
+                    const today = day.format(new Date());
+                    setFrom(`${today.slice(0, 4)}-01-01`);
+                    setTo(today);
+                    changeTab("overview");
+                  }}>Текущий год</button>
                   {hasDateFilter && <button className="mail-text-button" onClick={clearDates}>Сбросить</button>}
                 </div>
               </details>

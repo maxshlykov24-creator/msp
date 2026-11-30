@@ -1,8 +1,8 @@
 [Unit]
-Description=Срез CRM MANSBAND, понедельник 07:00 Europe/Moscow
+Description=Срез CRM MANSBAND, ежедневно 07:00 Europe/Moscow
 
 [Timer]
-OnCalendar=Mon *-*-* 07:00:00 Europe/Moscow
+OnCalendar=*-*-* 07:00:00 Europe/Moscow
 Persistent=true
 Unit=crm-analytics-refresh.service
 

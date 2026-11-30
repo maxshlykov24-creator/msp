@@ -42,6 +42,7 @@ export interface PurchasingStats {
 }
 
 export interface StatsSummary {
+  firstVisitDay: string | null;
   from?: string;
   to?: string;
   totals: StatsRow;
@@ -136,7 +137,7 @@ const EMPTY_PURCHASING: PurchasingStats = {
   byPurpose: {},
 };
 
-/** Период — включительно, границы в формате YYYY-MM-DD по дате создания заявки. */
+/** Включительные даты учёта в Москве, YYYY-MM-DD. */
 export async function summary(
   period?: { from?: string; to?: string },
   viewer?: StatsViewer
@@ -151,12 +152,13 @@ export async function summary(
   // Консультанту — только его строка: и в плитках, и в разрезах.
   const ownOnly = viewer?.role === "consultant";
   const viewerName = viewer?.name?.trim() ?? "";
+  let firstVisitDay: string | null = null;
   const all = everything.filter((d) => {
-    const day = dealAccountingDay(d);
-    if (period?.from && day < period.from) return false;
-    if (period?.to && day > period.to) return false;
     if (ownOnly && (d.consultant?.trim() ?? "") !== viewerName) return false;
-    return true;
+    const day = dealAccountingDay(d);
+    if (!day) return false;
+    if (isSalesVisit(d) && (!firstVisitDay || day < firstVisitDay)) firstVisitDay = day;
+    return (!period?.from || day >= period.from) && (!period?.to || day <= period.to);
   });
 
   // Телефоны успешных заявок по всей базе (не только период): слив мог быть
@@ -199,7 +201,7 @@ export async function summary(
   const channels = ["offline", "online"].map(funnel => buildRow({ name: funnel === "online" ? "Онлайн" : "Магазины", deals: all.filter(d => d.funnel === funnel) }, lastSaleByStore, suitInfo));
   const names = [...new Set(all.filter(d => d.funnel === "online").map(d => d.callManager || "Не назначен"))];
   const callManagers = names.map(name => buildRow({ name, deals: all.filter(d => d.funnel === "online" && (d.callManager || "Не назначен") === name) }, lastSaleByStore, suitInfo));
-  return { from: period?.from, to: period?.to, totals, consultants, stores, purchasing, channels, callManagers };
+  return { from: period?.from, to: period?.to, firstVisitDay, totals, consultants, stores, purchasing, channels, callManagers };
 }
 
 /** Блок для закупа и планирования: «сколько костюмов продано» без ручного счёта. */

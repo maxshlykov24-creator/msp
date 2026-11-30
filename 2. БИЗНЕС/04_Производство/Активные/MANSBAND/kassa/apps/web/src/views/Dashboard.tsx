@@ -32,6 +32,7 @@ interface PurchasingStats {
 }
 
 interface StatsSummary {
+  firstVisitDay?: string | null;
   totals: StatsRow;
   consultants: StatsRow[];
   stores: StatsRow[];
@@ -77,7 +78,7 @@ function upt(value: number | null): string {
   return value.toFixed(2).replace(/\.?0+$/, "") || "0";
 }
 
-type PeriodPreset = "day" | "week" | "month" | "custom";
+type PeriodPreset = "day" | "week" | "month" | "year" | "custom";
 
 function ymd(date: Date): string {
   return new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Moscow" }).format(date);
@@ -87,6 +88,7 @@ function presetRange(preset: PeriodPreset): { from: string; to: string } {
   const today = new Date();
   const to = ymd(today);
   if (preset === "day") return { from: to, to };
+  if (preset === "year") return { from: `${to.slice(0, 4)}-01-01`, to };
   const from = new Date(today.getTime() - (preset === "week" ? 6 : 29) * 86400000);
   return { from: ymd(from), to };
 }
@@ -271,12 +273,13 @@ export function Dashboard() {
             ["day", "День"],
             ["week", "Неделя"],
             ["month", "Месяц"],
+            ["year", "Год"],
             ["custom", "Период"],
           ] as Array<[PeriodPreset, string]>).map(([value, label]) => (
             <button
               key={value}
               onClick={() => applyPreset(value)}
-              className={`px-4 py-2 text-sm ${preset === value ? "bg-gold text-ink-950 font-semibold" : "text-mute hover:text-white"}`}
+              className={`px-2 py-2 text-sm sm:px-4 ${preset === value ? "bg-gold text-ink-950 font-semibold" : "text-mute hover:text-white"}`}
             >
               {label}
             </button>
@@ -302,6 +305,13 @@ export function Dashboard() {
           aria-label="Период по"
         />
       </div>
+
+      {!loadError && !loading && preset === "year" && summary.firstVisitDay && range.from < summary.firstVisitDay && (
+        <p className="mb-3 text-sm text-mute-soft">
+          Первый визит в кассе {new Intl.DateTimeFormat("ru-RU", { timeZone: "Europe/Moscow" })
+            .format(new Date(summary.firstVisitDay + "T12:00:00+03:00"))}
+        </p>
+      )}
 
       {loadError ? <div role="alert" className="card p-4">{loadError} <button className="underline" onClick={() => setRetry(n => n + 1)}>Повторить</button></div>
         : loading ? <div role="status" className="card p-4">Загружаем показатели…</div>
