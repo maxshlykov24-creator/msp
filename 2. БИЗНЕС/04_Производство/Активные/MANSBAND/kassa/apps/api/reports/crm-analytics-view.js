@@ -197,7 +197,7 @@ function home() {
   const delivered = closed.filter((deal) => deal.lane === state.lane && deal.historyComplete && deal.history.some((event) => isReportStage(event) && event.stage === goal));
   const queue = meta.queueComplete ? queueAt(deals, builtAt) : [];
   const trail = archivedQueue();
-  const crm = openButton("general", "entry hero", `<h2>Статистика CRM</h2><div class="cardfoot"><div><div class="big">${covered ? fmt(closed.length) : "—"}</div><div class="caption">${covered ? "завершено за прошлую неделю" : "период вне среза"}</div></div></div>`);
+  const crm = openButton("general", "entry hero", `<h2>CRM</h2><div class="cardfoot"><div><div class="big">${covered ? fmt(closed.length) : "—"}</div><div class="caption">${covered ? "завершено за прошлую неделю" : "период вне среза"}</div></div></div>`);
   const log = openButton("log", "entry log", `<h2>Логистика</h2><div class="cardfoot"><div><div class="big">${covered && goal ? fmt(delivered.length) : "—"}</div><div class="caption">${esc(CHANNEL[state.lane] + " · " + (goal || "цель не найдена в живой воронке"))}</div></div></div>`);
   const mailingCard = '<h2>Рассылки</h2><div class="cardfoot"><span class="caption">Отправки, ответы и покупки</span></div>';
   const mailings = embedded
@@ -377,7 +377,7 @@ function placeFilterMenu() {
   if (up) { menu.style.top = "auto"; menu.style.bottom = `${window.innerHeight - rect.top + gap}px`; }
   else { menu.style.bottom = "auto"; menu.style.top = `${rect.bottom + gap}px`; }
 }
-function outcomeBar(rows, mode, period) {
+function outcomeBar(rows, mode, period, leading = "") {
   const names = failReasonNames(rows, mode, period);
   const known = new Set(names.map(([name]) => name));
   for (const name of [...state.reasons]) if (!known.has(name)) state.reasons.delete(name);
@@ -399,7 +399,7 @@ function outcomeBar(rows, mode, period) {
     render();
     document.querySelector("#options-reasons .reason-item")?.focus();
   })}>Сбросить</button>` : "";
-  return `<div class="filterbar"><fieldset class="checks"><span class="checks-kicker">Исход</span>${checks}</fieldset>${filterDropdown("reasons", "Причина провала", summary, picked.length === 0, items + empty, search, failNote + reset)}</div>`;
+  return `<div class="filterbar">${leading}<fieldset class="checks"><span class="checks-kicker">Исход</span>${checks}</fieldset>${filterDropdown("reasons", "Причина провала", summary, picked.length === 0, items + empty, search, failNote + reset)}</div>`;
 }
 function pickedDeals(rows, mode, period) {
   const at = period.cut - 1;
@@ -414,7 +414,7 @@ function pickedDeals(rows, mode, period) {
 }
 function metric(name, value, sub, fn, tone = "") { return `<button class="metric" ${reg(fn)}><span>${name}</span><strong class="${tone}">${value}</strong><small>${sub}</small></button>`; }
 const panel = (title, text, body) => `<section class="panel"><h2>${title}</h2>${text ? `<p class="note aside">${text}</p>` : ""}${body}</section>`;
-function barRow(label, count, total, fn, sub = "", rowClass = "") { return `<button class="stage${rowClass ? " " + rowClass : ""}" ${reg(fn)}><span>${esc(label)}${sub ? `<small>${esc(sub)}</small>` : ""}</span><span class="track"><i style="width:${total ? 100 * count / total : 0}%"></i></span><span class="alignr"><b>${count}</b><small>${percent(count, total)}</small></span></button>`; }
+function barRow(label, count, total, fn, sub = "", rowClass = "") { return `<button class="stage bar-row${rowClass ? " " + rowClass : ""}" ${reg(fn)}><span>${esc(label)}${sub ? `<small>${esc(sub)}</small>` : ""}</span><span class="track"><i style="width:${total ? 100 * count / total : 0}%"></i></span><span class="alignr"><b>${count}</b><small>${percent(count, total)}</small></span></button>`; }
 function missingSource(title, reason) { show(title, "Нет источника", `<p class="note">${esc(reason)}</p>`); }
 const SOURCE_ORDER = [["all", "Все заявки"], ["target", "Целевые"], ["qual", "Квалы"], ["success", "Успех"], ["fail", "Провал"]];
 function sourceTableData() {
@@ -438,7 +438,7 @@ function openSourceTableDialog() {
   show("Результаты по источникам", "", sourceTableHtml());
 }
 function generalFilters(sources) {
-  return `<div class="filterbar">${segment("mode", [["results", "Результаты"], ["created", "Источники"]])}${selectFilter("touch", "Касание", [["*", "Все заявки"], ["yes", "С касанием"], ["no", "Без касания"]])}${state.mode === "created" ? selectFilter("source", "Источник", [["*", "Все источники"], ...sources.map((source) => [source, source])]) : ""}</div>`;
+  return `${segment("mode", [["results", "Результаты"], ["created", "Источники"]])}${selectFilter("touch", "Касание", [["*", "Все заявки"], ["yes", "С касанием"], ["no", "Без касания"]])}${state.mode === "created" ? selectFilter("source", "Источник", [["*", "Все источники"], ...sources.map((source) => [source, source])]) : ""}`;
 }
 function generalReport() {
   if (!ready()) return uncovered();
@@ -449,12 +449,12 @@ function generalReport() {
   if (state.source !== "*" && !sources.includes(state.source)) state.source = "*";
   const narrowed = cohort(deals, mode, period, { touch: state.touch, source: state.mode === "created" ? state.source : "*" });
   const { picked, addedOpen } = pickedDeals(narrowed, mode, period);
-  if (state.outcomes.size === 0) return generalFilters(sources) + outcomeBar(narrowed, mode, period) + empty("Отметьте хотя бы один исход: успех, провал или в работе.");
+  if (state.outcomes.size === 0) return outcomeBar(narrowed, mode, period, generalFilters(sources)) + empty("Отметьте хотя бы один исход: успех, провал или в работе.");
   const groups = general(picked, mode, period, { ready: true });
   const order = SOURCE_ORDER;
   const den = { target: groups.all.length, qual: groups.target.length, success: groups.all.length, fail: groups.all.length };
   const suffix = { target: "от всех", qual: "от целевых", success: "от всех", fail: "от всех" };
-  let html = generalFilters(sources) + outcomeBar(narrowed, mode, period);
+  let html = outcomeBar(narrowed, mode, period, generalFilters(sources));
   const allCaption = state.mode === "created" ? "создано за период" : (addedOpen ? "на конец периода" : "завершено за период");
   html += `<div class="metrics">${order.map(([key, label], index) => metric(label, fmt(groups[key].length), key === "all" ? allCaption : percent(groups[key].length, den[key]) + " " + suffix[key], () => list(label, groups[key], ""), index === 3 ? "accent" : index === 4 ? "bad" : "")).join("")}</div>`;
   if (state.mode === "created") {

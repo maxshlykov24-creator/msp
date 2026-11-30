@@ -88,6 +88,10 @@ body.report .toolbar{padding:12px 0;margin-bottom:10px}
  .range-date .date{width:100%;font-size:16px}
 }
 body.report .filterbar{margin:10px 0 12px}
+body.report .bar-row:not(.taskname){grid-template-columns:minmax(125px,1fr) minmax(80px,.65fr) minmax(90px,1.2fr)}
+body.report .bar-row:not(.taskname) .track{grid-column:3;grid-row:1}
+body.report .bar-row:not(.taskname) .alignr{grid-column:2;grid-row:1;text-align:left}
+@media(max-width:580px){body.report .bar-row:not(.taskname){grid-template-columns:minmax(0,1fr) auto}body.report .bar-row:not(.taskname) .alignr{grid-column:2;text-align:right}body.report .bar-row:not(.taskname) .track{grid-column:1 / -1;grid-row:2}}
 body.report .filterbar+.filterbar{margin-top:0}
 body.report .checks{min-inline-size:0}
 body.report .checks-kicker{font-size:13px;color:var(--mute);margin-right:4px}
