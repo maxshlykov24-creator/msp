@@ -42,14 +42,14 @@ let page = embedded ? "home" : standalonePage();
 let actions = new Map();
 let dialogActions = new Map();
 let serial = 0;
-const state = { kind: "week", date: meta.week.from + 3600000, mode: "results", source: "*", touch: "*", lane: "off", explain: false, outcomes: new Set(["success", "fail", "open"]), reasons: new Set(), reasonMenu: false, reasonQuery: "", reasonFocus: false, reasonCaret: 0 };
+const state = { kind: "week", date: meta.week.from + 3600000, range: null, dateDraft: null, mode: "results", source: "*", touch: "*", lane: "off", explain: false, outcomes: new Set(["success", "fail", "open"]), reasons: new Set(), filterMenu: null, reasonQuery: "", reasonFocus: false, reasonCaret: 0 };
 function reg(fn, dialog = false) { const key = String(++serial); (dialog ? dialogActions : actions).set(key, fn); return `data-act="${key}"`; }
 function nav(next, notifyParent = true) {
   if (!Object.hasOwn(titles, next) || next === page) return;
   if (!embedded && notifyParent) { location.hash = next; return; }
-  if (next === "queue" && page === "home") state.date = builtAt;
+  if (next === "queue" && page === "home" && !state.range) { state.date = builtAt; state.dateDraft = null; }
   if (drawer.open) closeDrawer();
-  state.reasonMenu = false;
+  state.filterMenu = null;
   state.reasonQuery = "";
   page = next;
   render();
@@ -63,10 +63,19 @@ addEventListener("message", event => {
   nav(event.data.page, false);
 });
 document.addEventListener("click", (event) => { const el = event.target.closest("[data-page],[data-act]"); if (!el) return; if (el.dataset.page) nav(el.dataset.page); else (dialogActions.get(el.dataset.act) ?? actions.get(el.dataset.act))?.(); });
-document.addEventListener("click", (event) => { if (!state.reasonMenu || event.target.closest(".reasonbox")) return; state.reasonMenu = false; state.reasonQuery = ""; if (!event.target.closest("[data-act],[data-page],input,button,a,label")) render(); }, true);
-document.addEventListener("input", (event) => { const input = event.target; if (!input.classList?.contains("reason-search")) return; state.reasonQuery = input.value; state.reasonCaret = input.selectionStart ?? input.value.length; state.reasonMenu = true; state.reasonFocus = true; render(); });
-addEventListener("scroll", () => { if (state.reasonMenu) placeReasonMenu(); }, true);
-addEventListener("resize", () => { if (state.reasonMenu) placeReasonMenu(); });
+document.addEventListener("click", (event) => {
+  if (state.filterMenu && !event.target.closest(".reasonbox.is-open")) closeFilter();
+}, true);
+document.addEventListener("input", (event) => {
+  const input = event.target;
+  if (!input.classList?.contains("reason-search")) return;
+  state.reasonQuery = input.value;
+  state.reasonCaret = input.selectionStart ?? input.value.length;
+  state.reasonFocus = true;
+  render();
+});
+addEventListener("scroll", placeFilterMenu, true);
+addEventListener("resize", placeFilterMenu);
 let dialogBack = null;
 function closeDrawer() { dialogBack = null; drawer.close(); }
 drawer.addEventListener("click", (event) => { if (event.target === drawer) closeDrawer(); });
@@ -78,7 +87,7 @@ drawer.addEventListener("keydown", (event) => {
 });
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
-  if (state.reasonMenu && !drawer.open) { state.reasonMenu = false; state.reasonQuery = ""; render(); return; }
+  if (state.filterMenu && !drawer.open) { event.preventDefault(); closeFilter(true); return; }
   if (!drawer.open) return;
   event.preventDefault();
   if (dialogBack) dialogBack();
@@ -96,7 +105,8 @@ function show(title, note, html, scroll = 0, back = null) {
 }
 const empty = (text) => `<div class="empty"><strong>Нет записей</strong>${text}</div>`;
 const coveragePeriod = meta.range ?? meta.week;
-const bounds = () => periodBounds(state.kind, state.date, builtAt, tz, meta.weekStartsOn);
+const presetBounds = (kind, date) => periodBounds(kind, date, builtAt, tz, meta.weekStartsOn);
+const bounds = () => state.range ?? presetBounds(state.kind, state.date);
 const modeOf = () => state.mode === "created" ? "sources" : "results";
 const ready = () => periodCovered(modeOf(), bounds(), meta.coverage);
 function rows() { return ready() ? cohort(deals, modeOf(), bounds(), { touch: state.touch, source: state.mode === "created" ? state.source : "*", lane: "*" }) : []; }
@@ -197,34 +207,133 @@ function home() {
     openButton("queue", "entry wide", `<div class="cardtitle"><div><h2>Сейчас в работе</h2></div></div><div class="flex">${spark(trail.map((point) => point.ids.length))}<strong class="big">${meta.queueComplete ? fmt(queue.length) : "—"}</strong></div>`) +
     `<h2 class="sectiontitle">Следующие разделы</h2><div class="futuregrid">${["Товары", "Консультанты"].map((label) => `<div class="future"><h3>${label}</h3><span class="chip">В планах</span></div>`).join("")}</div>`;
 }
-function segment(key, options) { return `<div class="seg">${options.map(([value, label]) => `<button aria-pressed="${state[key] === value}" ${reg(() => { state[key] = value; if (key === "kind" && value === "year") state.date = Math.max(builtAt, Date.now()); render(); })}>${label}</button>`).join("")}</div>`; }
-function shift(dir) { const period = bounds(); state.date = dir < 0 ? period.from - 3600000 : period.to + 3600000; render(); }
+function segment(key, options) {
+  return `<div class="seg">${options.map(([value, label]) => {
+    const active = state[key] === value && (key !== "kind" || !state.range);
+    return `<button type="button" aria-pressed="${active}" ${reg(() => {
+      if (key === "kind") {
+        if (state.range || value === "year") state.date = builtAt;
+        state.range = null;
+        state.dateDraft = null;
+      }
+      state[key] = value;
+      render();
+    })}>${label}</button>`;
+  }).join("")}</div>`;
+}
+function shift(dir) {
+  const period = bounds();
+  state.date = dir < 0 ? period.from - 1 : period.to;
+  state.dateDraft = null;
+  render();
+}
 function toolbar() {
   const period = bounds();
-  const cut = period.cut < period.to;
-  const rangeText = period.cut > period.from ? `${dateFmt(period.from)} – ${dateFmt(period.cut - 1)}` : "Период ещё не начался";
-  const backDisabled = period.from <= coveragePeriod.from ? "disabled" : "";
-  const forwardDisabled = period.to >= builtAt ? "disabled" : "";
-  return `<div class="toolbar">${segment("kind", [["day", "День"], ["week", "Неделя"], ["month", "Месяц"], ["year", "Год"]])}<div class="cal"><button class="step" aria-label="Предыдущий период" ${backDisabled} ${reg(() => shift(-1))}>${ic("left")}</button><input class="date" type="date" id="anchor" aria-label="Дата внутри периода" min="${dayKey(coveragePeriod.from)}" max="${dayKey(builtAt)}" value="${dayKey(state.date)}"><button class="step" aria-label="Следующий период" ${forwardDisabled} ${reg(() => shift(1))}>${ic("right")}</button></div><span class="periodlabel">${rangeText}${cut && period.cut > period.from ? " · на " + stamp(builtAt) : ""}</span></div>`;
+  const min = dayKey(coveragePeriod.from);
+  const max = dayKey(Math.min(builtAt, coveragePeriod.to) - 1);
+  const current = { from: dayKey(period.from), to: dayKey(Math.max(period.from, period.cut - 1)) };
+  const dates = state.dateDraft ?? current;
+  const backDisabled = state.range || period.from <= coveragePeriod.from ? "disabled" : "";
+  const forwardDisabled = state.range || period.to >= builtAt ? "disabled" : "";
+  return `<div class="toolbar">${segment("kind", [["day", "День"], ["week", "Неделя"], ["month", "Месяц"], ["year", "Год"]])}<div class="report-range" id="report-range" role="group" aria-label="Период" data-from="${current.from}" data-to="${current.to}"><div class="report-range-controls"><div class="range-steps"><button type="button" class="step" aria-label="Предыдущий период" ${backDisabled} ${reg(() => shift(-1))}>${ic("left")}</button><button type="button" class="step" aria-label="Следующий период" ${forwardDisabled} ${reg(() => shift(1))}>${ic("right")}</button></div><div class="range-dates">${[["from", "От"], ["to", "До"]].map(([key, label]) => `<label class="range-date"><span>${label}</span><input class="date" type="date" name="${key}" min="${min}" max="${max}" value="${esc(dates[key])}" required></label>`).join("")}</div><button type="button" class="pill range-apply" ${reg(applyRange)} ${dates.from === current.from && dates.to === current.to ? "disabled" : ""}>Применить</button></div><p class="range-error" role="alert" hidden></p></div></div>`;
 }
-function select(key, label, options) { return `<label class="filter">${label}<select data-select="${key}">${options.map(([value, name]) => `<option value="${esc(value)}" ${state[key] === value ? "selected" : ""}>${esc(name)}</option>`).join("")}</select></label>`; }
+function dateBounds(value) {
+  const [y, m, d] = value.split("-").map(Number);
+  return presetBounds("day", zonedTimeToUtc(y, m, d, 12, 0, 0, tz));
+}
+function rangeInputs(group) {
+  return { from: group.querySelector('[name="from"]'), to: group.querySelector('[name="to"]') };
+}
+document.addEventListener("input", (event) => {
+  const group = event.target.closest("#report-range");
+  if (!group) return;
+  const { from, to } = rangeInputs(group);
+  state.dateDraft = { from: from.value, to: to.value };
+  group.querySelector(".range-apply").disabled = from.value === group.dataset.from && to.value === group.dataset.to;
+  group.querySelector(".range-error").hidden = true;
+  to.removeAttribute("aria-invalid");
+});
+function applyRange() {
+  const group = document.querySelector("#report-range");
+  const { from, to } = rangeInputs(group);
+  if (!from.reportValidity() || !to.reportValidity()) return;
+  if (from.value > to.value) {
+    const error = group.querySelector(".range-error");
+    error.textContent = "Дата «До» должна быть не раньше даты «От».";
+    error.hidden = false;
+    to.setAttribute("aria-invalid", "true");
+    to.focus();
+    return;
+  }
+  const end = dateBounds(to.value);
+  state.range = { from: dateBounds(from.value).from, to: end.to, cut: end.cut };
+  state.dateDraft = null;
+  render();
+  document.querySelector('#report-range [name="to"]')?.focus({ preventScroll: true });
+}
 document.addEventListener("change", (event) => {
   if (event.target.id === "explain") { state.explain = event.target.checked; render(); }
-  else if (event.target.id === "anchor") { const [y, m, d] = event.target.value.split("-").map(Number); if (y) state.date = zonedTimeToUtc(y, m, d, 12, 0, 0, tz); render(); }
   else if (event.target.dataset.outcome) {
     const key = event.target.dataset.outcome;
     if (event.target.checked) state.outcomes.add(key); else state.outcomes.delete(key);
     render();
-  } else if (event.target.dataset.select) { state[event.target.dataset.select] = event.target.value; render(); }
+  }
+});
+function closeFilter(restoreFocus = false) {
+  state.filterMenu = null;
+  state.reasonQuery = "";
+  const open = document.querySelector(".reasonbox.is-open");
+  if (!open) return;
+  const trigger = open.querySelector(".reason-trigger");
+  open.classList.remove("is-open");
+  open.querySelector(".reason-menu")?.remove();
+  trigger.setAttribute("aria-expanded", "false");
+  trigger.removeAttribute("aria-controls");
+  if (restoreFocus) trigger.focus();
+}
+function filterDropdown(key, label, summary, isAll, items, before = "", after = "") {
+  const open = state.filterMenu === key;
+  return `<div class="reasonbox${open ? " is-open" : ""}" data-filter="${key}"><button type="button" id="trigger-${key}" class="reason-trigger" aria-haspopup="listbox" aria-expanded="${open}" ${open ? `aria-controls="options-${key}"` : ""} ${reg(() => {
+    if (state.filterMenu === key) { closeFilter(true); return; }
+    state.filterMenu = key;
+    state.reasonQuery = "";
+    render();
+    const menu = document.querySelector(".reasonbox.is-open");
+    (menu?.querySelector(".reason-search") ?? menu?.querySelector('[aria-selected="true"]') ?? menu?.querySelector(".reason-item") ?? menu?.querySelector(".reason-trigger"))?.focus();
+  })}><span class="reason-kicker">${label}</span><span class="reason-value${isAll ? " is-all" : ""}">${esc(summary)}</span><svg class="reason-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>${open ? `<div class="reason-menu">${before}<div class="reason-list" id="options-${key}" role="listbox" aria-labelledby="trigger-${key}" ${key === "reasons" ? 'aria-multiselectable="true"' : ""}>${items}</div>${after}</div>` : ""}</div>`;
+}
+function filterItem(name, selected, onSelect, count = "") {
+  return `<button type="button" class="reason-item${selected ? " is-on" : ""}" role="option" aria-selected="${selected}" title="${esc(name)}" ${reg(onSelect)}><span class="reason-check" aria-hidden="true"></span><span class="reason-name">${esc(name)}</span>${count === "" ? "" : `<span class="reason-count">${fmt(count)}</span>`}</button>`;
+}
+function selectFilter(key, label, options) {
+  const current = options.find(([value]) => value === state[key]) ?? options[0];
+  const items = state.filterMenu === key ? options.map(([value, name]) => filterItem(name, value === current[0], () => {
+    state[key] = value;
+    closeFilter();
+    render();
+    document.querySelector(`#trigger-${key}`)?.focus();
+  })).join("") : "";
+  return filterDropdown(key, label, current[0] === "*" ? "Все" : current[1], current[0] === "*", items);
+}
+document.addEventListener("keydown", (event) => {
+  if (!["ArrowUp", "ArrowDown", "Home", "End"].includes(event.key)) return;
+  const option = event.target.closest(".reason-item");
+  if (!option) return;
+  const options = [...option.parentElement.querySelectorAll(".reason-item")];
+  const index = options.indexOf(option);
+  const next = { ArrowUp: Math.max(0, index - 1), ArrowDown: Math.min(options.length - 1, index + 1), Home: 0, End: options.length - 1 }[event.key];
+  event.preventDefault();
+  options[next].focus();
 });
 function failReasonNames(rows, mode, period) {
   const counts = new Map();
   for (const deal of rows) if (dealOutcome(deal, mode, period) === "fail") counts.set(failReason(deal), (counts.get(failReason(deal)) ?? 0) + 1);
   return [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "ru"));
 }
-function placeReasonMenu() {
-  const trigger = document.querySelector(".reason-trigger");
-  const menu = document.querySelector(".reason-menu");
+function placeFilterMenu() {
+  const open = document.querySelector(".reasonbox.is-open");
+  const trigger = open?.querySelector(".reason-trigger");
+  const menu = open?.querySelector(".reason-menu");
   if (!trigger || !menu) return;
   const rect = trigger.getBoundingClientRect();
   const width = Math.min(Math.max(rect.width, 300), window.innerWidth - 16);
@@ -235,17 +344,12 @@ function placeReasonMenu() {
   const below = window.innerHeight - rect.bottom - gap;
   const above = rect.top - gap;
   const up = below < 260 && above > below;
-  const maxH = Math.min(420, Math.max(160, up ? above : below));
+  const maxH = Math.min(420, Math.max(0, (up ? above : below) - gap));
   menu.style.left = `${left}px`;
   menu.style.width = `${width}px`;
   menu.style.maxHeight = `${maxH}px`;
   if (up) { menu.style.top = "auto"; menu.style.bottom = `${window.innerHeight - rect.top + gap}px`; }
   else { menu.style.bottom = "auto"; menu.style.top = `${rect.bottom + gap}px`; }
-}
-function toggleReason(name) {
-  if (state.reasons.has(name)) state.reasons.delete(name); else state.reasons.add(name);
-  state.reasonMenu = true;
-  render();
 }
 function outcomeBar(rows, mode, period) {
   const names = failReasonNames(rows, mode, period);
@@ -257,15 +361,19 @@ function outcomeBar(rows, mode, period) {
   const query = state.reasonQuery.trim().toLowerCase();
   const visible = query ? names.filter(([name]) => name.toLowerCase().includes(query)) : names;
   const search = names.length > 8 ? `<input class="reason-search" type="search" placeholder="Найти" aria-label="Найти причину" value="${esc(state.reasonQuery)}">` : "";
-  const items = visible.map(([name, count]) => {
-    const on = state.reasons.has(name);
-    return `<button type="button" class="reason-item${on ? " is-on" : ""}" role="option" aria-selected="${on}" ${reg(() => toggleReason(name))}><span class="reason-check" aria-hidden="true"></span><span class="reason-name">${esc(name)}</span><span class="reason-count">${fmt(count)}</span></button>`;
-  }).join("");
+  const items = visible.map(([name, count], index) => filterItem(name, state.reasons.has(name), () => {
+    if (state.reasons.has(name)) state.reasons.delete(name); else state.reasons.add(name);
+    render();
+    document.querySelectorAll("#options-reasons .reason-item")[index]?.focus();
+  }, count)).join("");
   const empty = names.length === 0 ? `<p class="reason-empty">Провалов в этом периоде нет.</p>` : (visible.length ? "" : `<p class="reason-empty">Ничего не найдено</p>`);
   const failNote = state.outcomes.has("fail") ? "" : `<p class="reason-note">Причина применится, когда отмечен провал.</p>`;
-  const reset = state.reasons.size ? `<button type="button" class="reason-reset" ${reg(() => { state.reasons.clear(); state.reasonMenu = true; render(); })}>Сбросить</button>` : "";
-  const menu = state.reasonMenu ? `<div class="reason-menu" role="listbox" aria-multiselectable="true">${search}<div class="reason-list">${items}${empty}</div>${failNote}${reset}</div>` : "";
-  return `<div class="filterbar"><fieldset class="checks"><span class="checks-kicker">Исход</span>${checks}</fieldset><div class="reasonbox${state.reasonMenu ? " is-open" : ""}"><button type="button" class="reason-trigger" aria-haspopup="listbox" aria-expanded="${state.reasonMenu}" ${reg(() => { state.reasonMenu = !state.reasonMenu; if (state.reasonMenu) state.reasonFocus = true; else state.reasonQuery = ""; render(); })}><span class="reason-kicker">Причина провала</span><span class="reason-value${picked.length ? "" : " is-all"}">${esc(summary)}</span><svg class="reason-chev" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>${menu}</div></div>`;
+  const reset = picked.length ? `<button type="button" class="reason-reset" ${reg(() => {
+    state.reasons.clear();
+    render();
+    document.querySelector("#options-reasons .reason-item")?.focus();
+  })}>Сбросить</button>` : "";
+  return `<div class="filterbar"><fieldset class="checks"><span class="checks-kicker">Исход</span>${checks}</fieldset>${filterDropdown("reasons", "Причина провала", summary, picked.length === 0, items + empty, search, failNote + reset)}</div>`;
 }
 function pickedDeals(rows, mode, period) {
   const at = period.cut - 1;
@@ -303,6 +411,9 @@ function openSourceTableDialog() {
   dialogActions.clear();
   show("Что дал каждый источник?", "Таблица по источникам", sourceTableHtml());
 }
+function generalFilters(sources) {
+  return `<div class="filterbar">${segment("mode", [["results", "Результаты"], ["created", "Источники"]])}${selectFilter("touch", "Касание", [["*", "Все заявки"], ["yes", "С касанием"], ["no", "Без касания"]])}${state.mode === "created" ? selectFilter("source", "Источник", [["*", "Все источники"], ...sources.map((source) => [source, source])]) : ""}</div>`;
+}
 function generalReport() {
   if (!ready()) return uncovered();
   const period = bounds();
@@ -312,12 +423,12 @@ function generalReport() {
   if (state.source !== "*" && !sources.includes(state.source)) state.source = "*";
   const narrowed = cohort(deals, mode, period, { touch: state.touch, source: state.mode === "created" ? state.source : "*" });
   const { picked, addedOpen } = pickedDeals(narrowed, mode, period);
-  if (state.outcomes.size === 0) return `<div class="filterbar">${segment("mode", [["results", "Результаты"], ["created", "Источники"]])}${select("touch", "Касание", [["*", "Все заявки"], ["yes", "С касанием"], ["no", "Без касания"]])}</div>${outcomeBar(narrowed, mode, period)}${empty("Отметьте хотя бы один исход: успех, провал или в работе.")}`;
+  if (state.outcomes.size === 0) return generalFilters(sources) + outcomeBar(narrowed, mode, period) + empty("Отметьте хотя бы один исход: успех, провал или в работе.");
   const groups = general(picked, mode, period, { ready: true });
   const order = SOURCE_ORDER;
   const den = { target: groups.all.length, qual: groups.target.length, success: groups.all.length, fail: groups.all.length };
   const suffix = { target: "от всех", qual: "от целевых", success: "от всех", fail: "от всех" };
-  let html = `<div class="filterbar">${segment("mode", [["results", "Результаты"], ["created", "Источники"]])}${select("touch", "Касание", [["*", "Все заявки"], ["yes", "С касанием"], ["no", "Без касания"]])}${state.mode === "created" ? select("source", "Источник", [["*", "Все источники"], ...sources.map((source) => [source, source])]) : ""}</div>${outcomeBar(narrowed, mode, period)}`;
+  let html = generalFilters(sources) + outcomeBar(narrowed, mode, period);
   const allCaption = state.mode === "created" ? "создано за период" : (addedOpen ? "на конец периода" : "завершено за период");
   html += `<div class="metrics">${order.map(([key, label], index) => metric(label, fmt(groups[key].length), key === "all" ? allCaption : percent(groups[key].length, den[key]) + " " + suffix[key], () => list(label, groups[key], ""), index === 3 ? "accent" : index === 4 ? "bad" : "")).join("")}</div>`;
   if (state.mode === "created") {
@@ -441,12 +552,13 @@ function queueReport() {
   const byStage = new Map();
   for (const deal of open) { const stage = (at < builtAt ? stageAt(deal, at) : deal.stage) || "Этап не прочитан"; const list = byStage.get(stage) ?? []; list.push(deal); byStage.set(stage, list); }
   const entries = [...byStage.entries()].sort((a, b) => b[1].length - a[1].length);
+  const monthly = meta.yearCoverage && (state.range ? period.to - period.from > 31 * 86400000 : state.kind === "year");
   let trail = archivedQueue();
   if (meta.yearCoverage && meta.queueArchiveFrom != null) {
-    trail = state.kind === "year" ? monthlyQueueHistory(deals, period, tz) : dailyQueueHistory(deals, period, tz);
+    trail = monthly ? monthlyQueueHistory(deals, period, tz) : dailyQueueHistory(deals, period, tz);
   }
   const max = Math.max(...trail.map((point) => point.ids.length), 1);
-  const chart = trail.length ? panel(state.kind === "year" && meta.yearCoverage ? "Очередь на конец месяца" : "Очередь на конец дня", trail.some(point => point.uncertain) ? "Только сделки с восстановленной историей" : "", `<div class="chart">${trail.map((point) => `<button title="${dateFmt(point.at)} · ${point.ids.length}" aria-label="${dateFmt(point.at)}: ${point.ids.length} в работе" ${reg(() => queuePoint(point))}><i style="height:${Math.max(2, 100 * point.ids.length / max)}%"></i></button>`).join("")}</div><div class="axis"><span>${dateFmt(trail[0].at)} · ${fmt(trail[0].ids.length)}</span><span>${dateFmt(trail.at(-1).at)} · ${fmt(trail.at(-1).ids.length)}</span></div>`) : `<p class="note">Для выбранного периода нет точек истории очереди.</p>`;
+  const chart = trail.length ? panel(monthly ? "Очередь на конец месяца" : "Очередь на конец дня", trail.some(point => point.uncertain) ? "Только сделки с восстановленной историей" : "", `<div class="chart">${trail.map((point) => `<button title="${dateFmt(point.at)} · ${point.ids.length}" aria-label="${dateFmt(point.at)}: ${point.ids.length} в работе" ${reg(() => queuePoint(point))}><i style="height:${Math.max(2, 100 * point.ids.length / max)}%"></i></button>`).join("")}</div><div class="axis"><span>${dateFmt(trail[0].at)} · ${fmt(trail[0].ids.length)}</span><span>${dateFmt(trail.at(-1).at)} · ${fmt(trail.at(-1).ids.length)}</span></div>`) : `<p class="note">Для выбранного периода нет точек истории очереди.</p>`;
   return `<p class="note">Очередь на ${stamp(at)}</p><div class="metrics">${metric("Открытые заявки", fmt(open.length), history.uncertain ? "без полной истории " + fmt(history.uncertain) : "включая неразобранное", () => list("Все открытые заявки", open.slice().sort((a, b) => a.created - b.created), ""))}</div>${chart}` +
     panel("На каких этапах накопились заявки?", "", `<div class="stack">${entries.map(([stage, group]) => barRow(stage, group.length, open.length, () => list(stage, group, ""))).join("")}</div>`);
 }
@@ -479,7 +591,7 @@ function render() {
     (inCrm ? `<nav class="subnav" aria-label="Отчёты CRM">${[["general", "Общая статистика"], ["quality", "Качество"], ["effect", "Эффективность"]].map(([key, label]) => `<button data-page="${key}" ${page === key ? 'aria-current="page"' : ""}>${label}</button>`).join("")}</nav>` : "") +
     (report ? toolbar() : "") + content() + `<footer class="footer"><span>${meta.accepted ? "Боевой срез" : "Сверка не закрыта"} · ${stamp(builtAt)}</span><div class="flex"><label class="switch"><input type="checkbox" id="explain" ${state.explain ? "checked" : ""}><span>Пояснения</span></label><button class="link" data-page="review">Границы среза</button><button class="link" ${reg(methodology)}>Как читать статистику</button></div></footer>`;
   document.title = titles[page] + " · MANSBAND";
-  placeReasonMenu();
+  placeFilterMenu();
   if (state.reasonFocus) {
     const search = document.querySelector(".reason-search");
     if (search) { search.focus(); const caret = Math.min(state.reasonCaret ?? search.value.length, search.value.length); search.setSelectionRange(caret, caret); }
