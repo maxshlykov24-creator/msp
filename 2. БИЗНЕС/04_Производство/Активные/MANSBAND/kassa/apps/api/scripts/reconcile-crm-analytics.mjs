@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  DIGEST_PIPELINES, REPORT_PIPELINES, WON, LOST, acceptance, canonicalStage, catalogProblems,
+  DIGEST_PIPELINES, REPORT_PIPELINES, TEST_TAG, WON, LOST, acceptance, canonicalStage, catalogProblems,
   chain, checkboxDisagreements, classifyTouch, digestOverdue, funnel, general, isKassaWeekSuccess,
   isQual, isReportStage, isTarget, kassaCases, kassaComparableSale, kassaNumberFromLink, kassaStatus, liveStageNames, normalizeLead, queueArchiveStart,
   overdueStages, overdueTasks, periodBounds, reopenGate,
@@ -619,17 +619,18 @@ for (const deal of results.all) {
   if ((deal.result === "Провал") !== results.fail.some((row) => row.id === deal.id)) disagreements.push({ id: deal.id, kind: "fail" });
 }
 if (results.success.length + results.fail.length !== results.all.length) disagreements.push({ id: 0, kind: "sum" });
+const nonTest = lead => !lead.is_deleted && REPORT_PIPELINES.includes(lead.pipeline_id) &&
+  !testLeadIds.has(Number(lead.id)) &&
+  !(lead._embedded?.tags ?? []).some(tag => String(tag.name ?? "").trim().toUpperCase() === TEST_TAG);
 const remoteClosed = closedFetch.rows.filter((lead) => {
   const at = Number(lead.closed_at) * 1000;
-  return !lead.is_deleted && (lead.status_id === WON || lead.status_id === LOST) && at >= week.from && at < week.to && REPORT_PIPELINES.includes(lead.pipeline_id);
+  return nonTest(lead) && (lead.status_id === WON || lead.status_id === LOST) && at >= week.from && at < week.to;
 });
-const remoteIds = new Set(remoteClosed.filter((lead) => !(lead._embedded?.tags ?? []).some((tag) => String(tag.name ?? "").trim().toUpperCase() === "ТЕСТ НЕ ОТПРАВЛЯТЬ")).map((lead) => lead.id));
+const remoteIds = new Set(remoteClosed.map((lead) => lead.id));
 for (const id of remoteIds) if (!results.all.some((deal) => deal.id === id)) disagreements.push({ id, kind: "нет в формуле" });
 for (const deal of results.all) if (!remoteIds.has(deal.id)) disagreements.push({ id: deal.id, kind: "нет в фильтре amo" });
 
 // Compare both cohorts and the raw CRM outcomes/reasons against their displayed rows.
-const nonTest = lead => !lead.is_deleted && REPORT_PIPELINES.includes(lead.pipeline_id) &&
-  !(lead._embedded?.tags ?? []).some(tag => String(tag.name ?? "").trim().toUpperCase() === "ТЕСТ НЕ ОТПРАВЛЯТЬ");
 const remoteCreated = new Set(createdFetch.rows.filter(lead => nonTest(lead) && lead.created_at * 1000 >= week.from &&
   lead.created_at * 1000 < week.to).map(lead => lead.id));
 const createdIds = new Set(sources.all.map(deal => deal.id));
