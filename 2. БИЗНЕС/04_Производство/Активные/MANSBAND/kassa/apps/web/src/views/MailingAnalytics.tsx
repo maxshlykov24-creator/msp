@@ -22,6 +22,8 @@ const reasons: Record<string,string> = {all_channels_exhausted:"Каналы н�
   provider_confirmation_timeout:"Нет подтверждения провайдера", ambiguous_crm_contacts:"Несколько контактов в amoCRM",
   confirmed_outgoing_copy:"Подтверждено исходящим сообщением", photo_delay_exceeded:"Истекло время отправки фото"};
 const categories: Record<string,string> = {interest:"Интерес",review:"Ответ на разбор",refusal:"Отказ",unsubscribe:"Отписка",unclassified:"Ответ без классификации"};
+const controlButton = "inline-flex min-h-10 items-center justify-center rounded-lg border border-ink-600 px-3 py-2 text-sm font-medium hover:border-gold/50 disabled:opacity-40";
+const activeButton = controlButton + " bg-ink-800 border-gold text-white";
 const endpoint = "/message-templates/mailing-analytics";
 const number = new Intl.NumberFormat("ru-RU");
 const stamp = (s: string | null, time = false) => s ? new Date(s).toLocaleString("ru-RU", {
@@ -52,7 +54,7 @@ export function MailingAnalytics() {
   const admin = user?.role === "admin";
   const index = useRead<{campaigns: Campaign[]}>(admin ? endpoint : "",retry);
   const visible = (index?.data?.campaigns || []).filter(c => {
-    if (!from && !to) return true;
+    if (!from && !to) return field !== "finished" || !!c.finished;
     const value = c[field];
     return value && (!from || day(value)>=from) && (!to || day(value)<=to);
   });
@@ -79,10 +81,10 @@ export function MailingAnalytics() {
   return <section className="space-y-4">
     <a href="#dashboard" className="text-sm text-mute-soft underline">К статистике кассы</a>
     <div className="flex flex-wrap items-center justify-between gap-2"><h1 className="text-2xl font-bold">Аналитика рассылок</h1>
-      {admin && <button className="btn" onClick={()=>setRetry(r=>r+1)}>Обновить</button>}</div>
+      {admin && <button className={controlButton} onClick={()=>setRetry(r=>r+1)}>Обновить</button>}</div>
     {!admin ? <p>Доступно администраторам.</p> : <>
-      <div className="card flex flex-wrap items-end gap-3 p-4">
-        <label>Дата<Select ariaLabel="Тип даты" value={field} options={[{value:"created",label:"Создание"},{value:"finished",label:"Завершение"}]}
+      <div className="card grid grid-cols-2 items-end gap-3 p-4 sm:flex sm:flex-wrap">
+        <label className="col-span-2">Дата<Select ariaLabel="Тип даты" value={field} options={[{value:"created",label:"Создание"},{value:"finished",label:"Завершение"}]}
           onChange={v=>{setField(v as typeof field);reset();}} /></label>
         <label>С<DatePicker aria-label="С даты" className="input" value={from} onChange={v=>{setFrom(v);reset();}} /></label>
         <label>По<DatePicker aria-label="По дату" className="input" value={to} min={from} onChange={v=>{setTo(v);reset();}} /></label>
@@ -92,19 +94,20 @@ export function MailingAnalytics() {
       {!index && <p role="status">Загрузка списка рассылок…</p>}
       {index?.data && !visible.length && <p>Рассылок с указанной датой нет.</p>}
       {campaign && <>
-        <div className="flex flex-wrap gap-2" aria-label="Выбор рассылки">{visible.map(c=><button key={c.key} type="button" aria-pressed={campaign.key===c.key}
-          className={campaign.key===c.key?"btn bg-gold text-ink-950":"btn"} onClick={()=>{setSelection(c.key);reset();}}>{c.name}</button>)}</div>
+        <div className="sm:hidden"><Select ariaLabel="Выбор рассылки" className="w-full" value={campaign.key} options={visible.map(c=>({value:c.key,label:c.name}))} onChange={key=>{setSelection(key);reset();}} /></div>
+        <div className="hidden flex-wrap gap-2 sm:flex" aria-label="Выбор рассылки">{visible.map(c=><button key={c.key} type="button" aria-pressed={campaign.key===c.key}
+          className={campaign.key===c.key?activeButton:controlButton} onClick={()=>{setSelection(c.key);reset();}}>{c.name}</button>)}</div>
         <div><h2 className="text-xl font-semibold">{campaign.name}</h2><p className="text-sm text-mute-soft">{campaign.status}
           {campaign.created && " · Создана "+stamp(campaign.created)}{campaign.finished && " · Завершена "+stamp(campaign.finished)}</p></div>
         {result?.data && "unavailable" in result.data && <p className="card p-4">{result.data.unavailable}</p>}
         {!result && <p role="status">Загружаем данные рассылки…</p>}
         {report && <>
           <nav className="flex flex-wrap gap-2">{[["overview","Обзор"],["recipients","Получатели"],["attention","Требуют внимания"]].map(([id,name])=>
-            <button key={id} aria-pressed={section===id} className={section===id?"btn border-gold":"btn"} onClick={()=>id==="overview"?reset():showList(id==="attention"?"attention":"all")}>{name}</button>)}</nav>
+            <button key={id} aria-pressed={section===id} className={section===id?activeButton:controlButton} onClick={()=>id==="overview"?reset():showList(id==="attention"?"attention":"all")}>{name}</button>)}</nav>
           {section==="overview" ? <>
             <p className="text-sm">{report.conditions.join(" · ")}</p>
             <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">{["sent","reply","interest","buyer"].map(metric)}</div>
-            {report.reply_partial && <p className="text-sm text-mute-soft">Ответы и интерес отражают только подтверждённые связи с сообщением акции. История ответов покрыта частично.</p>}
+            {report.reply_partial && <p className="text-sm text-mute-soft">В ответах учтены подтверждённые беседы. У части исторических ответов нет классификации интереса.</p>}
             <section className="card p-4"><h3 className="font-semibold">Ход рассылки</h3>
               {report.segments.map(s=><button key={s.id} className="flex w-full justify-between gap-2 border-b border-ink-700 py-2 text-left"
                 onClick={()=>showList("all",String(s.id))}><span>{s.name}</span><span>{number.format(s.sent)} из {number.format(s.total)}</span></button>)}</section>
@@ -113,13 +116,13 @@ export function MailingAnalytics() {
               <p className="text-sm text-mute-soft">Последняя сверка документов: {stamp(report.purchase_at,true)} МСК</p></section>
           </> : <section className="card space-y-3 p-4">
             <div className="flex flex-wrap items-end gap-3">
-              {section!=="attention" && <Select ariaLabel="Результат" value={view} options={Object.entries(labels).filter(([k])=>k!=="attention").map(([value,label])=>({value,label}))}
+              {section!=="attention" && <Select ariaLabel="Результат" value={view} options={Object.entries(labels).filter(([k])=>k!=="attention" && (k!=="buyer" || report.purchase_known)).map(([value,label])=>({value,label}))}
                 onChange={v=>{setView(v);setPage(1);}} />}
               <Select ariaLabel="Сегмент" value={segment} options={[{value:"0",label:"Все сегменты"},...report.segments.map(s=>({value:String(s.id),label:s.name}))]}
                 onChange={v=>{setSegment(v);setPage(1);}} />
               <form className="flex gap-2" onSubmit={e=>{e.preventDefault();setSearch(lead);setPage(1);}}>
                 <input aria-label="Номер сделки amoCRM" placeholder="Номер сделки amoCRM" inputMode="numeric" className="input min-w-0" pattern="[0-9]{0,10}" value={lead} onChange={e=>setLead(e.target.value)} />
-                <button className="btn">Найти</button></form>
+                <button className={controlButton}>Найти</button></form>
             </div>
             <p>Найдено: {number.format(report.total)}</p>
             {report.items.map(r=><article key={r.id} className="border-t border-ink-700 py-2">
@@ -128,8 +131,8 @@ export function MailingAnalytics() {
               <p className="text-sm text-mute-soft">{[r.sent_at && "Отправлено "+stamp(r.sent_at,true),r.reply && "Ответ "+stamp(r.reply,true),categories[r.category || ""],r.buyer && "Купил после",
                 r.reason && (reasons[r.reason] || r.reason)].filter(Boolean).join(" · ")}</p></article>)}
             {!report.items.length && <p>По выбранным условиям получателей нет.</p>}
-            {report.total>report.size && <div className="flex items-center gap-3"><button className="btn" disabled={page===1} onClick={()=>setPage(p=>p-1)}>Назад</button>
-              <span>{page} из {Math.ceil(report.total/report.size)}</span><button className="btn" disabled={page*report.size>=report.total} onClick={()=>setPage(p=>p+1)}>Далее</button></div>}
+            {report.total>report.size && <div className="flex items-center gap-3"><button className={controlButton} disabled={page===1} onClick={()=>setPage(p=>p-1)}>Назад</button>
+              <span>{page} из {Math.ceil(report.total/report.size)}</span><button className={controlButton} disabled={page*report.size>=report.total} onClick={()=>setPage(p=>p+1)}>Далее</button></div>}
           </section>}
           <p className="text-xs text-mute-soft">Журналы Wazzup и кассы · {stamp(report.at,true)} МСК</p>
         </>}
