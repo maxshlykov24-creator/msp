@@ -391,7 +391,7 @@ export function ProductPicker({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const watchRef = useRef<{ productId: string; at: number; seenGroup?: string; needs: boolean } | null>(null);
-  const suitGroupMeta = useSuitGrouping(items, onChange, dealKind !== "rental");
+  const suitGroupMeta = useSuitGrouping(items, onChange, !readOnly && dealKind !== "rental");
   const [expandedSuits, setExpandedSuits] = useState<Record<string, boolean>>({});
   const [q, setQ] = useState("");
   const [open, setOpen] = useState(false);

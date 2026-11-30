@@ -356,6 +356,49 @@ def stage_wb_new(client, cab, orders):
     return saved
 
 
+def recover_wb_marks(cab, ext_ids):
+    """Коды, принятые при отгрузке через ЛК, могут отсутствовать в локальной сборке."""
+    from contextlib import closing
+    from db import connect
+    from kiz import _wb_meta_many, _wb_sgtin
+
+    recovered = 0
+    with closing(connect()) as conn:
+        for start in range(0, len(ext_ids), 500):
+            batch = ext_ids[start:start + 500]
+            placeholders = ",".join("?" for _ in batch)
+            rows = conn.execute(f"""
+                SELECT s.id, s.ext_id, s.article FROM shipments s
+                WHERE s.cabinet_id=? AND s.kind='fbs' AND s.marks_count=0
+                AND s.ext_id IN ({placeholders})
+                AND EXISTS (SELECT 1 FROM catalog_cache c WHERE c.cabinet_id=s.cabinet_id
+                    AND c.need_kiz=1 AND (c.ext_article=s.article OR c.barcode_norm=s.barcode))
+                AND NOT EXISTS (SELECT 1 FROM shipment_marks m WHERE m.shipment_id=s.id)
+            """, [cab["id"], *batch]).fetchall()
+            for offset in range(0, len(rows), 100):
+                part = rows[offset:offset + 100]
+                orders = _wb_meta_many(cab, [r["ext_id"] for r in part])
+                with conn:
+                    for row in part:
+                        slot = _wb_sgtin(orders.get(row["ext_id"], {})) or {}
+                        if slot.get("decision") not in ("filled", "sgtinIntroduced"):
+                            continue
+                        value = slot.get("value")
+                        codes = uniq_marks(value if isinstance(value, list) else [value])
+                        if not codes:
+                            continue
+                        # Захватываем строку перед вставкой: сканер мог сохранить код во время HTTP.
+                        changed = conn.execute("""UPDATE shipments SET marks_count=?
+                            WHERE id=? AND marks_count=0 AND NOT EXISTS
+                            (SELECT 1 FROM shipment_marks WHERE shipment_id=?)""",
+                            (len(codes), row["id"], row["id"])).rowcount
+                        if changed:
+                            conn.executemany("INSERT INTO shipment_marks(shipment_id,code,gtin,article) VALUES(?,?,?,?)",
+                                [(row["id"], code, gtin_of(code), row["article"]) for code in codes])
+                            recovered += 1
+    return recovered
+
+
 def handle_wb_fbs(client, cab, orders, status_cache=None):
     """Задания WB: статусы у всех, коды и запись — только по изменившимся.
 
@@ -437,6 +480,9 @@ def handle_wb_fbs(client, cab, orders, status_cache=None):
             created = get_shipments_by_ext(cab["id"], "fbs", [ext_id])
             if created:
                 set_shipment_supply([created[0]["id"]], supply_id)
+    finished = [i for i in ids if i in statuses and statuses_mod.wb_group(
+        statuses[i]["supplier"], statuses[i]["wb"]) in ("shipped", "pickup", "delivered")]
+    recover_wb_marks(cab, finished)
     return n
 
 

@@ -53,7 +53,7 @@ export async function listStaffDirectory(): Promise<Array<{ name: string; role: 
     .map((row) => row.role === "admin" && row.name.trim() === "Нина"
       ? { ...row, role: "consultant" }
       : row)
-    .filter((row) => row.role === "consultant" || row.role === "crm");
+    .filter((row) => ["consultant", "crm", "logist"].includes(row.role));
 }
 
 export async function updateUserRole(id: string, role: User["role"]): Promise<User | null> {

@@ -122,10 +122,10 @@ export function isDealOverdue(deal: Deal, today: string): boolean {
   return !!deadline && deadline.slice(0, 10) < today;
 }
 
-/** Ответственный в заявке или в незакрытой задаче; руководители видят всё. */
+/** Ответственный в заявке или в незакрытой задаче; руководители и логисты видят всё. */
 export function isDealRelevantToUser(deal: Deal, user: User | null, tasks: Task[]): boolean {
   if (!user) return false;
-  if (user.role === "admin" || user.role === "rop") return true;
+  if (["admin", "rop", "logist"].includes(user.role)) return true;
   const sameName = (value?: string) => !!value?.trim() && value.trim().toLowerCase() === user.name.trim().toLowerCase();
   if (sameName(deal.consultant) || sameName(deal.callManager)) return true;
   const role = user.role === "seller" ? "consultant" : user.role;

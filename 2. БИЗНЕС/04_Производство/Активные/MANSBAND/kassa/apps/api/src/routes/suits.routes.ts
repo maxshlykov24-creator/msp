@@ -85,7 +85,7 @@ export default async function suitsRoutes(app: FastifyInstance) {
   // Ночной снимок комплектности: ловит разбиение, прошедшее не через кассу.
   app.post(
     "/suits/breaks/snapshot",
-    { preHandler: [app.requireRoles(["admin", "rop"])] },
+    { preHandler: [app.requireRoles(["admin", "rop", "logist"])] },
     async () => snapshotSuitBreaks()
   );
 

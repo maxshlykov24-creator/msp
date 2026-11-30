@@ -3,6 +3,7 @@ import { mansbandPayoutAmount } from "@kassa/shared";
 import type { Certificate, Deal, QueueItem, SaryPayout, Store } from "./data/types";
 import { CERTIFICATES, DEALS, QUEUE, SARY } from "./data/mock";
 import { api, USE_MOCK } from "./api/client";
+import { useAuth } from "./auth/AuthContext";
 import { connectWs } from "./api/ws";
 import type { PhotoUploadItem } from "./lib/photo";
 
@@ -63,6 +64,8 @@ function isDealFormOpen(): boolean {
 }
 
 export function StoreProvider({ children }: { children: ReactNode }) {
+  const { user } = useAuth();
+  const isLogist = user?.role === "logist";
   const [deals, setDeals] = useState<Deal[]>(USE_MOCK ? DEALS : []);
   const [dealsLoading, setDealsLoading] = useState(!USE_MOCK);
   const [certificates, setCertificates] = useState<Certificate[]>(USE_MOCK ? CERTIFICATES : []);
@@ -129,14 +132,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         .catch(() => {});
     };
     const reloadCerts = (force = false) => {
-      if (!force && isDealFormOpen()) return;
+      if (isLogist || (!force && isDealFormOpen())) return;
       api.get<Certificate[]>("/certificates").then(setCertificates).catch(() => {});
     };
     const reloadQueue = (force = false) => {
-      if (!force && isDealFormOpen()) return;
+      if (isLogist || (!force && isDealFormOpen())) return;
       api.get<QueueItem[]>("/queue").then(setQueue).catch(() => {});
     };
-    const reloadSary = () => api.get<SaryPayout[]>("/sary").then(setSary).catch(() => {});
+    const reloadSary = () => {
+      if (!isLogist) void api.get<SaryPayout[]>("/sary").then(setSary).catch(() => {});
+    };
 
     const stopWs = () => {
       if (wsDelayTimer) {
@@ -206,7 +211,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       stopWs();
       window.removeEventListener("hashchange", onHash);
     };
-  }, []);
+  }, [isLogist]);
 
   const value = useMemo<StoreState>(
     () => ({

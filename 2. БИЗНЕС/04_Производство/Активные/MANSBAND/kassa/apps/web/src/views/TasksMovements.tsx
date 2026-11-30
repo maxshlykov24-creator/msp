@@ -180,13 +180,13 @@ function assignedPerson(task: OperationTask): string {
   return typeof name === "string" ? name.trim() : "";
 }
 
-/** Обещание видит сотрудник, на которого оно поставлено. Руководители видят все. */
+/** Обещание видит ответственный. Руководители и логисты видят все. */
 function promiseVisibleTo(
   task: OperationTask,
   user: { name: string; role: string } | null
 ): boolean {
   if (task.kind !== "promise_follow") return true;
-  if (!user || user.role === "admin" || user.role === "rop") return true;
+  if (!user || ["admin", "rop", "logist"].includes(user.role)) return true;
   const assigned = assignedPerson(task).toLowerCase();
   if (!assigned) return true;
   return assigned === user.name.trim().toLowerCase();
@@ -290,6 +290,7 @@ function TaskRow({
 export function TasksMovements() {
   const { activeStore, deals } = useStore();
   const { user } = useAuth();
+  const isLogist = user?.role === "logist";
   const initialHash = hashParts();
   const [focusTaskId, setFocusTaskId] = useState(initialHash[3] || "");
   const openedFocus = useRef("");
@@ -298,12 +299,13 @@ export function TasksMovements() {
   const [tasks, setTasks] = useState<OperationTask[]>(USE_MOCK ? MOCK_TASKS : []);
   const [period, setPeriod] = useState<QueuePeriod>("all");
   const [status, setStatus] = useState(
-    initialHash[2] === "done" || initialHash[2] === "all" ? initialHash[2] : "pending"
+    initialHash[2] === "done" || initialHash[2] === "all" || initialHash[2] === "pending"
+      ? initialHash[2] : isLogist ? "all" : "pending"
   );
   const [kindFilter, setKindFilter] = useState("");
   const [queueFilter, setQueueFilter] = useState<"" | TaskAssigneeRole>("");
   const [storeScope, setStoreScope] = useState(() =>
-    initialHash[3] ? "" : STORE_OPTIONS.includes(activeStore as (typeof STORE_OPTIONS)[number]) ? activeStore : ""
+    isLogist || initialHash[3] ? "" : STORE_OPTIONS.includes(activeStore as (typeof STORE_OPTIONS)[number]) ? activeStore : ""
   );
   const [fromFilter, setFromFilter] = useState("");
   const [toFilter, setToFilter] = useState("");

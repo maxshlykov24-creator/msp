@@ -16,11 +16,11 @@ import photoReviewRoutes from "./photoReview.routes.js";
 
 export default async function catalogRoutes(app: FastifyInstance) {
   await app.register(photoReviewRoutes);
-  app.get("/catalog/suit-front-conflicts", { preHandler: [app.requireAdmin] }, async (req, reply) => {
+  app.get("/catalog/suit-front-conflicts", { preHandler: [app.requireRoles(["admin", "logist"])] }, async (req, reply) => {
     reply.header("Cache-Control", "private, no-store");
     const user = await getUserById(req.user.sub);
-    if (!user || user.role !== "admin" || user.mustChangePassword) {
-      return reply.code(403).send({ message: "Проверка доступна только администраторам" });
+    if (!user || !["admin", "logist"].includes(user.role) || user.mustChangePassword) {
+      return reply.code(403).send({ message: "Проверка доступна администратору и логисту" });
     }
     return { models: await listSuitFrontConflicts() };
   });

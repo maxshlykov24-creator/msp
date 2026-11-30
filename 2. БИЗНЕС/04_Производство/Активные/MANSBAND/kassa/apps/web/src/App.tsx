@@ -127,6 +127,7 @@ const ROUTES: Route[] = [
   "message-templates",
   "audit",
 ];
+const LOGIST_ROUTES = new Set<Route>(["board", "products", "suits", "suit-front-review", "photo-review", "tasks", "dashboard"]);
 
 interface HashState {
   route: Route;
@@ -192,15 +193,24 @@ function parseHash(): HashState {
 
 export default function App() {
   const { user } = useAuth();
-  const boardHome = user?.role === "admin" ? "all" : "open";
+  const isLogist = user?.role === "logist";
+  const boardHome = isLogist || user?.role === "admin" ? "all" : "open";
   const [state, setState] = useState<HashState>(parseHash);
   const [navSeq, setNavSeq] = useState(0);
+  const blocked = isLogist && !LOGIST_ROUTES.has(state.route);
+  const route = blocked ? "board" : state.route;
 
   useEffect(() => {
     const onHash = () => setState(parseHash());
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
+
+  useEffect(() => {
+    if (!blocked) return;
+    setState({ ...EMPTY, route: "board", boardGroup: "all", boardStatus: "all" });
+    window.history.replaceState(null, "", "#board/all/all");
+  }, [blocked]);
 
   useEffect(() => {
     if (SHOW_SHIFT_CLOSE || state.route !== "shift") return;
@@ -236,13 +246,13 @@ export default function App() {
   return (
     <StoreProvider>
       <Layout
-        route={state.route}
+        route={route}
         setRoute={setRoute}
         onBoard={goBoard}
         onHome={() => goBoard("all", boardHome)}
       >
         <Screens
-          route={state.route}
+          route={route}
           analyticsPage={state.analyticsPage}
           setRoute={setRoute}
           kind={state.kind}

@@ -65,6 +65,10 @@ def _size(val):
     return "" if text == "0" else text
 
 
+def picking_order(item):
+    return (item["name"].casefold().replace("ё", "е"), str(item["ext_id"]), item["article"])
+
+
 def _rows(raw):
     out = []
     cards = {}
@@ -92,7 +96,7 @@ def _rows(raw):
                 "qty": qty,
             }
         )
-    return sorted(out, key=lambda item: item["name"].casefold().replace("ё", "е"))
+    return sorted(out, key=picking_order)
 
 
 def _header(c, page_w, page_h, title, qty, pages, page):

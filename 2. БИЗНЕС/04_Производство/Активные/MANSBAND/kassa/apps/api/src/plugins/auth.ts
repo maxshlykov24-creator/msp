@@ -6,6 +6,20 @@ import { getEnv } from "../env.js";
 // JWT-плагин: декораторы authenticate (любой вошедший) и requireAdmin.
 
 const FINANCE_QUEUE_ROLES = ["finance", "rop", "admin"];
+const LOGIST_ROUTES: Partial<Record<string, ReadonlySet<string>>> = {
+  GET: new Set([
+    "/auth/me", "/deals", "/deals/amo", "/deals/search", "/deals/:ref",
+    "/deals/:ref/item-state", "/users/directory", "/tasks", "/stats/summary",
+    "/catalog/references", "/catalog/search", "/catalog/browse", "/catalog/:productId/stock",
+    "/catalog/label-templates", "/suits/completeness", "/suits/half-sets",
+    "/suits/breaks", "/suits/stock-stats",
+  ]),
+  POST: new Set([
+    "/auth/change-password", "/tasks", "/tasks/movement", "/catalog/:productId/label",
+    "/suits/cart-check", "/suits/price-group",
+  ]),
+  PATCH: new Set(["/tasks/:id/complete", "/tasks/:id/reopen"]),
+};
 
 export function canAccessFinanceQueues(role: string): boolean {
   return FINANCE_QUEUE_ROLES.includes(role);
@@ -50,6 +64,13 @@ export default fp(async (app) => {
   app.decorate("authenticate", async (req: FastifyRequest, reply: FastifyReply) => {
     try {
       await req.jwtVerify();
+      if (req.user.role === "logist") {
+        const method = req.method === "HEAD" ? "GET" : req.method;
+        const route = req.routeOptions.url?.replace(/^\/api(?=\/)/, "");
+        if (!route || !LOGIST_ROUTES[method]?.has(route)) {
+          return reply.code(403).send({ message: "Действие недоступно для логиста" });
+        }
+      }
     } catch {
       reply.code(401).send({ message: "Не авторизован" });
     }

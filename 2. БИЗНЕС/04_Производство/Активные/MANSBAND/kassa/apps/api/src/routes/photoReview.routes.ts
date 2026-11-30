@@ -22,13 +22,13 @@ const commentSchema = z.object({
 async function reviewer(req: FastifyRequest, reply: FastifyReply) {
   reply.header("Cache-Control", "private, no-store");
   const user = await getUserById(req.user.sub);
-  if (!user || user.role !== "admin" || user.mustChangePassword) {
-    return reply.code(403).send({ message: "Проверка фото доступна администраторам кассы" });
+  if (!user || !["admin", "logist"].includes(user.role) || user.mustChangePassword) {
+    return reply.code(403).send({ message: "Проверка фото доступна администратору и логисту" });
   }
 }
 
 export default async function photoReviewRoutes(app: FastifyInstance) {
-  const access = { preHandler: [app.requireAdmin, reviewer] };
+  const access = { preHandler: [app.requireRoles(["admin", "logist"]), reviewer] };
   app.get("/catalog/photo-review", access, async (): Promise<PhotoReviewData> => {
     const rows = await db.select({ value: appSettings.value }).from(appSettings)
       .where(like(appSettings.key, `${commentPrefix}%`))

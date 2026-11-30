@@ -645,7 +645,7 @@ export function ProductCheck({ initialSection = "" }: { initialSection?: string 
       <div className="flex flex-wrap items-center gap-2 mb-1">
         <Boxes className="text-gold" size={22} />
         <h1 className="text-2xl font-extrabold text-white">Поиск товара</h1>
-        {user?.role === "admin" && (
+        {(user?.role === "admin" || user?.role === "logist") && (
           <a href="#photo-review" className="ml-auto rounded-lg border border-ink-700 px-3 py-1.5 text-sm text-gold-soft hover:border-gold">
             Проверка фото
           </a>
@@ -828,7 +828,7 @@ export function ProductCheck({ initialSection = "" }: { initialSection?: string 
               {tab.label}
             </button>
           ))}
-          {user?.role === "admin" && (
+          {(user?.role === "admin" || user?.role === "logist") && (
             <a href="#suit-front-review" className="chip px-3 py-1.5 text-[13px] font-semibold bg-ink-800 text-mute-soft hover:text-white">
               Проверка типа борта
             </a>

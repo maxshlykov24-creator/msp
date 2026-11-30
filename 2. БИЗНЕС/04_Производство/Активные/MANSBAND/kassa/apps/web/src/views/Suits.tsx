@@ -221,7 +221,7 @@ function CompletenessTab() {
 
 export function BreaksTab() {
   const { user } = useAuth();
-  const canSnapshot = user?.role === "rop" || user?.role === "admin";
+  const canSnapshot = ["rop", "admin", "logist"].includes(user?.role ?? "");
   const today = new Date().toISOString().slice(0, 10);
   const monthAgo = new Date(Date.now() - 30 * 86_400_000).toISOString().slice(0, 10);
   const [from, setFrom] = useState(monthAgo);

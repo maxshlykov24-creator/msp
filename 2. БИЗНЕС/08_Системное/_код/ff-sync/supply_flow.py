@@ -1177,7 +1177,7 @@ def _label_payload(rows):
                 "ext_id": s["ext_id"],
                 "article": s["article"] or "",
                 "barcode": (s["barcode"] or "") or card.get("barcode") or "",
-                "name": s["name"] or card.get("name") or "",
+                "name": (s["name"] or "").strip() or card.get("name") or "",
                 "client": s["client_name"] if "client_name" in s.keys() else "",
                 "brand": card.get("brand") or "",
                 "color": card.get("color") or "",
@@ -1187,6 +1187,9 @@ def _label_payload(rows):
                 "qty": s['qty'],
             }
         )
+    if out and all(item["marketplace"] == "wb" for item in out):
+        from picking_pdf import picking_order
+        out.sort(key=picking_order)
     return out
 
 

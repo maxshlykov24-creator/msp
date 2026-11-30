@@ -115,6 +115,8 @@ export function DealsBoard({
 }) {
   const { deals, dealsLoading } = useStore();
   const { user } = useAuth();
+  const isLogist = user?.role === "logist";
+  const defaultStatus = isLogist || user?.role === "admin" ? "all" : "open";
   const staff = useStaffDirectory();
   const consultantOptions = consultantNames(staff);
   const moscowDay = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Moscow" }).format(new Date());
@@ -138,7 +140,7 @@ export function DealsBoard({
   const [q, setQ] = useState("");
   const [kindGroup, setKindGroup] = useState<string>(initialGroup ?? "all");
   const [statusFilter, setStatusFilter] = useState<string>(
-    initialStatus ?? (user?.role === "admin" ? "all" : "open")
+    initialStatus ?? defaultStatus
   );
   const [storeFilter, setStoreFilter] = useState<string>("all");
   const [consultantFilter, setConsultantFilter] = useState<string>("all");
@@ -165,9 +167,9 @@ export function DealsBoard({
   }, [initialGroup]);
   useEffect(() => {
     // Старые ссылки #board/.../done → успешные
-    const s = initialStatus === "done" ? "success" : (initialStatus ?? (user?.role === "admin" ? "all" : "open"));
+    const s = initialStatus === "done" ? "success" : (initialStatus ?? defaultStatus);
     setStatusFilter(s);
-  }, [initialStatus, user?.role]);
+  }, [initialStatus, defaultStatus]);
 
   /**
    * Закрытие карточки: вернуться туда, откуда зашли (очередь Эдвина, Миши,
@@ -292,7 +294,7 @@ export function DealsBoard({
             {dealsLoading ? "Загрузка заявок…" : `${filtered.length} из ${deals.length}`}
           </p>
         </div>
-        <Button onClick={onNew}>+ Новая заявка</Button>
+        {!isLogist && <Button onClick={onNew}>+ Новая заявка</Button>}
       </div>
       <Hint>
         Во вкладке «Отложка» — продажи, компании, аренда, обещания и заявки вида «Отложка» на

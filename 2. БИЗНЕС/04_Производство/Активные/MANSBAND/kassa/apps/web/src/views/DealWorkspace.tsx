@@ -10,7 +10,7 @@ import { FUNNEL_LABEL, KIND_LABEL } from "../lib/labels";
 import { Button, Card, Field, Modal, StageBadge } from "../components/ui";
 import { ProductPicker } from "../components/ProductPicker";
 import { CatalogPhoto } from "../components/CatalogPhoto";
-import { PaymentBlock } from "../components/PaymentBlock";
+import { PaymentBlock, PaymentLines } from "../components/PaymentBlock";
 import { DealActionsBar } from "../components/DealActionsBar";
 import { ConvertKindForm, type ConvertKindPayload } from "../components/ConvertKindForm";
 import { RefundForm } from "./forms/RefundForm";
@@ -149,7 +149,8 @@ export function DealWorkspace({
 
   const closed = isClosed(live);
   const { user } = useAuth();
-  const canEdit = !live.moneyCancellation && (!closed || ["rop", "admin"].includes(user?.role ?? ""));
+  const readOnly = user?.role === "logist";
+  const canEdit = !readOnly && !live.moneyCancellation && (!closed || ["rop", "admin"].includes(user?.role ?? ""));
   const [cancelAmount,setCancelAmount]=useState("");
   const [cancelReason,setCancelReason]=useState("");
   const [cancelDestination,setCancelDestination]=useState("");
@@ -190,9 +191,9 @@ export function DealWorkspace({
   const [approxMeetingDate, setApproxMeetingDate] = useState((live.approxMeetingDate || "").slice(0, 10));
   useEffect(() => {
     const leadId = live.amoLeadId;
-    if (USE_MOCK || leadId == null || leadId <= 0) return;
+    if (readOnly || USE_MOCK || leadId == null || leadId <= 0) return;
     void api.post("/deals/kassa-link", { amoLeadId: leadId }).catch(() => {});
-  }, [live.amoLeadId]);
+  }, [live.amoLeadId, readOnly]);
   useEffect(() => {
     if (hideBack) onDisplayStage?.(stage);
   }, [hideBack, onDisplayStage, stage]);
@@ -328,7 +329,7 @@ export function DealWorkspace({
   const stageOptions = stages.includes(stage) || HIDDEN_STAGES.has(stage) ? stages : [stage, ...stages];
   const history = [...(live.history ?? [])].reverse();
   const closedNeedsReason = closed && canEdit;
-  const showSuccess = !live.moneyCancellation && !holdKind && (live.kind === "sale" || live.kind === "company" || live.kind === "rental");
+  const showSuccess = !readOnly && !live.moneyCancellation && !holdKind && (live.kind === "sale" || live.kind === "company" || live.kind === "rental");
   const stageChoices = showSuccess ? stageOptions.filter((item) => item !== "Успех") : stageOptions;
   const tracksCart = live.kind === "sale" || live.kind === "company" || live.kind === "rental" || holdKind;
   const movementSatisfied =
@@ -495,7 +496,7 @@ export function DealWorkspace({
     }
   }
 
-  const canReturnExchange = live.stage === "Успех" && ["sale", "company", "delivery", "exchange"].includes(live.kind);
+  const canReturnExchange = !readOnly && live.stage === "Успех" && ["sale", "company", "delivery", "exchange"].includes(live.kind);
   const linkedReturns = deals.filter(
     (d) => d.linkedDealNumber === live.number && (d.kind === "refund" || d.kind === "exchange")
   );
@@ -503,7 +504,7 @@ export function DealWorkspace({
   // Отложку/обещание проводят как продажу, компанию или аренду: тот же номер
   // заявки и все данные (правки владельца 10.08.2026, п.1.1).
   const canConvert =
-    !closed && !live.moneyCancellation &&
+    !readOnly && !closed && !live.moneyCancellation &&
     (live.kind === "deferred" || live.kind === "promise" || live.kind === "sale");
 
   function changeStage(next: string) {
@@ -575,19 +576,21 @@ export function DealWorkspace({
             )}
           </div>
         </div>
-        <StageBadge stage={stage} options={stageChoices.filter((s) => !HOLD_DEAL_KINDS.includes(live.kind) || !AUTOMATIC_HOLD_STAGES.includes(s))} onChange={live.moneyCancellation ? undefined : changeStage} className="text-[16px] px-3.5 py-2 font-semibold" />
+        <StageBadge stage={stage} options={stageChoices.filter((s) => !HOLD_DEAL_KINDS.includes(live.kind) || !AUTOMATIC_HOLD_STAGES.includes(s))} onChange={readOnly || live.moneyCancellation ? undefined : changeStage} className="text-[16px] px-3.5 py-2 font-semibold" />
       </div>
-      <Hint>
+      {!readOnly && <Hint>
         Этап меняется в цветной плашке. Перемещение сохраняет вид заявки.
-      </Hint>
+      </Hint>}
 
-      {cancelEligible && <Card className="my-5">
+      {cancelEligible && (!readOnly || live.moneyCancellation) && <Card className="my-5">
         <h2 className="font-bold mb-2">Отмена и возврат денег</h2>
         {live.moneyCancellation ? <>
           <p>Подтверждено: {money(live.moneyCancellation.amount)} · {live.moneyCancellation.approvedBy}</p>
           <p>{live.moneyCancellation.reason}</p><p>Получатель: {live.moneyCancellation.destination}</p>
           <p className="text-mute text-sm mt-2">Выдача денег и её статус — в финансовой очереди, раздел «Возвраты». Подтверждение отмены ещё не означает выплату.</p>
-          {live.kind==="rental" && <div className="mt-3">{live.rentalReturnedAt ? <p>Вещи приняты: {dateRu(live.rentalReturnedAt)}</p> : (live.rentalIssuedAt||live.rentalStatus==="issued") ? <Button disabled={cancelBusy} onClick={()=>void submitCancellation(true)}>Подтвердить, что вещи приняты</Button> : <p>Выдача вещей не подтверждена.</p>}</div>}
+          {live.kind==="rental" && <div className="mt-3">{live.rentalReturnedAt ? <p>Вещи приняты: {dateRu(live.rentalReturnedAt)}</p> : (live.rentalIssuedAt||live.rentalStatus==="issued") ? (
+            readOnly ? <p>Ожидается приём вещей.</p> : <Button disabled={cancelBusy} onClick={()=>void submitCancellation(true)}>Подтвердить, что вещи приняты</Button>
+          ) : <p>Выдача вещей не подтверждена.</p>}</div>}
         </> : ["rop","admin"].includes(user?.role??"") ? <>
           <p className="text-mute text-sm mb-3">Руководитель подтверждает сумму и причину. Выплата попадёт в финансовую очередь. При отмене сертификат блокируется; возврат арендованных вещей отмечается отдельно.</p>
           <div className="grid gap-3 md:grid-cols-3">
@@ -600,9 +603,9 @@ export function DealWorkspace({
         {cancelError&&<p className="text-red-400 mt-2">{cancelError}</p>}
       </Card>}
       <div className="space-y-5">
-        {stage === "Дано обещание" && <Card><Field label="Актуально до" required><DatePicker className="input" value={actualUntil} onChange={(value) => setActualUntil(value)} /></Field></Card>}
-        {isApproxDateStage(stage) && <Card><Field label="Примерная дата встречи или заказа" required><DatePicker className="input" value={approxMeetingDate} onChange={(value) => setApproxMeetingDate(value)} /></Field></Card>}
-        {stage === "Встреча назначена" && <Card><Field label="Дата встречи" required><DatePicker className="input" value={meetingDate} onChange={(value) => setMeetingDate(value)} /></Field></Card>}
+        {stage === "Дано обещание" && <Card><Field label="Актуально до" required><DatePicker className="input" value={actualUntil} onChange={(value) => setActualUntil(value)} disabled={readOnly} /></Field></Card>}
+        {isApproxDateStage(stage) && <Card><Field label="Примерная дата встречи или заказа" required><DatePicker className="input" value={approxMeetingDate} onChange={(value) => setApproxMeetingDate(value)} disabled={readOnly} /></Field></Card>}
+        {stage === "Встреча назначена" && <Card><Field label="Дата встречи" required><DatePicker className="input" value={meetingDate} onChange={(value) => setMeetingDate(value)} disabled={readOnly} /></Field></Card>}
         {(stage === "Товар отложен" || (partialPay && RESERVE_UNTIL_KINDS.includes(live.kind) && stage !== "Успех")) && (
           <Card>
             {stage === "Товар отложен" && (
@@ -618,6 +621,7 @@ export function DealWorkspace({
               <DatePicker
                 className="input"
                 value={reservedUntil}
+                disabled={readOnly}
                 onChange={(value) => {
                   reserveTracked.current.manual = true;
                   setReservedUntil(value);
@@ -630,7 +634,7 @@ export function DealWorkspace({
           tasks={{
             dealNumber: live.number,
             store: live.store || "На Бауманской",
-            onCreated: (task) => {
+            onCreated: readOnly ? undefined : (task) => {
               addDealComment(
                 live.id,
                 `Задача: ${task.title} → ${task.assigneeName || task.assigneeRole}`,
@@ -646,7 +650,7 @@ export function DealWorkspace({
 
         <Card>
           <SectionTitle>Консультант и клиент</SectionTitle>
-          <fieldset className="space-y-4 disabled:opacity-80">
+          <fieldset disabled={readOnly} className="space-y-4 disabled:opacity-80">
             <ConsultantFields data={consultants} onChange={setConsultants} />
             <ClientFields data={client} onChange={setClient} />
             {live.kind === "cert_digital" && (
@@ -660,7 +664,7 @@ export function DealWorkspace({
         {live.kind === "company" && (
           <Card>
             <SectionTitle>Компания</SectionTitle>
-            <fieldset className="grid sm:grid-cols-2 gap-3 disabled:opacity-80">
+            <fieldset disabled={readOnly} className="grid sm:grid-cols-2 gap-3 disabled:opacity-80">
               <Field label="Телефон руководителя" required={!isHoldStage(stage)}>
                 <input
                   className="input"
@@ -725,7 +729,7 @@ export function DealWorkspace({
         {live.kind === "rental" && (
           <Card>
             <SectionTitle>Сроки аренды</SectionTitle>
-            <fieldset className="grid sm:grid-cols-2 gap-3 disabled:opacity-80">
+            <fieldset disabled={readOnly} className="grid sm:grid-cols-2 gap-3 disabled:opacity-80">
               <Field label="Начало аренды">
                 <DatePicker
                   className="input"
@@ -749,6 +753,7 @@ export function DealWorkspace({
           <ProductPicker
             items={items}
             onChange={setItems}
+            readOnly={readOnly}
             noPrice={live.kind === "rental"}
             dealNumber={live.number}
             dealKind={live.kind}
@@ -798,14 +803,14 @@ export function DealWorkspace({
 
         <Card>
           <SectionTitle>Оплата</SectionTitle>
-          <fieldset className="disabled:opacity-80">
-            <PaymentBlock total={total} payments={payments} onChange={setPayments} savedPayments={live.payments} />
-          </fieldset>
+          {readOnly
+            ? <PaymentLines payments={payments} />
+            : <PaymentBlock total={total} payments={payments} onChange={setPayments} savedPayments={live.payments} />}
         </Card>
 
         <Card>
           <SectionTitle>Источник и цель</SectionTitle>
-          <fieldset className="disabled:opacity-80">
+          <fieldset disabled={readOnly} className="disabled:opacity-80">
             <SourceFields
               data={client}
               onChange={setClient}
@@ -823,7 +828,7 @@ export function DealWorkspace({
         {refundAmount > 0 && (
           <Card>
             <SectionTitle>Возврат средств клиенту</SectionTitle>
-            <fieldset className="disabled:opacity-80">
+            <fieldset disabled={readOnly} className="disabled:opacity-80">
               <ReturnBlock amount={refundAmount} info={returnInfo} onChange={setReturnInfo} />
             </fieldset>
           </Card>
@@ -831,15 +836,15 @@ export function DealWorkspace({
 
         <Card>
           <SectionTitle>Комментарий</SectionTitle>
-          <fieldset className="disabled:opacity-80">
+          <fieldset disabled={readOnly} className="disabled:opacity-80">
             <CommentField value={comment} onChange={setComment} required={stage === "Дано обещание"} />
           </fieldset>
         </Card>
 
-        {(holdKind || closed || canReturnExchange || linkedReturns.length > 0) && <Card>
+        {((!readOnly && (holdKind || closed || canReturnExchange)) || linkedReturns.length > 0) && <Card>
           <SectionTitle>Дополнительные действия</SectionTitle>
-          {closed && !canEdit && <p className="text-[12px] text-mute">{live.moneyCancellation ? "Заявка заблокирована после подтверждения отмены." : "Завершённую заявку может изменить только РОП или администратор."}</p>}
-          {holdKind && <p className="text-[12px] text-mute">Это заявка старого вида. Перед завершением выберите продажу, онлайн-продажу, компанию или аренду через «Сменить тип».</p>}
+          {closed && !canEdit && !readOnly && <p className="text-[12px] text-mute">{live.moneyCancellation ? "Заявка заблокирована после подтверждения отмены." : "Завершённую заявку может изменить только РОП или администратор."}</p>}
+          {holdKind && !readOnly && <p className="text-[12px] text-mute">Это заявка старого вида. Перед завершением выберите продажу, онлайн-продажу, компанию или аренду через «Сменить тип».</p>}
           {closedNeedsReason && (
             <label className="block mt-3">
               <span className="field-label">Причина изменения</span>
@@ -876,7 +881,7 @@ export function DealWorkspace({
           )}
         </Card>}
 
-        {missingRequired.length > 0 && (
+        {!readOnly && missingRequired.length > 0 && (
           <div className="rounded-lg border border-amber-400/25 bg-amber-400/10 px-4 py-3 text-[13px] text-amber-100/95">
             <div className="font-semibold text-amber-200 mb-1">Не заполнены обязательные поля</div>
             <ul className="list-disc pl-4 space-y-0.5 text-amber-100/80">
@@ -903,13 +908,13 @@ export function DealWorkspace({
             <StageBadge
               stage={stage}
               options={stageChoices}
-              onChange={live.moneyCancellation ? undefined : changeStage}
+              onChange={readOnly || live.moneyCancellation ? undefined : changeStage}
               compact
               className="text-[13px]"
             />
-            <Button variant="subtle" disabled={!canEdit || !baseFilled || saving || !dirty} onClick={() => void saveAll()}>
+            {!readOnly && <Button variant="subtle" disabled={!canEdit || !baseFilled || saving || !dirty} onClick={() => void saveAll()}>
               {savedFlash ? "Сохранено" : saving ? "Сохраняем…" : "Сохранить"}
-            </Button>
+            </Button>}
             <Button variant="subtle" onClick={onClose}>
               Закрыть
             </Button>

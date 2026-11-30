@@ -70,6 +70,7 @@ const MOBILE_NAV_FINANCE: { id: Route; label: string; icon: ReactNode; badge?: "
   icon: <Send {...ICO} />,
   badge: "queue",
 };
+const STATISTICS_NAV: (typeof MOBILE_NAV_BASE)[number] = { id: "dashboard", label: "Статистика", icon: <BarChart3 {...ICO} /> };
 
 type RailItem = {
   id: string;
@@ -104,7 +105,10 @@ export function Layout({
     (q) => q.status === "pending" && (q.kind === "documents" || q.kind === "atelier")
   ).length;
   const canSeeMoney = canSeeFinanceQueues(user?.role);
-  const mobileNav = canSeeMoney ? [...MOBILE_NAV_BASE, MOBILE_NAV_FINANCE] : MOBILE_NAV_BASE;
+  const isLogist = user?.role === "logist";
+  const mobileNav = isLogist
+    ? [...MOBILE_NAV_BASE.filter(item => item.id !== "new"), STATISTICS_NAV]
+    : canSeeMoney ? [...MOBILE_NAV_BASE, MOBILE_NAV_FINANCE] : MOBILE_NAV_BASE;
 
   // Дефолт консультанта в формах = имя залогиненного, если он в справочнике.
   useEffect(() => {
@@ -168,7 +172,7 @@ export function Layout({
       label: "Заявки",
       icon: <LayoutList {...ICO} />,
       active: route === "board",
-      onClick: () => onBoard("all", user?.role === "admin" ? "all" : "open"),
+      onClick: () => onBoard("all", isLogist || user?.role === "admin" ? "all" : "open"),
     },
     {
       id: "products",
@@ -193,6 +197,11 @@ export function Layout({
     },
   ];
 
+  const workNav = isLogist ? [
+    ...work.filter(item => item.id !== "new" && item.id !== "certificates"),
+    { ...STATISTICS_NAV, badge: undefined, active: route === "dashboard", onClick: () => setRoute("dashboard") },
+  ] : work;
+
   const backoffice: RailItem[] = [
     ...(canSeeMoney
       ? [
@@ -214,7 +223,7 @@ export function Layout({
           },
         ]
       : []),
-    ...(SHOW_SHIFT_CLOSE
+    ...(SHOW_SHIFT_CLOSE && !isLogist
       ? [
           {
             id: "shift" as const,
@@ -260,7 +269,7 @@ export function Layout({
             <PanelLeft size={20} />
           </button>
           <div className="rail-stack">
-            {work.map((item) => (
+            {workNav.map((item) => (
               <RailButton key={item.id} {...item} open={railOpen} />
             ))}
           </div>
@@ -442,6 +451,7 @@ function UserMenu({
   const menuRef = useRef<HTMLDivElement>(null);
   const { user } = useAuth();
   const canSettings = user?.role === "rop" || user?.role === "admin";
+  const isLogist = user?.role === "logist";
 
   function close() {
     setOpen(false);
@@ -544,6 +554,7 @@ function UserMenu({
               <BarChart3 size={17} />
               <span className="flex-1">Статистика</span>
             </button>
+            {!isLogist && <>
             <button
               className={`${itemCls} ${activeRoute === "history" || activeRoute === "audit" ? "bg-ink-800 text-white" : ""}`}
               onClick={() => {
@@ -564,6 +575,7 @@ function UserMenu({
               <UserCog size={17} />
               <span className="flex-1">Роли</span>
             </button>
+            </>}
             {canSettings && (
               <button
                 className={`${itemCls} ${activeRoute === "settings" ? "bg-ink-800 text-white" : ""}`}

@@ -8,9 +8,9 @@ export function SuitFrontReview() {
   return <section className="max-w-4xl mx-auto">
     <a href="#suits" className="text-sm text-mute-soft underline underline-offset-4">К костюмам</a>
     <h1 className="mt-3 text-2xl font-extrabold text-white">Проверка типа борта</h1>
-    {user?.role === "admin"
+    {user?.role === "admin" || user?.role === "logist"
       ? <ConflictList key={user.id} />
-      : <p role="status" className="mt-3 text-mute-soft">Раздел доступен только администраторам.</p>}
+      : <p role="status" className="mt-3 text-mute-soft">Раздел доступен администраторам и логистам.</p>}
   </section>;
 }
 
