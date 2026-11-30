@@ -262,8 +262,7 @@ function calendarDay(ms, timeZone) {
 
 export function normalizeLead(lead, users, extras = {}) {
   const tags = lead._embedded?.tags ?? [];
-  const test = tags.some((tag) => [TEST_TAG, "ТЕСТ", "TEST"].includes(String(tag.name ?? "").trim().toUpperCase())) ||
-    /(^|[\s·_—-])(тест|test)(?=$|[\s·_—-])/i.test(lead.name ?? "") || extras.kassaTest === true;
+  const test = tags.some((tag) => String(tag.name ?? "").trim().toUpperCase() === TEST_TAG) || extras.kassaTest === true;
   const statusId = Number(lead.status_id);
   const result = statusId === WON ? "Успех" : statusId === LOST ? "Провал" : null;
   const closed = result ? unixDate(lead.closed_at) : null;

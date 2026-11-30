@@ -1,8 +1,10 @@
 """Read models for marketing campaigns. Operational and test messages are excluded."""
+import json
 import logging
 from collections import Counter
 from datetime import datetime, timedelta
 from hashlib import sha256
+from pathlib import Path
 
 from fastapi import BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy import func, select, text
@@ -15,11 +17,20 @@ PAGE = 50
 SEGMENTS = {1: 'VIP', 2: 'Лояльные активные', 3: 'Свежие одноразовые', 4: 'Лояльные уснувшие',
             5: 'Одноразовые тёплые', 6: 'Одноразовые холодные'}
 VIEWS = {'all', 'attention', 'sent', 'reply', 'interest', 'buyer', 'review', 'refusal', 'unsubscribe'}
+TEST_EXCLUSIONS = Path(__file__).with_name('analytics-test-exclusions.json')
 
 
 def control(db, key):
     entry = db.get(camp.Control, key)
     return entry.data if entry else {}
+
+
+def test_lead_ids():
+    try:
+        with TEST_EXCLUSIONS.open(encoding='utf-8') as handle:
+            return set(json.load(handle).get('amoLeadIds', []))
+    except FileNotFoundError:
+        return set()
 
 
 def refresh_vk():
@@ -235,6 +246,8 @@ def details(db, key, view='all', page=1, segment=0, lead=0):
         rows=list(vk.report_rows(vk_snapshot))
     else:
         rows=[dict(r) for r in db.execute(text(AUDIENCE if audience else PROMOS),{'campaign':code,'collection':camp.CAMPAIGN}).mappings()]
+    test_ids = test_lead_ids()
+    rows = [row for row in rows if row['lead_id'] not in test_ids]
     feed=control(db,'purchase-sync-verified')
     last=feed.get('at')
     fresh=bool(last and timedelta(0)<=stamp-datetime.fromisoformat(last)<timedelta(minutes=30))

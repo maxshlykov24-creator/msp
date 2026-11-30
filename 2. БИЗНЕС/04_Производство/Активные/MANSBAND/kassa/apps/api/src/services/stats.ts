@@ -1,9 +1,12 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { and, desc, eq, gte, lt, sql } from "drizzle-orm";
 import { db } from "../db/index.js";
 import { deals as dealsTable, expenses as expensesTable, products, shifts, ledger } from "../db/schema.js";
 import { countSuitsInLines, isTestDeal, isUnconductedAmoMirror, isSalesVisit, dealAccountingDay, cartLineTotal, settledItems } from "@kassa/shared";
 import type { Deal, SuitPart } from "@kassa/shared";
 import { suitPartsByMsIds } from "./catalog.js";
+import { analyticsDir } from "./crmAnalyticsReport.js";
 
 /**
  * Статистика консультантов и магазинов по формулам Миши (созвон 20.08):
@@ -142,9 +145,20 @@ export async function summary(
   period?: { from?: string; to?: string },
   viewer?: StatsViewer
 ): Promise<StatsSummary> {
+  const filename = path.join(analyticsDir(), "analytics-test-exclusions.json");
+  let excluded: { amoLeadIds?: number[]; kassaNumbers?: number[] } = {};
+  try {
+    excluded = JSON.parse(readFileSync(filename, "utf8"));
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+  const testNumbers = new Set(excluded.kassaNumbers);
+  const testAmoIds = new Set(excluded.amoLeadIds);
   const rows = await db.select().from(dealsTable);
   const originals = rows.map((r) => r.data as Deal).filter(deal => !isUnconductedAmoMirror(deal));
-  const everything = originals.filter(d => !isTestDeal(d)).map(d => {
+  const everything = originals.filter(d =>
+    !isTestDeal(d) && !testNumbers.has(d.number) && !testAmoIds.has(d.amoLeadId ?? 0)
+  ).map(d => {
     if (!["refund", "exchange"].includes(d.kind) || !d.linkedDealNumber) return d;
     const original = originals.find(s => s.number === d.linkedDealNumber || s.amoLeadId === d.linkedDealNumber);
     return original ? { ...d, consultant: original.consultant, callManager: original.callManager, funnel: original.funnel } : d;

@@ -26,6 +26,10 @@ const dir = process.env.CRM_ANALYTICS_DIR || "/root/.config/mansband";
 const snapshotPath = path.join(dir, "crm-analytics-snapshot.json");
 const reviewPath = path.join(dir, "crm-analytics-review.json");
 const checkpointPath = path.join(dir, yearMode ? "crm-analytics-year-checkpoint.json" : "crm-analytics-checkpoint.json");
+const testExclusionsPath = path.join(dir, "analytics-test-exclusions.json");
+const testExclusions = fs.existsSync(testExclusionsPath) ? JSON.parse(fs.readFileSync(testExclusionsPath, "utf8")) : {};
+const testLeadIds = new Set(testExclusions.amoLeadIds ?? []);
+const testKassaNumbers = new Set(testExclusions.kassaNumbers ?? []);
 
 function loadEnv(file) {
   const env = {};
@@ -588,6 +592,7 @@ function build(lead) {
   });
   return normalizeLead(lead, users, {
     history, historyComplete, touch: touch.touch, stage,
+    kassaTest: testLeadIds.has(Number(lead.id)),
     unsorted: types.get(`${lead.pipeline_id}:${lead.status_id}`) === 1,
     kassaNumber: kassaNumber,
     tasks: (saved.tasks ?? []).map((task) => ({
@@ -697,6 +702,7 @@ if (digestTasks.complete) {
       const stage = names.get(`${lead.pipeline_id}:${lead.status_id}`) ?? "";
       const built = existing ?? normalizeLead(lead, users, {
         history: [], historyComplete: false, touch: "unknown", stage,
+        kassaTest: testLeadIds.has(Number(lead.id)),
         unsorted: types.get(`${lead.pipeline_id}:${lead.status_id}`) === 1,
         tasks: taskByLead.get(lead.id) ?? [],
       });
@@ -822,6 +828,7 @@ async function readKassaSales(from, to) {
         msOrderId: data.msOrderId ?? row.ms_order_id ?? null,
         msDemandId: data.msDemandId ?? row.ms_demand_id ?? null,
       };
+      if (testKassaNumbers.has(sale.number) || testLeadIds.has(Number(sale.amoLeadId))) continue;
       if (!isKassaWeekSuccess(sale, from, to)) continue;
       const comparable = kassaComparableSale(sale);
       if (comparable) sales.push(comparable);
