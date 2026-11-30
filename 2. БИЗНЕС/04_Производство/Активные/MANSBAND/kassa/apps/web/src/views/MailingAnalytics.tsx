@@ -5,12 +5,14 @@ import { useAuth } from "../auth/AuthContext";
 import { DatePicker } from "../components/DatePicker";
 import { Button, Select } from "../components/ui";
 
+import { FridayReport, type FridaySnapshot } from "./FridayReport";
+
 type Campaign = { key: string; name: string; created: string | null; finished: string | null; status: string };
 type Recipient = {
   id: number; lead_id: number; state: string; reason: string; sent_at: string | null;
   reply: string | null; category: string | null; buyer: boolean | null; needs_review: boolean;
 };
-type Report = {
+type Report = Partial<FridaySnapshot> & {
   at: string;
   stats: Record<string, number | null>;
   conditions: string[];
@@ -253,6 +255,7 @@ export function MailingAnalytics() {
                     {campaign.finished && <span>Завершена <time dateTime={campaign.finished}>{formatted(campaign.finished)}</time></span>}
                   </div>
                 </div>
+                {report?.friday_rows ? <FridayReport key={campaign.key} report={report as FridaySnapshot} /> : <>
                 <nav className="mail-tabs" aria-label="Отчёт по рассылке">
                   {tabs.map(({ id, title }) => <button key={id} aria-current={tab === id ? "page" : undefined}
                     onClick={() => changeTab(id)}>
@@ -311,6 +314,7 @@ export function MailingAnalytics() {
                     </section>}
                   </div>)}
                 {report && <p className="mail-updated">Данные на {formatted(report.source_at || report.at, times)} МСК</p>}
+                </>}
               </article>}
           </div>}
         </>}

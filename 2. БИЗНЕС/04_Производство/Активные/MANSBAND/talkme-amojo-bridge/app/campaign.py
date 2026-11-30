@@ -820,14 +820,25 @@ def production_tick(db,c,asset):
     create_campaign_deal(db,j,c)
     dispatch(db,j,c,asset)
 
+class PromoPaymentIssue(BaseModel):
+    lead: int
+    number: int
+    reason: Literal['missing_order', 'missing_shipment', 'shipment_unposted', 'order_payment']
+    cash_kopecks: int
+    ledger_kopecks: int
+    ledger_entries: int
+    order_paid_kopecks: int | None = None
+
+
 class PurchaseBatch(BaseModel):
     checked_at: datetime
     records: list[dict]
+    promo_issues: list[PromoPaymentIssue] | None = None
     source: Literal['kassa'] = 'kassa'
 
 @router.post('/internal/templates/campaign/purchases',dependencies=[Depends(admin)])
 def purchase_feed(body: PurchaseBatch):
-    if len(body.records)>10000 or body.checked_at.tzinfo is None:raise HTTPException(400)
+    if len(body.records)>10000 or len(body.promo_issues or [])>10000 or body.checked_at.tzinfo is None:raise HTTPException(400)
     with get_session_factory()() as db:
         # A full verified feed replaces the previous observations atomically.
         db.execute(text('SELECT pg_advisory_xact_lock(674001953)'))
@@ -843,7 +854,8 @@ def purchase_feed(body: PurchaseBatch):
         from app.mailing_analytics import purchase_documents, update_audience_lifecycle
         update_audience_lifecycle(db, now())
         row.data={'at':body.checked_at.isoformat(),'source':'kassa','coverage':'observed_kassa_documents',
-                  'result':result,'promo_documents':purchase_documents(body.records)};db.commit()
+                  'result':result,'promo_documents':purchase_documents(body.records),
+                  **({'promo_issues':[issue.model_dump() for issue in body.promo_issues]} if body.promo_issues is not None else {})};db.commit()
         return result
 
 def ingest_purchases(db,records,*,matched=None):

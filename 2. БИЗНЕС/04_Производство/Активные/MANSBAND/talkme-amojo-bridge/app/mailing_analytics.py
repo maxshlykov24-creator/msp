@@ -28,9 +28,12 @@ def control(db, key):
 def test_lead_ids():
     try:
         with TEST_EXCLUSIONS.open(encoding='utf-8') as handle:
-            return set(json.load(handle).get('amoLeadIds', []))
-    except FileNotFoundError:
-        return set()
+            ids = json.load(handle)['amoLeadIds']
+            if not isinstance(ids, list) or not all(type(i) is int and i > 0 for i in ids):
+                raise ValueError('Invalid exclusion registry')
+            return set(ids)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(503, 'Реестр тестовых сделок недоступен') from exc
 
 
 def refresh_vk():
@@ -230,11 +233,15 @@ def purchase_documents(records):
 
 
 def details(db, key, view='all', page=1, segment=0, lead=0):
-    if (view not in VIEWS and not (key == vk.KEY and view == 'moved')) or page<1 or segment<0 or lead<0:
+    friday = key == 'promo/' + templates.FRIDAY_ID
+    if (not friday and view not in VIEWS and not (key == vk.KEY and view == 'moved')) or page<1 or segment<0 or lead<0:
         raise HTTPException(400,'Некорректный фильтр')
     item=next((x for x in catalog(db) if x['key']==key),None)
     if not item:
         raise HTTPException(404,'Рассылка не найдена')
+    if friday:
+        from app.friday_analytics import report
+        return report(db,item,view,page,segment,lead)
     stamp=camp.now()
     kind,code=key.split('/',1)
     audience=kind=='audience'

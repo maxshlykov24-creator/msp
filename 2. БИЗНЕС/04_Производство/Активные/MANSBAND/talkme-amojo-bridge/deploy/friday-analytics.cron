@@ -1,0 +1,1 @@
+*/15 * * * * root /usr/bin/flock -n /run/lock/mansband-friday-analytics.lock /usr/bin/docker exec -w /app talkme-amojo-bridge-reminders-1 python -B -m app.friday_analytics 2>&1 | /usr/bin/logger -t mansband-friday-analytics
