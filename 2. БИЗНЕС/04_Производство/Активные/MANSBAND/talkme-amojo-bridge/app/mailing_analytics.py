@@ -289,10 +289,9 @@ def details(db, key, view='all', page=1, segment=0, lead=0):
     conditions=[]
     today=stamp.astimezone(camp.MSK).date()
     if key=='audience/'+camp.CAMPAIGN:
-        current=db.scalar(select(camp.Recipient.segment).where(camp.Recipient.campaign==code,
-             camp.Recipient.test.is_(False),~camp.Recipient.state.in_(camp.TERMINAL)).order_by(camp.Recipient.segment).limit(1))
-        conditions.append('Текущий сегмент: '+(SEGMENTS.get(current,str(current)) if current else 'очередь обработана'))
+        current=camp.active_segment(db)
         if current:
+            conditions.append('Текущий сегмент: '+SEGMENTS.get(current,str(current)))
             conditions.append('План на сегодня: '+str(camp.day_budget(db,current,stamp))+' получателей')
         conditions.append('Окна по Москве: '+', '.join(f'{a:02}:00–{b:02}:00' for a,b in camp.campaign_windows(today)))
     elif kind == 'promo':

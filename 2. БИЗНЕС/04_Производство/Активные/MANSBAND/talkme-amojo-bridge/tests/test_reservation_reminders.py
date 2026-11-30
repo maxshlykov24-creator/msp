@@ -4,7 +4,7 @@ import httpx
 import pytest
 from pydantic import SecretStr
 from sqlalchemy import create_engine, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 from fastapi.testclient import TestClient
 
 from app.reservation_reminders import (
@@ -216,13 +216,9 @@ def test_proxy_preserves_existing_subscriber(monkeypatch):
             forwarded.append((url, content, headers))
             return httpx.Response(200, content=b'{"kept":true}', headers={"content-type": "application/json"})
 
-    class DB:
-        def close(self):
-            pass
-
     monkeypatch.setattr(module, "ReminderSettings", lambda: cfg)
     monkeypatch.setattr(module.httpx, "AsyncClient", lambda **kw: Remote())
-    monkeypatch.setattr(module, "get_session_factory", lambda: DB)
+    monkeypatch.setattr(module, "get_session_factory", lambda: Session)
     monkeypatch.setattr(module, "record_events", lambda db, body: stored.append(body))
     client = TestClient(module.app)  # No lifespan; no live DB or worker.
     response = client.post('/wazzup/hook', content=b'{"test":true}',
@@ -234,25 +230,31 @@ def test_proxy_preserves_existing_subscriber(monkeypatch):
     assert client.post('/wazzup/wrong', json={"test": True}).status_code == 403
 
 
-def test_callback_persisted_even_when_downstream_times_out(monkeypatch):
-    from app import stage_notifications
-    cfg=ReminderSettings(webhook_secret=SecretStr('hook'),forward_url=SecretStr('https://example.test'))
-    stored=[]
+def test_callback_persisted_even_when_downstream_times_out(monkeypatch, tmp_path):
+    cfg = ReminderSettings(webhook_secret=SecretStr('hook'), forward_url=SecretStr('https://example.test'))
+    engine = create_engine(f"sqlite:///{tmp_path / 'callbacks.sqlite'}")
+    ReminderEvent.__table__.create(engine)
+    sessions = sessionmaker(engine)
+
     class Remote:
-        async def __aenter__(self):return self
-        async def __aexit__(self,*args):pass
-        async def post(self,*args,**kwargs):
-            assert stored
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): pass
+        async def post(self, *args, **kwargs):
+            with sessions() as db:
+                receipt = db.scalars(select(ReminderEvent)).one()
+                assert (receipt.message_id, receipt.status) == ('campaign-photo', 'sent')
             raise httpx.ReadTimeout('downstream')
-    class DB:
-        def close(self):pass
-    monkeypatch.setattr(module,'ReminderSettings',lambda:cfg)
-    monkeypatch.setattr(module.httpx,'AsyncClient',lambda **kw:Remote())
-    monkeypatch.setattr(module,'get_session_factory',lambda:DB)
-    monkeypatch.setattr(module,'record_events',lambda db,body:stored.append(body))
-    monkeypatch.setattr(stage_notifications,'record_messages',lambda *a:None)
-    response=TestClient(module.app).post('/wazzup/hook',json={'statuses':[]})
-    assert response.status_code==502 and stored==[{'statuses':[]}]
+
+    monkeypatch.setattr(module, 'ReminderSettings', lambda: cfg)
+    monkeypatch.setattr(module.httpx, 'AsyncClient', lambda **kwargs: Remote())
+    monkeypatch.setattr(module, 'get_session_factory', lambda: sessions)
+    callback = {'statuses': [{'messageId':'campaign-photo', 'status':'sent'}]}
+    client = TestClient(module.app)
+    try:
+        for _ in range(2):
+            assert client.post('/wazzup/hook', json=callback).status_code == 502
+    finally:
+        engine.dispose()
 
 
 def test_migration_preserves_existing_reminder(store,cfg):
