@@ -164,7 +164,13 @@ function home() {
   const delivered = closed.filter((deal) => deal.lane === state.lane && deal.historyComplete && deal.history.some((event) => isReportStage(event) && event.stage === goal));
   const queue = meta.queueComplete ? queueAt(deals, builtAt) : [];
   const trail = archivedQueue();
-  return `<p class="main-period">Срез ${stamp(builtAt)} · ${meta.week.label}</p><div class="cards">${openButton("crm", "entry hero", `<h2>Статистика CRM</h2><div class="cardfoot"><div><div class="big">${closed.length ? fmt(closed.length) : "—"}</div><div class="caption">${closed.length ? "завершено за период" : "период вне среза"}</div></div></div>`)}${openButton("log", "entry log", `<h2>Логистика</h2><div class="cardfoot"><div><div class="big">${closed.length ? fmt(delivered.length) : "—"}</div><div class="caption">${esc(CHANNEL[state.lane] + " · " + (goal || "цель не найдена в живой воронке"))}</div></div></div>`)}</div>` +
+  const crm = openButton("crm", "entry hero", `<h2>Статистика CRM</h2><div class="cardfoot"><div><div class="big">${closed.length ? fmt(closed.length) : "—"}</div><div class="caption">${closed.length ? "завершено за период" : "период вне среза"}</div></div></div>`);
+  const log = openButton("log", "entry log", `<h2>Логистика</h2><div class="cardfoot"><div><div class="big">${closed.length ? fmt(delivered.length) : "—"}</div><div class="caption">${esc(CHANNEL[state.lane] + " · " + (goal || "цель не найдена в живой воронке"))}</div></div></div>`);
+  const mailingCard = '<h2>Рассылки</h2><div class="cardfoot"><span class="caption">Отправки, ответы и покупки</span></div>';
+  const mailings = embedded
+    ? `<button type="button" class="entry mailings" ${reg(() => parent.postMessage({ type: "kassa-report-mailings" }, "*"))}>${mailingCard}</button>`
+    : `<a class="entry mailings" href="https://mansband-kassa.ru/#crm-analytics/mailings">${mailingCard}</a>`;
+  return `<p class="main-period">Срез ${stamp(builtAt)} · ${meta.week.label}</p><div class="cards overview-cards">${crm}${log}${mailings}</div>` +
     openButton("queue", "entry wide", `<div class="cardtitle"><div><h2>Сейчас в работе</h2></div></div><div class="flex">${spark(trail.map((point) => point.ids.length))}<strong class="big">${meta.queueComplete ? fmt(queue.length) : "—"}</strong></div>`) +
     `<h2 class="sectiontitle">Следующие разделы</h2><div class="futuregrid">${["Товары", "Консультанты"].map((label) => `<div class="future"><h3>${label}</h3><span class="chip">В планах</span></div>`).join("")}</div>`;
 }

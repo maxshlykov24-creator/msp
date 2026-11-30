@@ -71,9 +71,14 @@ function CrmReport() {
 
   useEffect(() => {
     if (!admin) return;
-    function receiveDate(event: MessageEvent) {
+    function receiveReportMessage(event: MessageEvent) {
       const source = iframe.current?.contentWindow;
-      if (!source || event.source !== source || event.data?.type !== "kassa-report-date") return;
+      if (!source || event.source !== source) return;
+      if (event.data?.type === "kassa-report-mailings") {
+        window.location.hash = "crm-analytics/mailings";
+        return;
+      }
+      if (event.data?.type !== "kassa-report-date") return;
       const value = event.data.date;
       const validDay = (day: unknown): day is string => typeof day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(day);
       setDate(value && validDay(value.value) ? {
@@ -82,14 +87,13 @@ function CrmReport() {
         max: validDay(value.max) ? value.max : undefined,
       } : null);
     }
-    window.addEventListener("message", receiveDate);
-    return () => window.removeEventListener("message", receiveDate);
+    window.addEventListener("message", receiveReportMessage);
+    return () => window.removeEventListener("message", receiveReportMessage);
   }, [admin]);
 
   return <section className="analytics-screen">
     <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-sm">
       <a href="#dashboard" className="text-mute-soft underline underline-offset-4">К статистике кассы</a>
-      {admin && <a href="#crm-analytics/mailings" className="text-mute-soft underline">Рассылки</a>}
       {admin && date && (
         <DatePicker
           {...date}
