@@ -1,6 +1,6 @@
 import { recalculateDealTotals } from "@kassa/shared";
 import { DatePicker } from "../components/DatePicker";
-import { holdPaymentError, isPaidHold, amoOtlozhka, AUTOMATIC_HOLD_STAGES, HOLD_DEAL_KINDS, RESERVE_UNTIL_KINDS, isApproxDateStage, isHoldStage, isPartialPayment, defaultPromiseUntil, defaultHoldUntil, holdStageError, reserveUntilForSave, stageDateError } from "@kassa/shared";
+import { canCancelMoney, holdPaymentError, isPaidHold, amoOtlozhka, AUTOMATIC_HOLD_STAGES, HOLD_DEAL_KINDS, RESERVE_UNTIL_KINDS, isApproxDateStage, isHoldStage, isPartialPayment, defaultPromiseUntil, defaultHoldUntil, holdStageError, reserveUntilForSave, stageDateError } from "@kassa/shared";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Store } from "lucide-react";
 import type { CartItem, Deal, Payment } from "../data/types";
@@ -156,7 +156,7 @@ export function DealWorkspace({
   const [cancelDestination,setCancelDestination]=useState("");
   const [cancelError,setCancelError]=useState("");
   const [cancelBusy,setCancelBusy]=useState(false);
-  const cancelEligible=["rental","deferred","cert_plastic","cert_digital"].includes(live.kind)&&live.paid>0;
+  const cancelEligible = canCancelMoney(live);
   async function submitCancellation(receive=false){
     setCancelBusy(true);setCancelError("");
     try{if(USE_MOCK)throw new Error("Подтверждение доступно в рабочей кассе");
@@ -582,6 +582,8 @@ export function DealWorkspace({
         Этап меняется в цветной плашке. Перемещение сохраняет вид заявки.
       </Hint>}
 
+      {live.syncStatus === "pending" && <p role="status" className="my-2 text-amber-300">Заявка №{live.number} сохранена в кассе. Идёт синхронизация.</p>}
+      {live.syncStatus === "failed" && <p role="alert" className="my-2 text-red-300">Заявка №{live.number} сохранена. Ошибка синхронизации: {live.syncError}</p>}
       {cancelEligible && (!readOnly || live.moneyCancellation) && <Card className="my-5">
         <h2 className="font-bold mb-2">Отмена и возврат денег</h2>
         {live.moneyCancellation ? <>

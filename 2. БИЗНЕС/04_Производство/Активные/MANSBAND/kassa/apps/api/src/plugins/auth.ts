@@ -10,12 +10,12 @@ const LOGIST_ROUTES: Partial<Record<string, ReadonlySet<string>>> = {
   GET: new Set([
     "/auth/me", "/deals", "/deals/amo", "/deals/search", "/deals/:ref",
     "/deals/:ref/item-state", "/users/directory", "/tasks", "/stats/summary",
-    "/catalog/references", "/catalog/search", "/catalog/browse", "/catalog/:productId/stock",
+    "/catalog/references", "/catalog/barcode", "/push/key", "/catalog/search", "/catalog/browse", "/catalog/:productId/stock",
     "/catalog/label-templates", "/suits/completeness", "/suits/half-sets",
     "/suits/breaks", "/suits/stock-stats",
   ]),
   POST: new Set([
-    "/auth/change-password", "/tasks", "/tasks/movement", "/catalog/:productId/label",
+    "/auth/change-password", "/push/subscribe", "/push/unsubscribe", "/tasks/:id/scan", "/tasks", "/tasks/movement", "/catalog/:productId/label",
     "/suits/cart-check", "/suits/price-group",
   ]),
   PATCH: new Set(["/tasks/:id/complete", "/tasks/:id/reopen"]),

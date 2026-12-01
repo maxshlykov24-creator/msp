@@ -338,7 +338,7 @@ export async function persist(deal: Deal, acceptCertificatePayments = false): Pr
 export async function reserveServerDeal(
   requested: Omit<Deal, "number" | "createdAt"> & { createdAt?: string },
   idempotencyKey: string,
-  options?: { rejectNumber?: number }
+  options?: { rejectNumber?: number; saveJob?: { actorId: string; who: string; role: string; photos: unknown[]; fulfill: boolean } }
 ): Promise<{ deal: Deal; duplicate: boolean }> {
   return db.transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(77194201)`);
@@ -349,8 +349,13 @@ export async function reserveServerDeal(
       .limit(1);
     if (existing[0]) return { deal: existing[0].data as Deal, duplicate: true };
 
-    const maxRows = await tx.select({ max: sql<number>`coalesce(max(${dealsTable.number}), 0)` }).from(dealsTable);
-    const number = nextKassaNumber(Number(maxRows[0]?.max ?? 0));
+    const removed = await tx.execute(sql`select 1 from removed_test_deals where operation_key = ${idempotencyKey}
+      or amo_id = ${requested.amoLeadId ?? null} limit 1`);
+    if (removed.length) throw Object.assign(new Error("Тестовая заявка удалена"), {statusCode:410});
+    const [seq] = await tx.execute(sql`select greatest(nextval('kassa_deal_number_seq'),
+      coalesce((select max(number) from deals),0)::bigint+1) as number`);
+    const number = Number(seq!.number);
+    await tx.execute(sql`select setval('kassa_deal_number_seq', ${number}, true)`);
     if (options?.rejectNumber != null && number === options.rejectNumber) {
       throw new Error("Номер кассы совпал с id сделки amoCRM");
     }
@@ -373,6 +378,11 @@ export async function reserveServerDeal(
       idempotencyKey,
       syncStatus: "pending",
     });
+    if (options?.saveJob) {
+      const job = options.saveJob;
+      await tx.execute(sql`insert into deal_save_jobs(deal_number,actor_id,actor_name,actor_role,photos,fulfill)
+        values (${number},${job.actorId},${job.who},${job.role},${JSON.stringify(job.photos)}::jsonb,${job.fulfill})`);
+    }
     if (!deal.isTest) await redeemDealPayments(deal, tx);
     return { deal, duplicate: false };
   });

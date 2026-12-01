@@ -282,7 +282,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         }
         if (USE_MOCK) return d;
         try {
-          const saved = await api.post<Deal>("/deals", photos?.length ? { ...d, photos } : d);
+          const saved = await api.post<Deal>("/deals?background=1", photos?.length ? { ...d, photos } : d);
           setDeals((prev) => prev.map((x) => (x.id === d.id ? saved : x)));
           // После продажи/оплаты сертификатом — обновить реестр балансов
           const touchedCert =
@@ -292,9 +292,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           if (touchedCert) {
             api.get<Certificate[]>("/certificates").then(setCertificates).catch(() => {});
           }
-          if (saved.syncStatus === "failed" || saved.syncStatus === "pending") {
-            throw new Error(`Заявка №${saved.number} сохранена, но синхронизация не завершена: ${saved.syncError || saved.syncStatus}. Откройте заявку и проверьте синхронизацию.`);
-          }
+
           return saved;
         } catch (err) {
           // Не оставляем в доске заявку, которую сервер мог отклонить.
@@ -352,7 +350,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         } catch (error) {
           // Отказ сервера не должен оставлять в доске несохранённую оптимистичную правку.
           setDeals(prev => prev.map(d => d.id === id ? current : d));
-          await api.get<Deal[]>("/deals").then(rows => setDeals(rows)).catch(() => {});
+          void api.get<Deal[]>("/deals").then(rows => setDeals(rows)).catch(() => {});
           throw error;
         }
       },

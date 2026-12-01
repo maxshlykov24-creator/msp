@@ -6,6 +6,7 @@ import {
   STORES,
   TASK_FLOW,
   TASK_QUEUES,
+  taskDeadline,
   taskActionLabel,
   taskKindLabel,
   taskKindsForRole,
@@ -226,6 +227,8 @@ function TaskRow({
   }, [highlighted]);
   const needsSetup = task.kind === "movement" && task.metadata?.needsSetup === true;
   const isMove = task.kind === "movement" || task.kind === "movement_accept";
+  const deadline = taskDeadline(task);
+  const overdue = task.status === "pending" && deadline && deadline < new Intl.DateTimeFormat("en-CA", {timeZone:"Europe/Moscow"}).format(new Date());
   const needsCardScan = isMove || task.kind === "assemble_cdek" || task.kind === "reserve";
   const route = displayRoute(task);
   const stage = dealStageOf(task);
@@ -265,8 +268,8 @@ function TaskRow({
       <td className="px-3 py-3 align-top text-[12px] text-mute tabular-nums whitespace-nowrap">
         <div>{shortDate(task.createdAt)}</div>
         <div className="text-[11px] text-mute/80">{timeOf(task.createdAt)}</div>
-        {typeof task.metadata?.dueDate === "string" && task.metadata.dueDate && (
-          <div className="text-[11px] text-mute-soft">до {task.metadata.dueDate.split("-").reverse().join(".")}</div>
+        {deadline && (
+          <div className={overdue ? "text-[11px] text-red-300" : "text-[11px] text-mute-soft"}>{overdue ? "Просрочено · до" : "до"} {deadline.split("-").reverse().join(".")}</div>
         )}
       </td>
       <td className="px-3 py-3 align-top text-right">

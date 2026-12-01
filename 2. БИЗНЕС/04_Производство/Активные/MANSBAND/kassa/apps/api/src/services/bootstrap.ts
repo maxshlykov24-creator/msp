@@ -438,8 +438,8 @@ export async function syncProducts(): Promise<{ products: number }> {
   for await (const batch of ms.iterateAssortment()) {
     for (const row of batch) {
       if (row.meta.type !== "product" && row.meta.type !== "variant") continue;
-      const firstBarcode = row.barcodes?.[0];
-      const barcode = firstBarcode ? Object.values(firstBarcode)[0] ?? null : null;
+      const barcodes = [...new Set((row.barcodes ?? []).flatMap(item => Object.values(item)).map(code => code.trim()).filter(Boolean))];
+      const barcode = barcodes[0] ?? null;
       const price = row.salePrices?.[0]?.value ?? 0; // уже в копейках в МойСклад
       // pathName — полный путь папок; для variant часто пуст (дозаполним backfill).
       const category = row.pathName?.trim() || row.productFolder?.name || null;
@@ -453,7 +453,8 @@ export async function syncProducts(): Promise<{ products: number }> {
           name: row.name,
           article: row.article ?? null,
           code: row.code ?? null,
-          barcode: barcode ?? null,
+          barcode,
+          barcodes,
           category,
           price,
           ...suit,
@@ -465,7 +466,8 @@ export async function syncProducts(): Promise<{ products: number }> {
             name: row.name,
             article: row.article ?? null,
             code: row.code ?? null,
-            barcode: barcode ?? null,
+            barcode,
+          barcodes,
             // Не затираем уже проставленный backfill пустым pathName у variant.
             ...(category ? { category } : {}),
             price,

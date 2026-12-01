@@ -29,6 +29,12 @@ export default async function catalogRoutes(app: FastifyInstance) {
     return listCatalogReferences();
   });
 
+  app.get("/catalog/barcode", {preHandler:[app.authenticate]}, async(req,reply)=>{
+    const {code,store} = req.query as {code?:string;store?:string};
+    if (typeof code !== "string" || !code.trim() || code.length>200) return reply.code(400).send({message:"Укажите штрихкод"});
+    const {lookupBarcode} = await import("../services/catalog.js");
+    return lookupBarcode(code,store);
+  });
   app.get("/catalog/search", { preHandler: [app.authenticate] }, async (req, reply) => {
     const parsed = catalogSearchSchema.safeParse(req.query);
     if (!parsed.success) return reply.code(400).send({ message: parsed.error.issues[0]?.message });

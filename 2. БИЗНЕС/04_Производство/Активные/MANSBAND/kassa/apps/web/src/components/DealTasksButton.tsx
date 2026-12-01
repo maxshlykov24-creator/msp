@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, ClipboardList } from "lucide-react";
-import { TASK_FLOW, TASK_QUEUES, type Task } from "@kassa/shared";
+import { TASK_FLOW, TASK_QUEUES, taskDeadline, type Task } from "@kassa/shared";
 import { api } from "../api/client";
 import { Button, Modal } from "./ui";
 import { CreateTaskForm, type CreatedTask } from "./CreateTaskForm";
@@ -13,8 +13,7 @@ function moscowToday(): string {
 }
 
 function dueOf(task: Task): string {
-  const due = task.metadata?.dueDate;
-  return typeof due === "string" ? due.slice(0, 10) : "";
+  return taskDeadline(task);
 }
 
 function isOverdue(task: Task, today: string): boolean {
@@ -38,7 +37,7 @@ function TaskLine({ task, today, onOpen }: { task: Task; today: string; onOpen: 
       <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[12px] text-mute">
         <span>{kind}</span>
         <span>{assigneeOf(task)}</span>
-        {due && <span className={overdue ? "text-red-300" : ""}>до {due.split("-").reverse().join(".")}</span>}
+        {due && <span className={overdue ? "text-red-300" : ""}>{overdue ? "Просрочено · до" : "до"} {due.split("-").reverse().join(".")}</span>}
         {task.status === "cancelled" && <span>отменена</span>}
         {task.status === "done" && task.completedAt && (
           <span>готово {task.completedAt.slice(0, 10).split("-").reverse().join(".")}</span>
@@ -65,13 +64,12 @@ export function DealTasksButton({
   const [creating, setCreating] = useState(false);
   const [doneOpen, setDoneOpen] = useState(false);
   const [tasks, setTasks] = useState<Task[]>([]);
-  const [loaded, setLoaded] = useState(!load);
+
   const today = moscowToday();
 
   const reload = useCallback(async () => {
     if (!load || dealNumber == null) {
       setTasks([]);
-      setLoaded(true);
       return;
     }
     try {
@@ -79,13 +77,16 @@ export function DealTasksButton({
       if (Array.isArray(rows)) setTasks(rows);
     } catch {
       // Старый список оставляем: пустой ответ здесь выглядел бы как «задачи пропали».
-    } finally {
-      setLoaded(true);
     }
   }, [dealNumber, load]);
 
   useEffect(() => {
-    void reload();
+    let active = true;
+    const refresh = () => { if (active && !document.hidden) void reload(); };
+    refresh();
+    const timer = window.setInterval(refresh, 5000);
+    window.addEventListener("focus", refresh);
+    return () => { active = false; clearInterval(timer); window.removeEventListener("focus", refresh); };
   }, [reload]);
 
   function openInQueue(task: Task) {
@@ -98,15 +99,7 @@ export function DealTasksButton({
 
   const openTasks = tasks.filter((task) => task.status === "pending");
   const doneTasks = tasks.filter((task) => task.status !== "pending");
-  const overdueCount = openTasks.filter((task) => isOverdue(task, today)).length;
-  const none = loaded && tasks.length === 0;
-  const badgeClass = !loaded
-    ? "bg-ink-600 text-white"
-    : overdueCount > 0
-      ? "bg-red-500 text-white"
-      : none
-        ? "bg-amber-400 text-ink-950"
-        : "bg-ink-600 text-white";
+
 
   return (
     <>
@@ -121,11 +114,10 @@ export function DealTasksButton({
         className="relative inline-flex items-center gap-1.5 rounded-lg border border-ink-700 bg-ink-900 px-3 py-2 text-[13px] font-medium text-white hover:border-gold/40"
       >
         <ClipboardList size={15} className="text-gold" /> Задача
-        <span
-          className={`absolute -right-1.5 -top-1.5 grid h-[18px] min-w-[18px] place-items-center rounded-full px-1 text-[10px] font-bold leading-none ${badgeClass}`}
-        >
-          {overdueCount}
-        </span>
+        {openTasks.length > 0 && <span aria-label={`Открытых задач: ${openTasks.length}`}
+          className="absolute -right-1.5 -top-1.5 grid h-[18px] min-w-[18px] place-items-center rounded-full bg-red-500 px-1 text-[10px] font-bold text-white">
+          {openTasks.length}
+        </span>}
       </button>
       <Modal
         open={open}

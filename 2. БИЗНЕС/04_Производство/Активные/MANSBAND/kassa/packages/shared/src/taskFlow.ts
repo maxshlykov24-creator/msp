@@ -8,6 +8,23 @@ export const AUTOMATIC_HOLD_STAGES = ["Товар в пути", "Товар от
 export function isHoldStage(stage: string): boolean { return HOLD_STAGES.includes(stage); }
 export const PAID_HOLD_MINIMUM = 3000;
 export function isPaidHold(paid: number): boolean { return paid >= PAID_HOLD_MINIMUM; }
+export function canCancelMoney(deal: Pick<Deal, "kind" | "stage" | "paid" | "moneyCancellation">): boolean {
+  if (deal.moneyCancellation) return true;
+  if (["rental", "deferred", "cert_plastic", "cert_digital"].includes(deal.kind)) return deal.paid > 0;
+  return HOLD_DEAL_KINDS.includes(deal.kind) && deal.stage === "Товар отложен" && isPaidHold(deal.paid);
+}
+
+export function taskDeadline(task: {kind: string; metadata?: Record<string, unknown> | null}): string {
+  const explicit = task.metadata?.dueDate;
+  if (typeof explicit === "string" && /^\d{4}-\d{2}-\d{2}$/.test(explicit)) return explicit;
+  const until = task.metadata?.reservedUntil;
+  if (!["reserve_call", "unreserve"].includes(task.kind) || typeof until !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(until)) return "";
+  const day = new Date(until + "T12:00:00Z");
+  if (!Number.isFinite(day.getTime())) return "";
+  day.setUTCDate(day.getUTCDate() + 1);
+  return day.toISOString().slice(0, 10);
+}
+
 export function holdPaymentError(paid: number): string | null {
   return paid > 0 && !isPaidHold(paid) ? "Для платной отложки внесите не менее 3 000 ₽" : null;
 }
@@ -114,6 +131,7 @@ export function stageDateError(deal: { stage?: string; meetingDate?: string; app
 /** Открытая заявка с истёкшим календарным сроком. Сегодня ещё не просрочка. */
 export function isDealOverdue(deal: Deal, today: string): boolean {
   if (["Успех", "Провал", "Не слив"].includes(deal.stage)) return false;
+  if (deal.moneyCancellation || (deal.kind === "rental" && (deal.rentalReturnedAt || ["returned", "closed"].includes(deal.rentalStatus ?? "")))) return false;
   const deadline = deal.stage === "Дано обещание" ? deal.actualUntil
     : deal.stage === "Товар отложен" ? (deal.reservedUntil || deal.deferredUntil)
     : isHoldStage(deal.stage) ? undefined

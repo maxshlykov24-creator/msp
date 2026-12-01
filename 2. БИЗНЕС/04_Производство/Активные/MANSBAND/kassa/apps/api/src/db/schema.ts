@@ -55,6 +55,7 @@ export const products = pgTable(
     article: text("article"),
     code: text("code"),
     barcode: text("barcode"),
+    barcodes: text("barcodes").array().notNull().default([]),
     category: text("category"),
     price: integer("price").notNull().default(0), // в копейках
     // Характеристики модификации МойСклад. Вариация одинакова у всех частей

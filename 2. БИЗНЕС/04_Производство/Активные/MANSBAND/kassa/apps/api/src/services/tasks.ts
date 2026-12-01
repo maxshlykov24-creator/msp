@@ -1,3 +1,4 @@
+import { withOperationLock, withIdempotency } from "../lib/idempotency.js";
 import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import { db } from "../db/index.js";
 import { dealItemState, deals as dealsTable, msRefs, tasks } from "../db/schema.js";
@@ -14,7 +15,7 @@ import {
 } from "@kassa/shared";
 import * as ms from "../clients/ms.js";
 import { getMsRef } from "./bootstrap.js";
-import { productCodesByMsIds, productNamesByMsIds, resolveAssortment } from "./catalog.js";
+import { lookupBarcode, productCodesByMsIds, productNamesByMsIds, resolveAssortment } from "./catalog.js";
 import * as deals from "./deals.js";
 import * as taskFlow from "./taskFlow.js";
 
@@ -261,7 +262,11 @@ export async function createTask(
  * После закрытия задачи движок формулы (`services/taskFlow.ts`) сам двигает этап
  * заявки и заводит следующую задачу цепочки.
  */
-export async function completeTask(id: string, by: string): Promise<Task | null> {
+export type ReceiptInput = {operationId:string; version:number; quantities:Record<string,number>};
+export async function completeTask(id: string, by: string, receipt?: ReceiptInput): Promise<Task | null> {
+  return withOperationLock("task-operation:"+id, () => completeTaskLocked(id,by,receipt));
+}
+async function completeTaskLocked(id:string,by:string,receipt?:ReceiptInput): Promise<Task | null> {
   const [current] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
   if (!current) return null;
   if (current.status === "done") return toTask(current);
@@ -285,8 +290,8 @@ export async function completeTask(id: string, by: string): Promise<Task | null>
   }
 
   if (current.kind === "movement_accept") {
-    const accepted = await acceptMovement(current, by);
-    await taskFlow.onTaskCompleted(accepted, by).catch(() => {});
+    const accepted = await acceptMovement(current, by, receipt);
+    if (accepted.status === "done") await taskFlow.onTaskCompleted(accepted, by).catch(() => {});
     return accepted;
   }
 
@@ -298,6 +303,10 @@ export async function completeTask(id: string, by: string): Promise<Task | null>
 
   // Сначала задача приёмки и «в пути» — иначе при ошибке отправка уже done, а принять некому.
   if (current.kind === "movement") {
+    const expected = movementPositions(meta.positions);
+    if (!expected.length || expected.some(p => (meta.scans?.[p.productId] ?? 0) !== p.quantity)) {
+      throw new Error("Для отправки отсканируйте каждую единицу в обновлённой кассе");
+    }
     await openAcceptance(current, by);
   }
 
@@ -319,6 +328,9 @@ export async function completeTask(id: string, by: string): Promise<Task | null>
  * Если отправка ещё не принята, задача приёмки снимается.
  */
 export async function reopenTask(id: string, by: string): Promise<Task | null> {
+  return withOperationLock("task-operation:"+id, () => reopenTaskLocked(id,by));
+}
+async function reopenTaskLocked(id:string,by:string): Promise<Task | null> {
   const [current] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
   if (!current) return null;
   if (current.status !== "done") {
@@ -341,7 +353,7 @@ export async function reopenTask(id: string, by: string): Promise<Task | null> {
       .from(tasks)
       .where(eq(tasks.idempotencyKey, `${current.id}:accept`))
       .limit(1);
-    if (accept?.status === "done") {
+    if (accept?.status === "done" || (accept?.metadata as MovementMeta)?.receiptVersion || (accept?.metadata as MovementMeta)?.activeReceipt) {
       throw new Error("Товар уже приняли — отменить отправку нельзя");
     }
     if (accept && accept.status === "pending") {
@@ -369,7 +381,7 @@ export async function reopenTask(id: string, by: string): Promise<Task | null> {
       completedAt: null,
       metadata: {
         ...meta,
-        reopenedBy: by,
+        scans: {}, scanEvents: {}, reopenedBy: by,
         reopenedAt: new Date().toISOString(),
       },
     })
@@ -388,6 +400,12 @@ interface MovementMeta {
   to?: string;
   productName?: string;
   sourceTaskId?: string;
+  scans?: Record<string,number>;
+  scanEvents?: Record<string,string>;
+  received?: Record<string,number>;
+  receiptVersion?: number;
+  receipts?: Record<string,string>;
+  activeReceipt?: ReceiptInput;
   /** Задача-напоминание из движка: перемещение ещё не оформлено (нет позиций и складов). */
   needsSetup?: boolean;
   [key: string]: unknown;
@@ -439,7 +457,35 @@ function movementPositions(raw: MovementMeta["positions"]): MovementPosition[] {
     if (!productId || !(quantity > 0)) continue;
     out.push(name ? { productId, quantity, name } : { productId, quantity });
   }
-  return out;
+  const grouped = new Map<string, MovementPosition>();
+  for (const pos of out) {
+    const prior = grouped.get(pos.productId);
+    if (prior) prior.quantity += pos.quantity;
+    else grouped.set(pos.productId, pos);
+  }
+  return [...grouped.values()];
+}
+
+export async function scanMovement(id:string, raw:string, event:string) {
+  return withOperationLock("task-operation:"+id, async () => {
+    const [row] = await db.select().from(tasks).where(eq(tasks.id,id));
+    if (!row || row.status !== "pending" || !["movement","movement_accept"].includes(row.kind)) throw new Error("Перемещение уже изменилось. Обновите задачу");
+    const meta = (row.metadata ?? {}) as MovementMeta;
+    if (meta.activeReceipt) throw new Error("Сначала завершите сверку текущей приёмки");
+    const events = meta.scanEvents ?? {};
+    if (events[event]) return {scans:meta.scans ?? {}, productId:events[event]};
+    const hits = await lookupBarcode(raw);
+    if (hits.length !== 1) throw new Error(hits.length ? "Штрихкод относится к нескольким товарам. Проверьте этикетку в МойСклад" : "Штрихкод отсутствует в каталоге. Проверьте этикетку");
+    const pos = movementPositions(meta.positions).find(p=>p.productId === hits[0]!.id);
+    if (!pos) throw new Error("Этот товар или размер отсутствует в задании");
+    const count = meta.scans?.[pos.productId] ?? 0;
+    const receiving = row.kind === "movement_accept";
+    if (receiving && (meta.received?.[pos.productId] ?? 0) >= pos.quantity) throw new Error("Вся позиция уже принята");
+    if (!receiving && count >= pos.quantity) throw new Error("Плановое количество уже отсканировано");
+    const scans = {...meta.scans,[pos.productId]:receiving ? 1 : count+1};
+    await db.update(tasks).set({metadata:{...meta,scans,scanEvents:{...events,[event]:pos.productId}}}).where(eq(tasks.id,id));
+    return {scans,productId:pos.productId};
+  });
 }
 
 /** Товар уехал: ставим позицию «в пути» и заводим задачу приёмки принимающей стороне. */
@@ -471,7 +517,7 @@ async function openAcceptance(row: TaskRow, by: string): Promise<void> {
   const acceptStore = storeForAcceptQueue(targetName) || targetName || row.store || "";
   const acceptMeta: MovementMeta = {
     ...meta,
-    positions,
+    positions, scans:{}, scanEvents:{}, received:{}, receiptVersion:0,
     fromStoreMsId: fromStoreMsId ?? meta.fromStoreMsId,
     toStoreMsId,
     from: sourceName || meta.from,
@@ -508,6 +554,10 @@ async function openAcceptance(row: TaskRow, by: string): Promise<void> {
   if (!acceptTask) {
     throw new Error("Не удалось создать задачу приёмки для принимающего отдела");
   }
+  if (acceptTask.status === "cancelled") {
+    await db.update(tasks).set({status:"pending",metadata:acceptMeta,completedBy:null,completedAt:null})
+      .where(and(eq(tasks.id,acceptTask.id),eq(tasks.status,"cancelled")));
+  }
 
   // Позиции заявки → «В пути» (по всем productId из задачи, не только dealItemId).
   if (row.dealNumber) {
@@ -523,7 +573,7 @@ async function openAcceptance(row: TaskRow, by: string): Promise<void> {
 }
 
 /** Приёмка: документ перемещения в МойСклад создаётся здесь, а не при постановке задачи. */
-async function acceptMovement(row: TaskRow, by: string): Promise<Task> {
+async function acceptMovement(row: TaskRow, by: string, input?:ReceiptInput): Promise<Task> {
   const meta = (row.metadata as MovementMeta | null) ?? {};
   const movePositions = movementPositions(meta.positions).filter(
     (p) => p.productId && !p.productId.startsWith("name:")
@@ -538,32 +588,53 @@ async function acceptMovement(row: TaskRow, by: string): Promise<Task> {
   const org = await getMsRef("organization", "default");
   if (!source || !target || !org) throw new Error("Не найдены организация или склады МойСклад");
 
+  if (input && meta.receipts?.[input.operationId]) return toTask(row);
+  const batch = meta.activeReceipt ?? input;
+  if (!batch) throw new Error("Откройте приёмку в обновлённой кассе и подтвердите фактическое количество");
+  if (batch.version !== (meta.receiptVersion ?? 0)) throw new Error("Другая приёмка уже проведена. Обновите задачу");
+  const quantities = Object.entries(batch.quantities);
+  if (!quantities.length || quantities.some(([id,n]) => !movePositions.some(p=>p.productId===id)
+    || !Number.isSafeInteger(n) || n<=0)) throw new Error("Укажите фактически принятые позиции");
+  const received = {...meta.received};
   const positions: ms.SalePosition[] = [];
   for (const item of movePositions) {
+    const qty = batch.quantities[item.productId] ?? 0;
+    if (!qty) continue;
+    if (!meta.scans?.[item.productId] || qty > item.quantity - (received[item.productId] ?? 0)) throw new Error("Проверьте скан позиции и фактическое количество");
+    received[item.productId] = (received[item.productId] ?? 0)+qty;
     const assortment = await resolveAssortment(item.productId);
     if (!assortment) throw new Error(`Товар ${item.productId} не найден в каталоге`);
     positions.push({
       assortmentHref: assortment.href,
       assortmentType: assortment.type,
-      quantity: item.quantity,
+      quantity: qty,
       price: 0,
     });
   }
-  const movement = await ms.createMove({
+  if (!meta.activeReceipt) await db.update(tasks).set({metadata:{...meta,activeReceipt:batch}}).where(eq(tasks.id,row.id));
+  const code = "kassa-move-"+row.id+"-"+batch.version;
+  const previous = await ms.moveByExternalCode(code);
+  const movement = previous ?? (await withIdempotency(code,"ms",()=>ms.createMove({
+    externalCode:code,
     organization: org.meta,
     sourceStore: source.meta,
     targetStore: target.meta,
     positions,
     description: `Касса MANSBAND · принял ${by}${row.dealNumber ? ` · заявка #${row.dealNumber}` : ""}`,
-  });
-
+  }))).result;
+  const done = movePositions.every(p=>received[p.productId] === p.quantity);
+  const receiptMeta:MovementMeta = {...meta,received,scans:{},scanEvents:{},receiptVersion:batch.version+1,
+    receipts:{...meta.receipts,[batch.operationId]:movement.id}, msMovementId:movement.id};
+  delete receiptMeta.activeReceipt;
+  if (!done) receiptMeta.discrepancy = {responsible:meta.sentBy, at:new Date().toISOString()};
+  else delete receiptMeta.discrepancy;
   const [updated] = await db
     .update(tasks)
     .set({
-      status: "done",
-      completedBy: by,
-      completedAt: new Date(),
-      metadata: { ...meta, msMovementId: movement.id },
+      status: done ? "done" : "pending",
+      completedBy: done ? by : null,
+      completedAt: done ? new Date() : null,
+      metadata: receiptMeta,
     })
     .where(eq(tasks.id, row.id))
     .returning();
@@ -572,8 +643,8 @@ async function acceptMovement(row: TaskRow, by: string): Promise<Task> {
     const location = itemLocationFromMsName(target.name);
     const itemMeta = { ...meta, msMovementId: movement.id };
     const itemIds = new Set<string>();
-    if (row.dealItemId) itemIds.add(row.dealItemId);
     for (const p of movePositions) {
+      if (received[p.productId] !== p.quantity) continue;
       if (p.productId) itemIds.add(p.productId);
     }
     for (const itemId of itemIds) {

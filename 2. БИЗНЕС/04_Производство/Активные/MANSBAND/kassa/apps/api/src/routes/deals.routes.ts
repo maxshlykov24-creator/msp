@@ -30,6 +30,7 @@ import {
 } from "@kassa/shared";
 import { taskTitle } from "@kassa/shared";
 import type { Deal } from "@kassa/shared";
+import { jobState, savedByKey, retrySave } from "../services/dealSaveJobs.js";
 import * as deals from "../services/deals.js";
 import * as sale from "../services/sale.js";
 import type { PhotoInput } from "../services/sale.js";
@@ -93,6 +94,16 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
     if (!deal || (role !== "admin" && isTestDeal(deal))) return null;
     return deal;
   }
+  app.get("/deals/saved/:key",{preHandler:[app.authenticate]},async(req,reply)=>{
+    const saved = await savedByKey((req.params as {key:string}).key,req.user.sub);
+    return saved ?? reply.code(404).send({message:"Сохранение не найдено"});
+  });
+  app.addHook("preHandler", async (req,reply) => {
+    if (req.method === "GET" || !req.url.startsWith("/api/deals/") || req.url.endsWith("/sync")) return;
+    const ref = (req.params as {ref?:string}).ref;
+    if (!ref || !/^\d+$/.test(ref)) return;
+    if (await jobState(Number(ref)) === "pending") return reply.code(409).send({message:"Заявка сохранена. Дождитесь окончания проведения перед изменением."});
+  });
   app.post("/deals/:ref/money-cancellation",{preHandler:[app.requireRoles(["admin","rop"])]},async(req,reply)=>{
     const parsed=z.object({amount:z.number().positive().finite(),reason:z.string().trim().min(3).max(500),destination:z.string().trim().min(2).max(300)}).strict().safeParse(req.body);
     if(!parsed.success)return reply.code(400).send({message:"Укажите сумму, причину отмены и получателя возврата"});
@@ -218,10 +229,23 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
       });
       if (until) requested.reservedUntil = until;
     }
+    const background = (req.query as {background?:string}).background === "1";
+    if (background) {
+      const prior = await savedByKey(idempotencyKey,req.user.sub);
+      if (prior) return prior;
+      const invalid = financialDealError(requested as Deal, photos?.length ?? 0);
+      if (invalid) return reply.code(400).send({message:invalid});
+    }
     const returnError = await validateReturnItems(requested as Deal);
     if (returnError) return reply.code(400).send({ message: returnError });
 
-    const reserved = await deals.reserveServerDeal({ ...requested, createdAt }, idempotencyKey);
+    const fulfillNow = (requested.stage === "Успех" || (requested.kind === "company" && requested.stage === "Товар выдан" && requested.issued === true))
+      && (requested.total <= 0 || requested.paid >= requested.total) && FULFILLABLE.has(requested.kind)
+      && (requested.kind !== "company" || requested.issued === true);
+    const reserved = await deals.reserveServerDeal({ ...requested, createdAt }, idempotencyKey, background ? {
+      saveJob: {actorId:req.user.sub, who:req.user.name, role:req.user.role, photos:photos ?? [], fulfill:fulfillNow}
+    } : undefined);
+    if (background) return reply.code(202).send(reserved.deal);
     const who = req.user.name;
     // Повтор того же idempotencyKey: заявку не дублируем, но задачи по этапу
     // и очередь Эдвина досоздаём (если первый прогон упал до enqueue).
@@ -572,6 +596,11 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
       const { ref } = req.params as { ref: string };
       const deal = await openDeal(ref, req.user.role);
       if (!deal) return reply.code(404).send({ message: "Заявка не найдена" });
+      const pendingJob = await jobState(deal.number);
+      if (pendingJob === "failed" || pendingJob === "pending") {
+        await retrySave(deal.number);
+        return reply.code(202).send({...deal, syncStatus:"pending"});
+      }
       const paidOk = deal.total <= 0 || deal.paid >= deal.total;
       const fulfillmentStage =
         deal.stage === "Успех" ||

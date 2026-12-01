@@ -356,15 +356,23 @@ export async function createCashOut(input: {
   });
 }
 
+export async function moveByExternalCode(code: string): Promise<MsRow | null> {
+  const found = await http.get<MsList<MsRow>>(`/entity/move?filter=${encodeURIComponent("externalCode="+code)}&limit=2`);
+  if (found.rows.length > 1) throw new Error("Найдено несколько документов приёмки. Нужна сверка.");
+  return found.rows[0] ?? null;
+}
+
 /** Перемещение между складами МойСклад. Создаётся только явным действием пользователя. */
 export async function createMove(input: {
   organization: MsMeta;
   sourceStore: MsMeta;
   targetStore: MsMeta;
+  externalCode?: string;
   positions: SalePosition[];
   description?: string;
 }): Promise<MsRow> {
   return http.post<MsRow>("/entity/move", {
+    externalCode: input.externalCode,
     organization: metaRef(input.organization),
     sourceStore: metaRef(input.sourceStore),
     targetStore: metaRef(input.targetStore),

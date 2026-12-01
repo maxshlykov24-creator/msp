@@ -5,7 +5,7 @@ import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { db } from "../db/index.js";
 import { accountBalances, expenses, queue, queuePayouts, sary, tasks, deals as dealsTable, certificates, ledger, auditLog, dealItemState } from "../db/schema.js";
 import type { AccountBalance, Deal, Expense, ExpenseSplit, QueueItem, SaryPayout } from "@kassa/shared";
-import { paymentKindOf, findPaymentMethod } from "@kassa/shared";
+import { canCancelMoney, isTestDeal, paymentKindOf, findPaymentMethod } from "@kassa/shared";
 import { withOperationLock } from "../lib/idempotency.js";
 import type { AuditActor } from "./audit.js";
 import { broadcast } from "../ws/hub.js";
@@ -63,7 +63,7 @@ export async function addQueue(
   const row = await db.transaction(async tx => {
     const [sourceRow]=await tx.select().from(dealsTable).where(eq(dealsTable.number,item.dealNumber)).for("update");
     const source=sourceRow?.data as Deal | undefined;
-    if(source?.moneyCancellation || (source && item.kind==="refund" && ["rental","deferred","cert_plastic","cert_digital"].includes(source.kind)))throw Object.assign(new Error("Денежную отмену подтверждает руководитель в карточке заявки"),{statusCode:409});
+    if(source?.moneyCancellation || (source && item.kind==="refund" && canCancelMoney(source)))throw Object.assign(new Error("Денежную отмену подтверждает руководитель в карточке заявки"),{statusCode:409});
     const key = JSON.stringify([item.kind, item.dealNumber, item.dealNumber > 0 ? "" : item.destination]);
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 713))`);
     // Выполненная обязанность тоже является дублем. Повтор события не создаёт выплату заново.
@@ -663,8 +663,8 @@ export async function approveMoneyCancellation(number: number, input: {amount:nu
     const result=await db.transaction(async tx=>{
       const [row]=await tx.select().from(dealsTable).where(eq(dealsTable.number,number)).for("update");
       const deal=row?.data as Deal;
-      if(!deal || !["rental","deferred","cert_plastic","cert_digital"].includes(deal.kind))throw Object.assign(new Error("Денежная отмена доступна для аренды, отложки и сертификата"),{statusCode:400});
-      if(deal.isTest)throw Object.assign(new Error("По тестовой заявке нельзя возвращать реальные деньги"),{statusCode:409});
+      if(!deal || !canCancelMoney(deal))throw Object.assign(new Error("Денежная отмена доступна для аренды, отложки и сертификата"),{statusCode:400});
+      if(isTestDeal(deal))throw Object.assign(new Error("По тестовой заявке нельзя возвращать реальные деньги"),{statusCode:409});
       const amount=Math.round(input.amount*100);
       if(!Number.isSafeInteger(amount)||amount<=0||Math.abs(input.amount*100-amount)>0.00001||input.reason.trim().length<3||!input.destination.trim())throw Object.assign(new Error("Укажите положительную сумму до копеек, причину и получателя"),{statusCode:400});
       if(deal.moneyCancellation){
@@ -699,6 +699,12 @@ export async function approveMoneyCancellation(number: number, input: {amount:nu
       const updated:Deal={...deal,moneyCancellation:{queueId:obligation!.id,amount:amount/100,reason:input.reason.trim(),approvedBy:actor.name,approvedAt,destination:input.destination.trim()},history:[...(deal.history??[]),{at:approvedAt,who:actor.name,action:`Подтверждён возврат денег при отмене: ${amount/100} ₽. ${input.reason.trim()}`} ]};
       await tx.update(dealsTable).set({data:updated,updatedAt:new Date()}).where(eq(dealsTable.number,number));
       await tx.update(tasks).set({status:"cancelled",completedBy:actor.name,completedAt:new Date()}).where(and(eq(tasks.dealNumber,number),eq(tasks.status,"pending"),sql`${tasks.kind} not in ('movement','movement_accept','unreserve')`));
+      if (deal.stage === "Товар отложен") {
+        const [pending] = await tx.select({id:tasks.id}).from(tasks).where(and(eq(tasks.dealNumber,number),eq(tasks.kind,"unreserve"),eq(tasks.status,"pending"))).limit(1);
+        const metadata = { confirmedByRole: actor.role, dueDate: approvedAt.slice(0,10), positions: deal.items.map(i => ({productId:i.productId,name:i.name,quantity:i.qty,barcode:i.barcode})) };
+        if (pending) await tx.update(tasks).set({metadata}).where(eq(tasks.id,pending.id));
+        else await tx.insert(tasks).values({kind:"unreserve",title:"Снять резерв после отмены",dealNumber:number,store:deal.store,assigneeRole:"consultant",createdBy:actor.name,idempotencyKey:"cancel-unreserve:"+deal.id,metadata});
+      }
       await tx.insert(auditLog).values({actorId:actor.id,actorName:actor.name,actorRole:actor.role,action:"deal.money_cancellation_approved",entityType:"deal",entityId:String(number),after:updated.moneyCancellation});
       return updated;
     });

@@ -252,7 +252,7 @@ export function MovementModal({
       const list = USE_MOCK
         ? []
         : await api.get<Product[]>(
-            `/catalog/search?q=${encodeURIComponent(code)}&store=${encodeURIComponent(store)}&limit=5`
+            `/catalog/barcode?code=${encodeURIComponent(code)}&store=${encodeURIComponent(store)}`
           );
       const rows = Array.isArray(list) ? list : [];
       if (rows.length === 1) {

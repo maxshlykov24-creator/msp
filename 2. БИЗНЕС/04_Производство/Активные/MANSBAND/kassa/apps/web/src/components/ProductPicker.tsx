@@ -714,8 +714,7 @@ export function ProductPicker({
         const match = allowedList.find(
           (it) =>
             it.barcode?.trim().toLowerCase() === qNorm ||
-            it.productId.toLowerCase() === qNorm ||
-            it.name.toLowerCase().includes(qNorm)
+            it.productId.toLowerCase() === qNorm
         );
         if (!match) {
           flash("Штрихкод не из исходной продажи — добавить нельзя");
@@ -735,15 +734,13 @@ export function ProductPicker({
       const list = USE_MOCK
         ? PRODUCTS.filter((p) => p.sku === code)
         : await api.get<Product[]>(
-            `/catalog/search?q=${encodeURIComponent(code)}&store=${encodeURIComponent(activeStore)}&limit=5`
+            `/catalog/barcode?code=${encodeURIComponent(code)}&store=${encodeURIComponent(activeStore)}`
           );
       if (list.length === 1) {
         addProduct(list[0]);
         flash(`Добавлено: ${list[0].name}`);
       } else if (list.length > 1) {
-        setQ(code);
-        setOpen(true);
-        setNotice(null);
+        flash("Один штрихкод у нескольких карточек. Сверьте этикетку в МойСклад.");
       } else {
         flash(`Товар со штрихкодом «${code}» не найден в каталоге`);
       }

@@ -121,6 +121,16 @@ export default async function tasksRoutes(app: FastifyInstance) {
     }
   });
 
+  app.post("/tasks/:id/scan",{preHandler:[app.authenticate]},async(req,reply)=>{
+    const payload=z.object({code:z.string().trim().min(1).max(200),event:z.string().uuid()}).safeParse(req.body);
+    if (!payload.success) return reply.code(400).send({message:"Некорректный скан"});
+    const {id}=req.params as {id:string};
+    const current=await taskService.getTask(id);
+    if (!current || await testDealHidden(current.dealNumber,req.user.role)) return reply.code(404).send({message:"Задача не найдена"});
+    try {return await taskService.scanMovement(id,payload.data.code,payload.data.event);}
+    catch(e){return reply.code(409).send({message:(e as Error).message});}
+  });
+
   app.patch("/tasks/:id/complete", { preHandler: [app.authenticate] }, async (req, reply) => {
     const { id } = req.params as { id: string };
     const current = await taskService.getTask(id);
@@ -128,7 +138,8 @@ export default async function tasksRoutes(app: FastifyInstance) {
       return reply.code(404).send({ message: "Задача не найдена" });
     }
     try {
-      const task = await taskService.completeTask(id, req.user.name);
+      const body=z.object({receipt:z.object({operationId:z.string().uuid(),version:z.number().int().nonnegative(),quantities:z.record(z.number().int().positive())}).optional()}).parse(req.body ?? {});
+      const task = await taskService.completeTask(id, req.user.name, body.receipt);
       if (!task) return reply.code(404).send({ message: "Задача не найдена" });
       await appendAudit({
         actor: { id: req.user.sub, name: req.user.name, role: req.user.role },

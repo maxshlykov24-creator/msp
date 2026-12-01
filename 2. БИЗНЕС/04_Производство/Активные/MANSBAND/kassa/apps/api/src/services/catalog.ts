@@ -129,6 +129,15 @@ async function attachStock(rows: ProductRow[], storeName?: string): Promise<Prod
   });
 }
 
+export async function lookupBarcode(code: string, store?: string): Promise<Product[]> {
+  const clean = code.trim();
+  if (!clean || clean.length > 200) return [];
+  const matches = await db.select().from(products).where(or(
+    eq(products.barcode, clean), sql`${products.barcodes} @> array[${clean}]::text[]`
+  )).limit(2);
+  return attachStock(matches, store);
+}
+
 // Поиск по каталогу: вариация первой, затем имя / артикул / код / штрихкод.
 // Несколько слов через пробел — AND по токенам (пример: «GO109SL12 черный»).
 // «Доступно» и разбивка по складам из локального кэша stock — без N запросов в МойСклад.
@@ -305,6 +314,7 @@ export async function browseCatalogByGroups(storeName?: string, perGroup = 80): 
     article: (row.article as string | null) ?? null,
     code: (row.code as string | null) ?? null,
     barcode: (row.barcode as string | null) ?? null,
+    barcodes: [],
     // Полный path МС сохраняем — верхний раздел для UI режется на клиенте.
     category: (row.category as string | null) ?? null,
     price: Number(row.price) || 0,
@@ -983,6 +993,7 @@ export async function browseCatalogPaged(query: CatalogBrowseQuery): Promise<Cat
     article: (row.article as string | null) ?? null,
     code: (row.code as string | null) ?? null,
     barcode: (row.barcode as string | null) ?? null,
+    barcodes: [],
     category: (row.category as string | null) ?? null,
     price: Number(row.price) || 0,
     msMetaHref: String(row.ms_meta_href),
