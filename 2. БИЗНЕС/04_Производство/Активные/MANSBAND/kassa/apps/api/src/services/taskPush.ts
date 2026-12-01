@@ -24,24 +24,25 @@ export async function pushKeys() {
   return keys;
 }
 
-type Candidate={id:string;kind:string;deal_number:number|null;assignee_role:string;store:string|null;metadata:Record<string,unknown>;assigned:Date;};
+type Candidate={id:string;kind:string;deal_number:number|null;assignee_role:string;store:string|null;metadata:Record<string,unknown>;assigned:Date|string;};
 const msk = new Intl.DateTimeFormat("en-CA",{timeZone:"Europe/Moscow"});
-export function pushEvent(task:Candidate,registered:Date,now:Date) {
+export function pushEvent(task:Candidate,registered:Date|string,now:Date) {
   const due=taskDeadline(task);
-  const assigned=task.assigned.getTime();
+  const assigned=new Date(task.assigned).getTime();
+  const registeredAt=new Date(registered).getTime();
   const day=msk.format(now);
-  const assignment=assigned>=registered.getTime();
+  const assignment=assigned>=registeredAt;
   if(due) {
     const automatic = !task.metadata?.dueDate && ["reserve_call","unreserve"].includes(task.kind);
     const start=Date.parse(due+"T"+(automatic?"10":"12")+":00:00+03:00");
     const overdue=start+86400000;
     for(const [at,label,kind] of [[overdue,"Задача просрочена","late"],[start,"Сегодня срок задачи","due"]] as const){
-      if(at>=registered.getTime() && now.getTime()>=at && msk.format(new Date(at))===day && assigned<=at) {
+      if(at>=registeredAt && now.getTime()>=at && msk.format(new Date(at))===day && assigned<=at) {
         return {key:task.id+":"+assigned+":"+kind+":"+due,title:label};
       }
     }
   }
-  if(assignment && msk.format(task.assigned)===day) return {key:task.id+":"+assigned+":assigned",title:"Вам назначена задача"};
+  if(assignment && msk.format(assigned)===day) return {key:task.id+":"+assigned+":assigned",title:"Вам назначена задача"};
   return null;
 }
 
@@ -59,7 +60,7 @@ export async function deliverTaskPush() {
     for(const device of devices) for(const task of pending) {
       const person=String(task.metadata?.assigneeName ?? "").trim().toLowerCase();
       const role=({seller:"consultant",callmanager:"crm",supply:"logist"} as Record<string,string>)[device.role] ?? device.role;
-      if(person ? person!==String(device.name).trim().toLowerCase() : role!==task.assignee_role || (role==="consultant" && device.store!==task.store)) continue;
+      if(person ? person!==String(device.name).trim().toLowerCase() : role!==task.assignee_role || (role==="consultant" && task.store && (device.store || device.subscription.store)!==task.store)) continue;
       const event=pushEvent(task,device.registered_at,new Date()); if(!event) continue;
       const [claim]=await sql`insert into task_push_deliveries(endpoint,event_key,retry_at,attempts)
         values(${device.endpoint},${event.key},now()+interval '10 minutes',1)

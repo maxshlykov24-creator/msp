@@ -636,31 +636,24 @@ async function acceptMovement(row: TaskRow, by: string, input?:ReceiptInput): Pr
   delete receiptMeta.activeReceipt;
   if (!done) receiptMeta.discrepancy = {responsible:meta.sentBy, at:new Date().toISOString()};
   else delete receiptMeta.discrepancy;
-  const [updated] = await db
-    .update(tasks)
-    .set({
+  return db.transaction(async (tx) => {
+    const [updated] = await tx.update(tasks).set({
       status: done ? "done" : "pending",
       completedBy: done ? by : null,
       completedAt: done ? new Date() : null,
       metadata: receiptMeta,
-    })
-    .where(eq(tasks.id, row.id))
-    .returning();
+    }).where(eq(tasks.id, row.id)).returning();
 
-  if (row.dealNumber) {
-    const location = itemLocationFromMsName(target.name);
-    const itemMeta = { ...meta, msMovementId: movement.id };
-    const itemIds = new Set<string>();
-    for (const p of movePositions) {
-      if (received[p.productId] !== p.quantity) continue;
-      if (p.productId) itemIds.add(p.productId);
+    if (row.dealNumber) {
+      const location = itemLocationFromMsName(target.name);
+      for (const item of movePositions) {
+        if (batch.quantities[item.productId] && received[item.productId] === item.quantity) {
+          await setItemState(row.dealNumber, item.productId, "in_store", location, receiptMeta, tx);
+        }
+      }
     }
-    for (const itemId of itemIds) {
-      // Приёмка подтверждает наличие; физический резерв — отдельная задача.
-      await setItemState(row.dealNumber, itemId, "in_store", location, itemMeta);
-    }
-  }
-  return toTask(updated ?? row);
+    return toTask(updated ?? row);
+  });
 }
 
 export async function closeMovementLoss(id:string,lossId:string,by:string) {
@@ -697,9 +690,10 @@ async function setItemState(
   itemId: string,
   state: string,
   location: string,
-  metadata: Record<string, unknown>
+  metadata: Record<string, unknown>,
+  executor: Pick<typeof db, "insert"> = db
 ): Promise<void> {
-  await db
+  await executor
     .insert(dealItemState)
     .values({ dealNumber, itemId, state, location, metadata })
     .onConflictDoUpdate({

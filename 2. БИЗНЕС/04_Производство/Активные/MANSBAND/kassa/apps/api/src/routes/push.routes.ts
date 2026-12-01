@@ -2,7 +2,8 @@ import type { FastifyInstance } from "fastify";
 import { z } from "zod";
 import { sql } from "../db/index.js";
 import { pushKeys,supportedEndpoint } from "../services/taskPush.js";
-const sub=z.object({endpoint:z.string().url().max(4096).refine(supportedEndpoint),keys:z.object({p256dh:z.string().regex(/^[A-Za-z0-9_-]{87}={0,2}$/),auth:z.string().regex(/^[A-Za-z0-9_-]{22}={0,2}$/)})});
+import {STORES} from "@kassa/shared";
+const sub=z.object({store:z.enum(STORES).optional(),endpoint:z.string().url().max(4096).refine(supportedEndpoint),keys:z.object({p256dh:z.string().regex(/^[A-Za-z0-9_-]{87}={0,2}$/),auth:z.string().regex(/^[A-Za-z0-9_-]{22}={0,2}$/)})});
 export default async function pushRoutes(app:FastifyInstance) {
   app.get("/push/key",{preHandler:[app.authenticate]},async()=>({key:(await pushKeys()).publicKey}));
   app.post("/push/subscribe",{preHandler:[app.authenticate]},async(req,reply)=>{

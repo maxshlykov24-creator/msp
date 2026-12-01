@@ -144,7 +144,7 @@ export function DealWorkspace({
   hideBack?: boolean;
   onDisplayStage?: (stage: string) => void;
 }) {
-  const { deals, updateDeal, replaceDeal, addDealComment, activeConsultant } = useStore();
+  const { deals, queue, updateDeal, replaceDeal, addDealComment, activeConsultant } = useStore();
   const live = deals.find((d) => d.id === deal.id || d.number === deal.number) ?? deal;
 
   const closed = isClosed(live);
@@ -157,6 +157,7 @@ export function DealWorkspace({
   const [cancelError,setCancelError]=useState("");
   const [cancelBusy,setCancelBusy]=useState(false);
   const cancelEligible = canCancelMoney(live);
+  const refund = live.moneyCancellation && queue.find(q=>q.id===live.moneyCancellation!.queueId);
   const [quote,setQuote]=useState<{amount:number;reason?:string}|null>(null);
   useEffect(()=>{
     let active=true;
@@ -594,13 +595,21 @@ export function DealWorkspace({
       </Hint>}
 
       {live.syncStatus === "pending" && <p role="status" className="my-2 text-amber-300">Заявка №{live.number} сохранена в кассе. Идёт синхронизация.</p>}
-      {live.syncStatus === "failed" && <p role="alert" className="my-2 text-red-300">Заявка №{live.number} сохранена. Ошибка синхронизации: {live.syncError}</p>}
+      {live.syncStatus === "failed" && <div role="alert" className="my-2 text-red-300">
+        Заявка №{live.number} сохранена. Ошибка синхронизации: {live.syncError}
+        {!live.amoEditOutbox && ["rop","admin"].includes(user?.role??"") && <Button variant="subtle" disabled={saving} onClick={async()=>{
+          setSaving(true);
+          setError(null);
+          try {replaceDeal(await api.post<Deal>(`/deals/${live.number}/sync`,{}));}
+          catch(e){setError((e as Error).message);}finally{setSaving(false);}
+        }}>Повторить синхронизацию</Button>}
+      </div>}
       {cancelEligible && (!readOnly || live.moneyCancellation) && <Card className="my-5">
         <h2 className="font-bold mb-2">Отмена и возврат денег</h2>
         {live.moneyCancellation ? <>
           <p>Подтверждено: {money(live.moneyCancellation.amount)} · {live.moneyCancellation.approvedBy}</p>
           <p>{live.moneyCancellation.reason}</p><p>Получатель: {live.moneyCancellation.destination}</p>
-          <p className="text-mute text-sm mt-2">Выдача денег и её статус — в финансовой очереди, раздел «Возвраты». Подтверждение отмены ещё не означает выплату.</p>
+          <p className="text-mute text-sm mt-2">{refund ? `Возврат · ${refund.status==="issued" ? "выплачен" : (refund.issuedAmount??0)>0 ? "выплачен частично" : "ожидает выплаты"}. Выдано ${money(refund.issuedAmount??0)} из ${money(refund.amount)}.` : "Выплата учтена в финансовой очереди, раздел «Возвраты»."}</p>
           {live.kind==="rental" && <div className="mt-3">{live.rentalReturnedAt ? <p>Вещи приняты: {dateRu(live.rentalReturnedAt)}</p> : (live.rentalIssuedAt||live.rentalStatus==="issued") ? (
             readOnly ? <p>Ожидается приём вещей.</p> : <Button disabled={cancelBusy} onClick={()=>void submitCancellation(true)}>Подтвердить, что вещи приняты</Button>
           ) : <p>Выдача вещей не подтверждена.</p>}</div>}

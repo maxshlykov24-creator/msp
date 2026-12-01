@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, ClipboardList } from "lucide-react";
 import { TASK_FLOW, TASK_QUEUES, taskDeadline, type Task } from "@kassa/shared";
 import { api } from "../api/client";
@@ -65,28 +65,40 @@ export function DealTasksButton({
   const [doneOpen, setDoneOpen] = useState(false);
   const [tasks, setTasks] = useState<Task[]>([]);
 
+  const latestRequest = useRef(0);
   const today = moscowToday();
 
   const reload = useCallback(async () => {
+    const request = ++latestRequest.current;
     if (!load || dealNumber == null) {
       setTasks([]);
       return;
     }
     try {
       const rows = await api.get<Task[]>(`/tasks?dealNumber=${dealNumber}`);
-      if (Array.isArray(rows)) setTasks(rows);
+      if (request === latestRequest.current && Array.isArray(rows)) setTasks(rows);
     } catch {
       // Старый список оставляем: пустой ответ здесь выглядел бы как «задачи пропали».
     }
   }, [dealNumber, load]);
 
   useEffect(() => {
+    setTasks([]);
     let active = true;
     const refresh = () => { if (active && !document.hidden) void reload(); };
-    refresh();
+    void reload();
     const timer = window.setInterval(refresh, 5000);
     window.addEventListener("focus", refresh);
-    return () => { active = false; clearInterval(timer); window.removeEventListener("focus", refresh); };
+    window.addEventListener("kassa:tasks", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      active = false;
+      latestRequest.current++;
+      clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("kassa:tasks", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
   }, [reload]);
 
   function openInQueue(task: Task) {

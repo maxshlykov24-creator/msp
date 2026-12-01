@@ -323,7 +323,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
           return saved;
         } catch (err) {
-          if (!(err instanceof ApiError) || err.status>=500 || [408,409].includes(err.status)) {
+          if (!(err instanceof ApiError) || err.status>=500 || [0,408,409].includes(err.status)) {
             const saved=await api.get<Deal>("/deals/saved/"+encodeURIComponent(key)).catch(()=>null);
             if(saved) {
               setDeals(prev=>[saved,...prev.filter(row=>row.id!==d.id && row.number!==saved.number)]);

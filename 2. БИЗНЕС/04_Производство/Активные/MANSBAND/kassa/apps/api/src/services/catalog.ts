@@ -101,12 +101,18 @@ export async function refreshReceiptStock(ids:string[], warehouses:string[]) {
     const item=await resolveAssortment(id);
     if(!item) throw new Error("Позиция приёмки отсутствует в каталоге");
     const rows=await ms.getStockForProduct(id,item.type==="variant"?"variant":"product");
+    const missing = new Set(warehouses);
     for(const row of rows) for(const entry of row.stockByStore??[]) {
       const warehouse=extractIdFromHref(entry.meta.href);
       if(!warehouse || !warehouses.includes(warehouse)) continue;
+      missing.delete(warehouse);
       const quantity=String((entry.stock??0)-(entry.reserve??0));
       await db.insert(stock).values({productMsId:id,warehouseMsId:warehouse,warehouseName:entry.name,quantity})
         .onConflictDoUpdate({target:[stock.productMsId,stock.warehouseMsId],set:{quantity,updatedAt:new Date()}});
+    }
+    if (missing.size) {
+      await db.update(stock).set({quantity: "0", updatedAt: new Date()})
+        .where(and(eq(stock.productMsId, id), inArray(stock.warehouseMsId, [...missing])));
     }
   }
 }
