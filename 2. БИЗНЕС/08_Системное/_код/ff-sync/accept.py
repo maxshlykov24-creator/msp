@@ -344,6 +344,36 @@ class ReceiptShortage(ValueError):
                          % (document['name'], self.day.strftime('%d.%m.%Y'), product, quantity))
 
 
+def matched_late_postings(snapshot, docs):
+    """Match an exact verified shortage to a later documented receipt, without dating stock back."""
+    indexed = {d['id']: d for d in docs}
+    matches = {}
+    reserved = set()
+    for rule in snapshot.get('matched_late_postings', []):
+        if 'scope_parties' in snapshot and rule['party'] not in snapshot['scope_parties']:
+            continue
+        keys = []
+        for field, kind in (('demand', 'demand'), ('receipt', 'supply')):
+            expected = rule[field]
+            doc = indexed.get(expected['id'])
+            if (not doc or doc['kind'] != kind or not doc['posted'] or doc.get('transfer_from')
+                    or doc['moment'] != expected['moment'] or doc['party'] != rule['party']
+                    or doc['store'] != rule['store']):
+                raise ValueError('Изменён документ согласованной поздней записи приёмки.')
+            pos = next((p for p in doc['positions'] if p['id'] == expected['position']), None)
+            if not pos or pos['product'] != rule['product'] or pos['qty'] != expected['qty']:
+                raise ValueError('Изменена позиция согласованной поздней записи приёмки.')
+            keys.append('ms:%s:%s:%s' % (kind, doc['id'], pos['id']))
+        demand, receipt = keys
+        qty = rule['receipt']['qty']
+        if (demand in matches or receipt in reserved or not 0 < qty <= rule['demand']['qty']
+                or rule['receipt']['moment'] <= rule['demand']['moment']):
+            raise ValueError('Некорректная сверка отгрузки с поздней записью приёмки.')
+        matches[demand] = (receipt, qty)
+        reserved.add(receipt)
+    return matches
+
+
 def build_plan(snapshot, groups):
     products = snapshot['products']
     membership = {}
@@ -354,7 +384,10 @@ def build_plan(snapshot, groups):
             membership[party] = 'group:%s' % n
     buckets, lots, moves, balance = defaultdict(list), {}, {}, defaultdict(float)
     closing_transfers = set()
-    for doc in sorted(transfer_documents(snapshot), key=lambda d: (d['moment'], d['kind'] not in ('supply', 'salesreturn'), d['id'])):
+    docs = transfer_documents(snapshot)
+    matches = matched_late_postings(snapshot, docs)
+    shipped_before_posting = {}
+    for doc in sorted(docs, key=lambda d: (d['moment'], d['kind'] not in ('supply', 'salesreturn'), d['id'])):
         for pos in doc['positions']:
             qty, pid = pos['qty'], pos['product']
             if not qty:
@@ -398,7 +431,7 @@ def build_plan(snapshot, groups):
                 balance[pid] -= qty
             balance[pid] += qty if doc['kind'] in ('supply', 'salesreturn') else -qty
             if doc['kind'] in ('supply', 'salesreturn'):
-                lots[key] = dict(base, ledger_kind='receipt', qty_in=qty, qty_left=qty)
+                lots[key] = dict(base, ledger_kind='receipt', qty_in=qty, qty_left=qty - shipped_before_posting.pop(key, 0))
                 buckets[bucket].append(key)
             else:
                 # Самостоятельное начисление сборки контрагенту отгрузки.
@@ -415,8 +448,18 @@ def build_plan(snapshot, groups):
                     left -= take
                     if left < 1e-7:
                         break
+                if key in matches:
+                    receipt_key, confirmed = matches.pop(key)
+                    if abs(left - confirmed) > 1e-7:
+                        raise ValueError('Изменился остаток по согласованной поздней записи приёмки.')
+                    shipped_before_posting[receipt_key] = confirmed
+                    moves[key+':'+receipt_key] = {'lot_key': receipt_key, 'qty': confirmed,
+                        'kind': 'ship', 'ref': doc['id'], 'created_at': doc['moment']}
+                    left = 0
                 if left > 1e-7:
                     raise ReceiptShortage(doc, p['article'] or pid, left)
+    if matches or shipped_before_posting:
+        raise ValueError('Не все согласованные поздние записи приёмок подтверждены.')
     mismatches = [p for p in set(balance) | set(snapshot['stock']) if abs(balance[p]-snapshot['stock'].get(p,0)) > 1e-6]
     if mismatches:
         raise ValueError('Документы расходятся с остатками МойСклад по %s товарам. Учёт не изменён.' % len(mismatches))
@@ -775,7 +818,7 @@ def configured_snapshot():
     if not groups:
         raise ValueError('Не настроены подтверждённые группы контрагентов для учёта')
     snapshot = fetch_snapshot()
-    for key in ('receipt_transfers', 'late_receipts', 'independent_scopes'):
+    for key in ('receipt_transfers', 'late_receipts', 'independent_scopes', 'matched_late_postings'):
         snapshot[key] = json.loads(get_setting('ledger:' + key) or '[]')
     return snapshot, groups
 
