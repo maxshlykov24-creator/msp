@@ -4,6 +4,7 @@ import { runBootstrap, syncProducts, syncStock } from "./services/bootstrap.js";
 import { scanOverdueRentals, scanOverdueReserves } from "./services/taskFlow.js";
 import { enqueueWeeklySalary } from "./services/payroll.js";
 import { prewarmAmoClosed, prewarmAmoOpen } from "./services/deals.js";
+import { deliverTaskPush } from "./services/taskPush.js";
 import { processSaveJobs } from "./services/dealSaveJobs.js";
 import { flushAmoEdits } from "./services/amoEditQueue.js";
 
@@ -28,6 +29,8 @@ async function main() {
   setInterval(() => { flushAmoEdits().catch(() => app.log.warn("Очередь правок CRM недоступна")); }, 3000);
 
   setInterval(() => { void processSaveJobs().catch(() => app.log.warn("Недоступна очередь сохранений")); }, 1000);
+
+  setInterval(() => { void deliverTaskPush().catch(() => app.log.warn("Недоступны уведомления задач")); }, 20000);
 
   // Открытые сделки: сразу и раз в 35с. Закрытые с июня — отдельно, первый
   // прогон через минуту (чтобы не встать в одну очередь с открытыми), дальше раз в 10 минут.

@@ -42,13 +42,25 @@ def cmd_scan(args: argparse.Namespace) -> None:
     total_variants = 0
 
     print("Читаю каталог МойСклад (все модификации)…", flush=True)
-    for v in ms.iter_variants():
+    variants = list(ms.iter_variants())
+    def model_key(row):
+        chars = {c['name'].strip().lower(): str(c.get('value') or '').strip().lower() for c in row.get('characteristics') or []}
+        variation = chars.get('вариация') or (row.get('code') or '').strip().lower()
+        return (variation, chars.get('крой', ''), chars.get('ростовка') or '6', 'смокинг' in row['name'].lower()) if variation else None
+    oversize = next(r for r in rules if r['id'] == 'oversize_jacket')
+    jacket_names = {s.casefold() for s in oversize['match']['nameEquals']}
+    keys = {model_key(v) for v in variants if ((v.get('product') or {}).get('name') or '').casefold() in jacket_names}
+    keys.discard(None)
+    trousers = next(r for r in rules if r['id'] == 'oversize_trousers')
+    for v in variants:
         total_variants += 1
         product = v.get("product") or {}
         product_name = product.get("name") or ""
         if not product_name:
             continue
         hits = match_active_rules(rules, product_name)
+        if product_name.casefold() == 'брюки' and model_key(v) in keys and trousers.get('active'):
+            hits = [trousers]
         if len(hits) > 1:
             ambiguous.append(
                 {

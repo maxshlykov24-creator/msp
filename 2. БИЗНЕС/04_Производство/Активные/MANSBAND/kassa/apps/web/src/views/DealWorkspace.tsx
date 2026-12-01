@@ -157,6 +157,17 @@ export function DealWorkspace({
   const [cancelError,setCancelError]=useState("");
   const [cancelBusy,setCancelBusy]=useState(false);
   const cancelEligible = canCancelMoney(live);
+  const [quote,setQuote]=useState<{amount:number;reason?:string}|null>(null);
+  useEffect(()=>{
+    let active=true;
+    setQuote(null);
+    if(cancelEligible && !live.moneyCancellation && ["rop","admin"].includes(user?.role??"") && !USE_MOCK){
+      api.get<{amount:number;reason?:string}>(`/deals/${live.number}/money-cancellation`)
+        .then(value=>{if(active)setQuote(value);})
+        .catch(()=>{if(active)setQuote({amount:0,reason:"Не удалось проверить доступную сумму"});});
+    }
+    return ()=>{active=false;};
+  },[cancelEligible,live.number,live.paid,live.moneyCancellation,user?.role]);
   async function submitCancellation(receive=false){
     setCancelBusy(true);setCancelError("");
     try{if(USE_MOCK)throw new Error("Подтверждение доступно в рабочей кассе");
@@ -595,12 +606,13 @@ export function DealWorkspace({
           ) : <p>Выдача вещей не подтверждена.</p>}</div>}
         </> : ["rop","admin"].includes(user?.role??"") ? <>
           <p className="text-mute text-sm mb-3">Руководитель подтверждает сумму и причину. Выплата попадёт в финансовую очередь. При отмене сертификат блокируется; возврат арендованных вещей отмечается отдельно.</p>
+          <p role="status">{quote?.reason ?? (quote ? "Доступно к возврату "+money(quote.amount) : "Проверяем поступления…")}</p>
           <div className="grid gap-3 md:grid-cols-3">
             <Field label="Сумма возврата, ₽"><input className="input" type="number" min="0.01" step="0.01" value={cancelAmount} onChange={e=>setCancelAmount(e.target.value)}/></Field>
             <Field label="Причина отмены"><input className="input" value={cancelReason} onChange={e=>setCancelReason(e.target.value)}/></Field>
             <Field label="Получатель и реквизиты"><input className="input" value={cancelDestination} onChange={e=>setCancelDestination(e.target.value)}/></Field>
           </div>
-          <Button className="mt-3" disabled={cancelBusy||Number(cancelAmount)<=0||!cancelAmount||cancelReason.trim().length<3||cancelDestination.trim().length<2} onClick={()=>void submitCancellation()}>Подтвердить отмену и поставить возврат в очередь</Button>
+          <Button className="mt-3" disabled={cancelBusy||!quote||Number(cancelAmount)>quote.amount||Number(cancelAmount)<=0||!cancelAmount||cancelReason.trim().length<3||cancelDestination.trim().length<2} onClick={()=>void submitCancellation()}>Подтвердить отмену и поставить возврат в очередь</Button>
         </> : <p className="text-mute">Сумму и причину возврата подтверждает руководитель в этой карточке.</p>}
         {cancelError&&<p className="text-red-400 mt-2">{cancelError}</p>}
       </Card>}

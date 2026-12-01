@@ -78,6 +78,7 @@ export async function buildServer() {
       await api.register(contactsRoutes);
       await api.register(auditRoutes);
       await api.register(tasksRoutes);
+      await api.register((await import("./routes/push.routes.js")).default);
       await api.register(usersRoutes);
       await api.register(settingsRoutes);
       await api.register(suitsRoutes);

@@ -1,6 +1,7 @@
 import { withOperationLock } from "../lib/idempotency.js";
 import type { FastifyInstance } from "fastify";
 import {
+  canCancelMoney,
   balanceSchema,
   createSarySchema,
   expenseSchema,
@@ -28,7 +29,7 @@ export default async function queueRoutes(app: FastifyInstance) {
     if(!["change","tips"].includes(parsed.data.kind) && !["admin","rop","finance"].includes(req.user.role))return reply.code(403).send({message:"Денежное обязательство создаёт финансовый сотрудник"});
     if (parsed.data.metadata?.source === "money_cancellation") return reply.code(403).send({message:"Отмену подтверждает руководитель в карточке заявки"});
     const source=await deals.getByNumber(parsed.data.dealNumber);
-    if(source && (source.moneyCancellation || (parsed.data.kind === "refund" && ["rental","deferred","cert_plastic","cert_digital"].includes(source.kind))))return reply.code(409).send({message:"Используйте подтверждение денежной отмены в карточке заявки"});
+    if(source && (source.moneyCancellation || (parsed.data.kind === "refund" && canCancelMoney(source))))return reply.code(409).send({message:"Используйте подтверждение денежной отмены в карточке заявки"});
     return q.addQueue(parsed.data);
   });
 

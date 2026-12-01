@@ -7,7 +7,7 @@
     { "id": "ties", "label": "Галстуки", "priceRub": 1500, "active": true, "match": { "nameEquals": ["Галстуки", "Галстук"] } },
     { "id": "bowties", "label": "Бабочки", "priceRub": 1500, "active": true, "match": { "nameEquals": ["Бабочки", "Бабочка"] } },
     { "id": "bowtie_self", "label": "Бабочка самовяз", "priceRub": 1500, "active": true, "match": { "nameEquals": ["Бабочка самовяз"] } },
-    { "id": "pocket_square", "label": "Платок", "priceRub": 700, "active": true, "match": { "nameEquals": ["Платок"] } },
+    { "id": "pocket_square", "label": "Платок", "priceRub": 0, "active": true, "match": { "nameEquals": ["Платок"] } },
     { "id": "belts", "label": "Ремни фирмы Oskar и Dnka", "priceRub": 3500, "active": true, "match": { "nameEquals": ["Ремни фирмы Oskar и Dnka", "Ремни Oskar и Dnka", "Ремень"] } },
     { "id": "cufflinks", "label": "Запонки", "priceRub": 1800, "active": true, "match": { "nameEquals": ["Запонки"] } },
     { "id": "clips_narrow", "label": "Зажимы узкие", "priceRub": 1200, "active": true, "match": { "nameEquals": ["Зажимы узкие", "Зажим узкий"] } },
@@ -26,8 +26,8 @@
     { "id": "shirt_basseli_8", "label": "Рубашки 8 рост Basseli", "priceRub": 4800, "active": true, "match": { "nameEquals": ["Рубашки 8 рост Basseli", "Рубашка 8 рост Basseli"] } },
     { "id": "shirt_bowtie", "label": "Рубашки под бабочку", "priceRub": 4800, "active": true, "match": { "nameEquals": ["Рубашки под бабочку", "Рубашка под бабочку"] } },
 
-    { "id": "oversize_jacket", "label": "Пиджак от оверсайз костюма (не актуально пока)", "priceRub": 17900, "active": false, "match": { "nameEquals": ["Пиджак от оверсайз костюма"] } },
-    { "id": "oversize_trousers", "label": "Брюки от оверсайз костюма (не актуально пока)", "priceRub": 6800, "active": false, "match": { "nameEquals": ["Брюки от оверсайз костюма"] } },
+    { "id": "oversize_jacket", "label": "Пиджак оверсайз", "priceRub": 17100, "active": true, "match": { "nameEquals": ["Пиджак оверсайз с накладными карманами", "Пиджак двубортный оверсайз"] } },
+    { "id": "oversize_trousers", "label": "Брюки от оверсайз костюма", "priceRub": 6800, "active": true, "match": { "nameEquals": ["Брюки от оверсайз костюма"] } },
 
     { "id": "coat_russia", "label": "Пальто Россия", "priceRub": 18700, "active": true, "match": { "nameEquals": ["Пальто Россия"] } },
     { "id": "coat_turkey", "label": "Пальто Турция", "priceRub": 15700, "active": true, "match": { "nameEquals": ["Пальто Турция"] } },

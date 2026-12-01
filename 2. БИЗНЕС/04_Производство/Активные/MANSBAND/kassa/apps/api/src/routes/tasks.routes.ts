@@ -121,6 +121,12 @@ export default async function tasksRoutes(app: FastifyInstance) {
     }
   });
 
+  app.get("/tasks/:id",{preHandler:[app.authenticate]},async(req,reply)=>{
+    const task=await taskService.getTask((req.params as {id:string}).id);
+    if(!task || await testDealHidden(task.dealNumber,req.user.role)) return reply.code(404).send({message:"Задача не найдена"});
+    return task;
+  });
+
   app.post("/tasks/:id/scan",{preHandler:[app.authenticate]},async(req,reply)=>{
     const payload=z.object({code:z.string().trim().min(1).max(200),event:z.string().uuid()}).safeParse(req.body);
     if (!payload.success) return reply.code(400).send({message:"Некорректный скан"});

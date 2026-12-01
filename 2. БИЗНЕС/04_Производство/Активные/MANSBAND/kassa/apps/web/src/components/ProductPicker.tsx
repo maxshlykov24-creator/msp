@@ -843,6 +843,10 @@ export function ProductPicker({
               }}
             />
           </div>
+          {!allowedMap && !USE_MOCK && <button type="button" className="rounded-lg bg-ink-700 px-3 font-semibold" onClick={async () => {
+            try { addProduct(await api.get<Product>("/catalog/pocket-square?store="+encodeURIComponent(activeStore))); }
+            catch (err) { flash(err instanceof Error ? err.message : "Не удалось добавить платок"); }
+          }}>+ Платок</button>}
           <button
             className="inline-flex items-center gap-1.5 rounded-lg bg-ink-700 hover:bg-ink-600 text-white font-semibold px-3"
             title="Сканировать штрихкод камерой"

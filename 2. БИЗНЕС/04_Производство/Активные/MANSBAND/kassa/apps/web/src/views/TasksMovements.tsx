@@ -31,6 +31,7 @@ import {
 import { shortDate, timeOf } from "../lib/format";
 import type { Deal } from "../data/types";
 import { DealWorkspace } from "./DealWorkspace";
+import { TaskPushButton } from "../components/TaskPushButton";
 import { SaryScreen } from "./SaryScreen";
 import { Hint } from "../lib/hints";
 
@@ -360,6 +361,10 @@ export function TasksMovements() {
 
   useEffect(() => {
     void load();
+    const refresh=()=>{if(!document.hidden) void load();};
+    const timer=window.setInterval(refresh,10000);
+    window.addEventListener("kassa:tasks",refresh);
+    return ()=>{clearInterval(timer);window.removeEventListener("kassa:tasks",refresh);};
   }, [load]);
 
   // Переход из заявки работает и когда список задач уже открыт под модальным окном.
@@ -607,6 +612,7 @@ export function TasksMovements() {
       <div className="flex flex-wrap items-start justify-between gap-3 mb-1">
         <div>
           <h1 className="text-2xl font-extrabold text-white">Задачи</h1>
+          {!USE_MOCK && <TaskPushButton/>}
         </div>
         <Button
           onClick={() => {

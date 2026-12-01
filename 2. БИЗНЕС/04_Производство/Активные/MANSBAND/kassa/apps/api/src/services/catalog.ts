@@ -33,7 +33,7 @@ function displayCategory(category: string | null | undefined, name: string): str
   return inferred || "Без категории";
 }
 
-type ProductRow = typeof products.$inferSelect;
+type ProductRow = Pick<typeof products.$inferSelect,"msId"|"name"|"article"|"code"|"category"|"price"|"barcode">;
 
 /**
  * Позиции, лежащие в СДЭК. Склада «СДЭК» в МойСклад нет: это расположение
@@ -127,6 +127,12 @@ async function attachStock(rows: ProductRow[], storeName?: string): Promise<Prod
       warehouses,
     };
   });
+}
+
+export async function pocketSquare(store?: string) {
+  const rows = await db.select().from(products).where(and(eq(products.name,"Платок"),eq(products.msType,"product"))).limit(2);
+  if (rows.length !== 1) throw Object.assign(new Error("Проверьте карточку «Платок» в каталоге"), {statusCode:409});
+  return (await attachStock(rows,store))[0];
 }
 
 export async function lookupBarcode(code: string, store?: string): Promise<Product[]> {

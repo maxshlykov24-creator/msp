@@ -56,7 +56,7 @@ const CLOSED_SINCE_UNIX = Math.floor(new Date("2026-06-01T00:00:00+03:00").getTi
 /** В кассе у не слива нет этапа «Провал». Старые записи с этим этапом показываем как «Не слив». */
 function presentDeal(deal: Deal): Deal {
   if (deal.kind === "no_sliv" && deal.stage === "Провал") return { ...deal, stage: "Не слив" };
-  if (deal.moneyCancellation || deal.kind !== "rental") return deal;
+  if (deal.moneyCancellation || deal.kind !== "rental" || deal.rentalReturnedAt || ["returned","closed"].includes(deal.rentalStatus ?? "")) return deal;
   const today = moscowTodayYmd();
   if (deal.stage === "Аренда оплачена" && rentalEndPassed(deal.rentalTo, today)) {
     return { ...deal, stage: RENTAL_OVERDUE_STAGE };
@@ -105,7 +105,7 @@ export async function getByAmoLeadId(amoLeadId: number): Promise<Deal | null> {
 
 /** Merge descriptive CRM fields without replacing payments, history or item state. */
 export async function refreshFieldsFromAmo(deal: Deal, lead: amo.AmoLead): Promise<Deal> {
-  if (deal.amoEditOutbox) return deal;
+  if (deal.amoEditOutbox || deal.syncStatus === "pending") return deal;
   const fields = await readAmoEditableFields(lead);
   if (Object.entries(fields).every(([key,value]) => (deal as unknown as Record<string,unknown>)[key] === value)) return deal;
   const rows = await pg<{data:Deal}[]>`update deals set data = data || ${JSON.stringify(fields)}::jsonb, updated_at = now()
@@ -270,7 +270,7 @@ function dealForDb(deal: Deal): Deal {
 
 /** «Аренда оплачена» с вышедшим сроком → «Аренда просрочена». В amoCRM этап не пишем: такого статуса там нет. */
 export async function markRentalOverdue(deal: Deal): Promise<Deal> {
-  if (deal.moneyCancellation || deal.kind !== "rental" || deal.stage !== "Аренда оплачена" || !rentalEndPassed(deal.rentalTo)) return deal;
+  if (deal.moneyCancellation || deal.kind !== "rental" || deal.rentalReturnedAt || ["returned","closed"].includes(deal.rentalStatus ?? "") || deal.stage !== "Аренда оплачена" || !rentalEndPassed(deal.rentalTo)) return deal;
   const updated: Deal = {
     ...deal,
     stage: RENTAL_OVERDUE_STAGE,
@@ -1214,11 +1214,17 @@ export function prewarmAmoClosed(): void {
     });
 }
 
+export async function removedAmoIds(): Promise<Set<number>> {
+  const rows = await pg`select distinct amo_id from removed_test_deals where amo_id is not null`;
+  return new Set(rows.map(row => Number(row.amo_id)));
+}
+
 async function mapLeads(leads: amo.AmoLead[], statuses: StatusRow[]): Promise<Deal[]> {
   const storeFieldId = await getFieldIdByName(AMO_LEAD_FIELDS.storeAddress).catch(() => null);
   const byId = new Map<number, amo.AmoLead>();
   for (const lead of leads) byId.set(lead.id, lead);
-  const unique = [...byId.values()];
+  const removed = await removedAmoIds();
+  const unique = [...byId.values()].filter(lead => !removed.has(lead.id));
   const contactsById = await contactsForLeads(unique);
   return Promise.all(unique.map((lead) => mapLeadToDeal(lead, statuses, storeFieldId, contactsById)));
 }
@@ -1241,7 +1247,8 @@ async function fetchAmoOpen(): Promise<Deal[]> {
     }
     return amo.listOpenLeadsInPipeline(pipeline, ids);
   }));
-  const leads = groups.flat();
+  const removed = await removedAmoIds();
+  const leads = groups.flat().filter(lead => !removed.has(lead.id));
   scheduleKassaLinkBackfill(leads);
   return mapLeads(leads, statuses);
 }
@@ -1286,6 +1293,7 @@ export async function searchAmo(args: { phone?: string; name?: string; number?: 
   const statuses = await statusRows();
   const storeFieldId = await getFieldIdByName(AMO_LEAD_FIELDS.storeAddress).catch(() => null);
   if (args.number) {
+    if ((await removedAmoIds()).has(args.number)) return [];
     const lead = await amo.getLead(args.number);
     if (!lead) return [];
     const contactsById = await contactsForLeads([lead]);
@@ -1309,7 +1317,8 @@ export async function searchAmo(args: { phone?: string; name?: string; number?: 
     }
   }
   const contactsById = await contactsForLeads(leads);
-  const fromAmo = await Promise.all(leads.map((l) => mapLeadToDeal(l, statuses, storeFieldId, contactsById)));
+  const removed = await removedAmoIds();
+  const fromAmo = await Promise.all(leads.filter(l => !removed.has(l.id)).map((l) => mapLeadToDeal(l, statuses, storeFieldId, contactsById)));
   if (!tail) return fromAmo;
 
   const local = await searchLocalSuccessByPhone(tail).catch(() => [] as Deal[]);

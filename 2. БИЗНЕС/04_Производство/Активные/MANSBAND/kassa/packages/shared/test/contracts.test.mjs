@@ -272,9 +272,10 @@ test("promise-to-reserve logistics preserves kind, source queue and idempotency"
         "./deals.js": dealService, "./audit.js": { appendSystemAudit: async () => {} }, "./queue.js": {},
         "./sale.js": { enqueueCompanyChain: async () => {} },
         "../env.js": { getEnv: () => ({ CRM_AUTOMATION_TASKS_ENABLED: "false" }) },
-        "../clients/ms.js": { createMove: async () => { moves++; return { id: "test-move" }; } },
+        "../lib/idempotency.js": {withOperationLock: async (_key,fn)=>fn(), withIdempotency: async (_key,_scope,fn)=>({result:await fn()})},
+        "../clients/ms.js": { moveByExternalCode: async () => null, createMove: async () => { moves++; return { id: "test-move" }; } },
         "./bootstrap.js": { getMsRef: async () => ({ meta: {} }) },
-        "./catalog.js": { resolveAssortment: async () => ({ href: "test", type: "variant" }), productNamesByMsIds: async () => new Map(), productCodesByMsIds: async () => new Map() },
+        "./catalog.js": { lookupBarcode: async code=>[{id:code}], resolveAssortment: async () => ({ href: "test", type: "variant" }), productNamesByMsIds: async () => new Map(), productCodesByMsIds: async () => new Map() },
       };
       for (const name of ["taskFlow", "tasks"]) {
         const filename = new URL(`../../../apps/api/src/services/${name}.ts`, import.meta.url);
@@ -313,6 +314,8 @@ test("promise-to-reserve logistics preserves kind, source queue and idempotency"
       assert.equal(task.assigneeRole, sourceName === shared.CENTRAL_WAREHOUSE ? "logist" : "consultant");
       assert.equal(task.store, shared.storeForAcceptQueue(sourceName));
       const second = await services.tasks.createMovement({ ...input, idempotencyKey: `${input.idempotencyKey}-second`, positions: [{ productId: "product-2", quantity: 1 }] }, "Тест");
+      await assert.rejects(() => services.tasks.completeTask(task.id, "Тест"), /отсканируйте/);
+      await services.tasks.scanMovement(task.id, "product", "send-product");
       await services.tasks.completeTask(task.id, "Тест");
       assert.equal(deal.stage, "Товар в пути");
       await services.tasks.createMovement(input, "Тест");
@@ -320,12 +323,16 @@ test("promise-to-reserve logistics preserves kind, source queue and idempotency"
       const acceptance = state.tasks.find((t) => t.kind === "movement_accept");
       assert.equal(acceptance.store, "На Бауманской");
       assert.equal(acceptance.assigneeRole, "consultant");
-      await services.tasks.completeTask(acceptance.id, "Тест");
+      await services.tasks.scanMovement(acceptance.id, "product", "accept-product");
+      await services.tasks.completeTask(acceptance.id, "Тест",{operationId:"one",version:0,quantities:{product:1}});
       assert.equal(deal.stage, "Товар в пути", "first acceptance waits for remaining shipment");
       assert.equal(state.tasks.some((t) => t.kind === "reserve"), false);
+      await assert.rejects(() => services.tasks.completeTask(second.id, "Тест"), /отсканируйте/);
+      await services.tasks.scanMovement(second.id, "product-2", "send-product-2");
       await services.tasks.completeTask(second.id, "Тест");
       const secondAcceptance = state.tasks.find((t) => t.kind === "movement_accept" && t.id !== acceptance.id);
-      await services.tasks.completeTask(secondAcceptance.id, "Тест");
+      await services.tasks.scanMovement(secondAcceptance.id, "product-2", "accept-product-2");
+      await services.tasks.completeTask(secondAcceptance.id, "Тест",{operationId:"two",version:0,quantities:{"product-2":1}});
       assert.equal(deal.stage, "Товар в магазине");
       const reserve = state.tasks.find((t) => t.kind === "reserve");
       assert.ok(reserve, "acceptance creates reserve task");

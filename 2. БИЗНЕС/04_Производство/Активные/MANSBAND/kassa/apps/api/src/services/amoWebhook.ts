@@ -125,12 +125,14 @@ async function applyAmoLeadStatusEventLocked(event: LeadStatusEvent): Promise<{
   skipped?: string;
 }> {
   // События могут прийти повторно и не по порядку: читаем актуальное состояние CRM.
+  if ((await deals.removedAmoIds()).has(event.id)) return { skipped: "removed_test", tasks: false };
   const lead = await amo.getLead(event.id);
   if (!lead?.id) return { skipped: "lead_not_found", tasks: false };
   if (migrationBlocked(lead)) return { skipped: "migration_guard", tasks: false };
   const pipelineAllowed = allowedAmoPipeline(lead.pipeline_id);
   const stage = lead.status_id ? await deals.stageNameByStatusId(lead.status_id, lead.pipeline_id) : null;
   const deal = pipelineAllowed ? await deals.getByAmoLeadId(lead.id) : null;
+  if (deal?.syncStatus === "pending") return { skipped: "checkout_pending", tasks:false };
   const typed = readTypedLead(lead);
   if (deal) assertTypedBinding(typed, deal);
   const decision = planAmoStatus({

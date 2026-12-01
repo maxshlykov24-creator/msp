@@ -24,12 +24,11 @@ function Gate() {
 async function clearStaleClient(): Promise<void> {
   try {
     if ("serviceWorker" in navigator) {
-      const regs = await navigator.serviceWorker.getRegistrations();
-      await Promise.all(regs.map((r) => r.unregister()));
+      await navigator.serviceWorker.register("/sw.js",{updateViaCache:"none"});
     }
     if (typeof caches !== "undefined") {
       const keys = await caches.keys();
-      await Promise.all(keys.map((k) => caches.delete(k)));
+      await Promise.all(keys.filter(k=>k.startsWith("kassa-shell")).map((k) => caches.delete(k)));
     }
   } catch {
     // private mode / нет Cache API
@@ -37,7 +36,7 @@ async function clearStaleClient(): Promise<void> {
 }
 
 async function boot() {
-  await clearStaleClient();
+  void clearStaleClient();
   const root = document.getElementById("root");
   if (!root) return;
   createRoot(root).render(

@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import type { AuthResponse, User, UserRole } from "@kassa/shared";
+import {disableTaskPush,pushOwner} from "../lib/taskPush";
 import { api, ApiError, getToken, setToken, USE_MOCK } from "../api/client";
 
 interface AuthState {
@@ -103,10 +104,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     loading,
     login: async (login, password) => {
       const res = await api.post<AuthResponse>("/auth/login", { login, password });
+      const priorOwner=await pushOwner().catch(()=>"");
+      if(priorOwner && priorOwner!==res.user.id) await disableTaskPush().catch(()=>{});
       setToken(res.token);
       setUser(res.user);
     },
-    logout: () => {
+    logout: async () => {
+      await disableTaskPush().catch(()=>{});
       setToken(null);
       setUser(null);
     },

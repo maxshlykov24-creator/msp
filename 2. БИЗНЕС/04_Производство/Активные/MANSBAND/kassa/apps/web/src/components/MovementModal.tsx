@@ -259,10 +259,7 @@ export function MovementModal({
         addProduct(rows[0]!);
         flash(`Добавлено: ${rows[0]!.name}`);
       } else if (rows.length > 1) {
-        setQ(code);
-        setHits(rows);
-        setSearchOpen(true);
-        setNotice(null);
+        flash("Один штрихкод у нескольких карточек. Сверьте этикетку в МойСклад.");
       } else {
         flash(`Товар со штрихкодом «${code}» не найден в каталоге`);
       }

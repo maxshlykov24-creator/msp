@@ -654,6 +654,39 @@ export async function setBalance(account: string, balanceRub: number, by: string
  * Сертификат блокируется в той же транзакции, что создаёт обязательство возврата.
  * Денег здесь ещё не выдаём; факт выдачи хранит финансовая очередь.
  */
+type FinanceTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+async function refundableLimit(tx: FinanceTransaction, deal: Deal) {
+  const number = deal.number;
+  if(deal.financialSyncRequired || deal.syncStatus === "failed")throw Object.assign(new Error("Сначала завершите сверку и синхронизацию оплаты"),{statusCode:409});
+  const obligations=await tx.select().from(queue).where(eq(queue.dealNumber,number));
+  if(obligations.some(q=>q.kind==="refund"))throw Object.assign(new Error("По заявке уже есть возврат. Нужна сверка"),{statusCode:409});
+  const outgoing=await tx.select().from(ledger).where(and(eq(ledger.dealNumber,number),sql`${ledger.amount}<0`));
+  const cashPaid=deal.payments.filter(p=>paymentKindOf(p.methodId)!=="certificate").reduce((s,p)=>s+Math.round(p.amount*100),0);
+  const incoming=await tx.select().from(ledger).where(and(eq(ledger.dealNumber,number),sql`${ledger.amount}>0 and ${ledger.kind} in ('cash','card','account')`));
+  if(incoming.reduce((s,p)=>s+p.amount,0)!==cashPaid || incoming.some(p=>!p.msPaymentId))throw Object.assign(new Error(`Заявка №${number}: ожидаемый приход ${cashPaid/100} ₽, по журналу ${incoming.reduce((sum,p)=>sum+p.amount,0)/100} ₽. Сверьте входящий документ МойСклад.`),{statusCode:409});
+  const paid=Math.min(Math.round(deal.paid*100),cashPaid);
+  // Сдача/чаевые остаются отдельными обязательствами, их нельзя выдать дважды.
+  const reservedChange=Math.max(0,Math.round((deal.paid-Math.max(0,deal.total))*100));
+  const outgoingTotal=outgoing.reduce((s,p)=>s-p.amount,0);
+  const queueTotal=obligations.filter(q=>["change","tips"].includes(q.kind)).reduce((s,q)=>s+q.amount,0);
+  let limit=paid-Math.max(reservedChange,outgoingTotal,queueTotal);
+  if(![paid,reservedChange,outgoingTotal,queueTotal,limit].every(Number.isSafeInteger))throw Object.assign(new Error("Некорректные суммы исходной оплаты. Нужна сверка"),{statusCode:409});
+  if(deal.kind.startsWith("cert_")){
+    const [cert]=await tx.select().from(certificates).where(eq(certificates.number,deal.certificateNumber??"")).for("update");
+    if(!cert||cert.buyerDealNumber!==number||!["active","expired"].includes(cert.status))throw Object.assign(new Error("Не найден доступный сертификат этой заявки. Нужна сверка"),{statusCode:409});
+    limit=Math.min(limit,cert.balance);
+
+  }
+  return Math.max(0,limit);
+}
+
+export async function cancellationQuote(deal: Deal) {
+  if (!canCancelMoney(deal) || isTestDeal(deal)) return {amount:0,reason:"Возврат по этой заявке недоступен"};
+  try { return {amount:(await db.transaction(tx=>refundableLimit(tx,deal)))/100}; }
+  catch (error) { if ((error as {statusCode?:number}).statusCode!==409) throw error; return {amount:0,reason:(error as Error).message}; }
+}
+
 export async function approveMoneyCancellation(number: number, input: {amount:number; reason:string; destination:string}, actor:AuditActor): Promise<Deal> {
   if (!["admin","rop"].includes(actor.role)) throw Object.assign(new Error("Отмену подтверждает руководитель"),{statusCode:403});
   const {getByNumber}=await import("./deals.js");
@@ -672,28 +705,11 @@ export async function approveMoneyCancellation(number: number, input: {amount:nu
         if(old.amount===input.amount&&old.reason===input.reason.trim()&&old.destination===input.destination.trim())return deal;
         throw Object.assign(new Error("Отмена уже подтверждена. Повторную выплату создавать нельзя"),{statusCode:409});
       }
-      if(deal.financialSyncRequired || deal.syncStatus === "failed")throw Object.assign(new Error("Сначала завершите сверку и синхронизацию оплаты"),{statusCode:409});
-      const obligations=await tx.select().from(queue).where(eq(queue.dealNumber,number));
-      if(obligations.some(q=>q.kind==="refund"))throw Object.assign(new Error("По заявке уже есть возврат. Нужна сверка"),{statusCode:409});
-      const outgoing=await tx.select().from(ledger).where(and(eq(ledger.dealNumber,number),sql`${ledger.amount}<0`));
-      const cashPaid=deal.payments.filter(p=>paymentKindOf(p.methodId)!=="certificate").reduce((s,p)=>s+Math.round(p.amount*100),0);
-      const incoming=await tx.select().from(ledger).where(and(eq(ledger.dealNumber,number),sql`${ledger.amount}>0 and ${ledger.kind} in ('cash','card','account')`));
-      if(incoming.reduce((s,p)=>s+p.amount,0)!==cashPaid || incoming.some(p=>!p.msPaymentId))throw Object.assign(new Error("Поступления не полностью сверены с МойСклад. Сначала нужна сверка оплаты"),{statusCode:409});
-      const paid=Math.min(Math.round(deal.paid*100),cashPaid);
-      // Сдача/чаевые остаются отдельными обязательствами, их нельзя выдать дважды.
-      const reservedChange=Math.max(0,Math.round((deal.paid-Math.max(0,deal.total))*100));
-      const outgoingTotal=outgoing.reduce((s,p)=>s-p.amount,0);
-      const queueTotal=obligations.filter(q=>["change","tips"].includes(q.kind)).reduce((s,q)=>s+q.amount,0);
-      let limit=paid-Math.max(reservedChange,outgoingTotal,queueTotal);
-      if(![paid,reservedChange,outgoingTotal,queueTotal,limit].every(Number.isSafeInteger))throw Object.assign(new Error("Некорректные суммы исходной оплаты. Нужна сверка"),{statusCode:409});
-      if(deal.kind.startsWith("cert_")){
-        const [cert]=await tx.select().from(certificates).where(eq(certificates.number,deal.certificateNumber??"")).for("update");
-        if(!cert||cert.buyerDealNumber!==number||!["active","expired"].includes(cert.status))throw Object.assign(new Error("Не найден доступный сертификат этой заявки. Нужна сверка"),{statusCode:409});
-        limit=Math.min(limit,cert.balance);
-        if(amount>limit)throw Object.assign(new Error(`Доступно к возврату не больше ${Math.max(0,limit)/100} ₽`),{statusCode:409});
-        await tx.update(certificates).set({balance:cert.balance-amount,status:"cancelled"}).where(eq(certificates.number,cert.number));
+      const limit = await refundableLimit(tx,deal);
+      if(amount>limit)throw Object.assign(new Error(`Доступно к возврату не больше ${limit/100} ₽`),{statusCode:409});
+      if(deal.kind.startsWith("cert_")) {
+        await tx.update(certificates).set({balance:sql`${certificates.balance} - ${amount}`,status:"cancelled"}).where(eq(certificates.number,deal.certificateNumber!));
       }
-      if(amount>limit)throw Object.assign(new Error(`Доступно к возврату не больше ${Math.max(0,limit)/100} ₽`),{statusCode:409});
       const approvedAt=new Date().toISOString();
       const [obligation]=await tx.insert(queue).values({kind:"refund",dealNumber:number,client:deal.clientName,amount,destination:input.destination.trim(),metadata:{source:"money_cancellation",reason:input.reason.trim(),approvedBy:actor.name,approvedById:actor.id,approvedAt}}).returning();
       const updated:Deal={...deal,moneyCancellation:{queueId:obligation!.id,amount:amount/100,reason:input.reason.trim(),approvedBy:actor.name,approvedAt,destination:input.destination.trim()},history:[...(deal.history??[]),{at:approvedAt,who:actor.name,action:`Подтверждён возврат денег при отмене: ${amount/100} ₽. ${input.reason.trim()}`} ]};

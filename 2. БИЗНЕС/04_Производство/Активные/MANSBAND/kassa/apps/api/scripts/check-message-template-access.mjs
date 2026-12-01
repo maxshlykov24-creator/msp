@@ -12,7 +12,7 @@ assert((await app.inject({method:'GET',url:'/message-templates'})).statusCode===
 let checks=1;
 for(const role of ['rop','crm','consultant','finance','seller','logist']){
  const token=app.jwt.sign({sub:'test',name:'Тест',role});const headers={authorization:'Bearer '+token};
- assert((await app.inject({method:'GET',url:'/message-templates',headers})).statusCode===200,role+' read');checks++;
+ assert((await app.inject({method:'GET',url:'/message-templates',headers})).statusCode===(role==='logist'?403:200),role+' template access');checks++;
  for(const suffix of ['/draft','/check/test','/publish/test','/test/test','/gift/test','/gift/retry-pdf/1']){
   assert((await app.inject({method:'POST',url:'/message-templates'+suffix,headers,payload:{}})).statusCode===403,role+' mutation');checks++;
  }

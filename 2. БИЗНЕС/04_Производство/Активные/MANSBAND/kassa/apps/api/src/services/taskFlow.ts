@@ -549,7 +549,7 @@ export async function scanOverdueReserves(): Promise<number> {
   let created = 0;
   for (const row of rows) {
     const deal = row.data as Deal;
-    if (isTestDeal(deal)) continue;
+    if (isTestDeal(deal) || deal.moneyCancellation) continue;
     const until = deal.reservedUntil ?? deal.deferredUntil;
     if (!until || until >= today) continue;
 

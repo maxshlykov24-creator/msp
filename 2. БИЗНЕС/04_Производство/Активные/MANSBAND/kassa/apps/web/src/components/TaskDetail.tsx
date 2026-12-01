@@ -5,6 +5,7 @@ import { TASK_QUEUES, taskActionLabel, taskKindLabel, type Product } from "@kass
 import { api, USE_MOCK } from "../api/client";
 import { Button, StageBadge } from "./ui";
 import { assigneeLabel, createdByLabel } from "./CreateTaskForm";
+import { MovementCheck } from "./MovementCheck";
 import { BarcodeScannerModal } from "./BarcodeScanner";
 import { money, shortDate, timeOf } from "../lib/format";
 import { useStore } from "../store";
@@ -332,6 +333,7 @@ export function TaskDetail({
     return () => window.clearTimeout(t);
   }, [requiresScan, task.id]);
 
+  if (!USE_MOCK && isMove && task.status === "pending" && !needsSetup) return <MovementCheck key={task.id} initial={task} onClose={onClose}/>;
   return (
     <div className="space-y-5">
       {scannerOpen && (

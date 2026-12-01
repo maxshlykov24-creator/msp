@@ -104,6 +104,10 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
     if (!ref || !/^\d+$/.test(ref)) return;
     if (await jobState(Number(ref)) === "pending") return reply.code(409).send({message:"Заявка сохранена. Дождитесь окончания проведения перед изменением."});
   });
+  app.get("/deals/:ref/money-cancellation", {preHandler:[app.requireRoles(["admin","rop"])]}, async(req,reply)=>{
+    const deal=await openDeal((req.params as {ref:string}).ref,req.user.role);
+    return deal ? queueService.cancellationQuote(deal) : reply.code(404).send({message:"Заявка не найдена"});
+  });
   app.post("/deals/:ref/money-cancellation",{preHandler:[app.requireRoles(["admin","rop"])]},async(req,reply)=>{
     const parsed=z.object({amount:z.number().positive().finite(),reason:z.string().trim().min(3).max(500),destination:z.string().trim().min(2).max(300)}).strict().safeParse(req.body);
     if(!parsed.success)return reply.code(400).send({message:"Укажите сумму, причину отмены и получателя возврата"});
