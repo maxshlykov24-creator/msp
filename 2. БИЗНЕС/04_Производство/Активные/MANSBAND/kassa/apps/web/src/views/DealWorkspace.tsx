@@ -1,4 +1,4 @@
-import { recalculateDealTotals } from "@kassa/shared";
+import { isDealOverdue, recalculateDealTotals } from "@kassa/shared";
 import { DatePicker } from "../components/DatePicker";
 import { canCancelMoney, holdPaymentError, isPaidHold, amoOtlozhka, AUTOMATIC_HOLD_STAGES, HOLD_DEAL_KINDS, RESERVE_UNTIL_KINDS, isApproxDateStage, isHoldStage, isPartialPayment, defaultPromiseUntil, defaultHoldUntil, holdStageError, reserveUntilForSave, stageDateError } from "@kassa/shared";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -594,6 +594,9 @@ export function DealWorkspace({
         Этап меняется в цветной плашке. Перемещение сохраняет вид заявки.
       </Hint>}
 
+      {live.kind === "rental" && isDealOverdue(live, new Intl.DateTimeFormat("en-CA", {timeZone:"Europe/Moscow"}).format(new Date())) && (
+        <p className="my-2 font-semibold text-red-400">Просрочена аренда{live.rentalTo && " · срок до " + dateRu(live.rentalTo)}</p>
+      )}
       {live.syncStatus === "pending" && <p role="status" className="my-2 text-amber-300">Заявка №{live.number} сохранена в кассе. Идёт синхронизация.</p>}
       {live.syncStatus === "failed" && <div role="alert" className="my-2 text-red-300">
         Заявка №{live.number} сохранена. Ошибка синхронизации: {live.syncError}

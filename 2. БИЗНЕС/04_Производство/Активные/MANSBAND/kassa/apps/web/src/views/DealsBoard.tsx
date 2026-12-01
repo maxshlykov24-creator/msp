@@ -476,6 +476,7 @@ export function DealsBoard({
                   </td>
                   <td className="px-2 py-2.5 align-middle min-w-0">
                     <StageBadge stage={d.stage} className="inline-block align-middle" />
+                    {d.kind === "rental" && isOverdue(d, today) && <div className="mt-1 text-[12px] font-semibold text-red-400">Просрочена аренда</div>}
                   </td>
                   <td className="px-2 py-2.5 align-middle min-w-0">
                     <Badge tone="gray">{FUNNEL_LABEL[d.funnel]}</Badge>
