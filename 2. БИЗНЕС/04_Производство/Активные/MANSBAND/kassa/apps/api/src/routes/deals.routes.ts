@@ -101,8 +101,9 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
   app.addHook("preHandler", async (req,reply) => {
     if (req.method === "GET" || !req.url.startsWith("/api/deals/") || req.url.endsWith("/sync")) return;
     const ref = (req.params as {ref?:string}).ref;
-    if (!ref || !/^\d+$/.test(ref)) return;
-    if (await jobState(Number(ref)) === "pending") return reply.code(409).send({message:"Заявка сохранена. Дождитесь окончания проведения перед изменением."});
+    if (!ref) return;
+    const number = /^\d+$/.test(ref) ? Number(ref) : (await resolveDeal(ref))?.number;
+    if (number && await jobState(number) === "pending") return reply.code(409).send({message:"Заявка сохранена. Дождитесь окончания проведения перед изменением."});
   });
   app.get("/deals/:ref/money-cancellation", {preHandler:[app.requireRoles(["admin","rop"])]}, async(req,reply)=>{
     const deal=await openDeal((req.params as {ref:string}).ref,req.user.role);
@@ -249,6 +250,11 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
     const reserved = await deals.reserveServerDeal({ ...requested, createdAt }, idempotencyKey, background ? {
       saveJob: {actorId:req.user.sub, who:req.user.name, role:req.user.role, photos:photos ?? [], fulfill:fulfillNow}
     } : undefined);
+    if (background && reserved.duplicate) {
+      const owned=await savedByKey(idempotencyKey,req.user.sub);
+      if(!owned) return reply.code(409).send({message:"Ключ сохранения уже занят"});
+      return owned;
+    }
     if (background) return reply.code(202).send(reserved.deal);
     const who = req.user.name;
     // Повтор того же idempotencyKey: заявку не дублируем, но задачи по этапу
@@ -300,6 +306,8 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
     if (!parsed.success) return reply.code(400).send({ message: parsed.error.issues[0]?.message ?? "Некорректные данные" });
     const initial = await openDeal(ref, req.user.role);
     if (!initial) return reply.code(404).send({ message: "Заявка не найдена" });
+    const initialError=completedDealEditError(initial.stage,req.user.role,parsed.data.reason);
+    if(initialError) return reply.code(initialError.status).send({message:initialError.message});
     return withOperationLock(`deal-edit:${initial.id}`, async () => {
       const existing = await openDeal(ref, req.user.role);
       if (!existing) return reply.code(404).send({ message: "Заявка не найдена" });

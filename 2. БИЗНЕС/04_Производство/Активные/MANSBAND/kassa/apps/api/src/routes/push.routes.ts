@@ -9,7 +9,7 @@ export default async function pushRoutes(app:FastifyInstance) {
     const parsed=sub.safeParse(req.body);
     if(!parsed.success) return reply.code(400).send({message:"Этот браузер не предоставил поддерживаемую подписку"});
     const item=parsed.data;
-    await sql`insert into task_push_devices(endpoint,user_id,subscription) values(${item.endpoint},${req.user.sub},${sql.json(item)})
+    await sql`insert into task_push_devices(endpoint,user_id,subscription) values(${item.endpoint},${req.user.sub},${JSON.stringify(item)}::jsonb)
       on conflict(endpoint) do update set user_id=excluded.user_id,subscription=excluded.subscription,
       registered_at=case when task_push_devices.user_id=excluded.user_id then task_push_devices.registered_at else now() end`;
     return {ok:true};

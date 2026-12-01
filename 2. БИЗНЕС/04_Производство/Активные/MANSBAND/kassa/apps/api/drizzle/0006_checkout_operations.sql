@@ -46,3 +46,5 @@ CREATE TABLE IF NOT EXISTS removed_test_deals (
 );
 --> statement-breakpoint
 CREATE INDEX IF NOT EXISTS removed_test_amo ON removed_test_deals(amo_id);
+--> statement-breakpoint
+CREATE TABLE IF NOT EXISTS removed_test_crm (amo_id bigint PRIMARY KEY, removed_at timestamptz NOT NULL DEFAULT now());

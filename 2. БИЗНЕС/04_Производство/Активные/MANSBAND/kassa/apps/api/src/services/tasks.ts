@@ -15,7 +15,7 @@ import {
 } from "@kassa/shared";
 import * as ms from "../clients/ms.js";
 import { getMsRef } from "./bootstrap.js";
-import { lookupBarcode, productCodesByMsIds, productNamesByMsIds, resolveAssortment } from "./catalog.js";
+import { lookupBarcode, refreshReceiptStock, productCodesByMsIds, productNamesByMsIds, resolveAssortment } from "./catalog.js";
 import * as deals from "./deals.js";
 import * as taskFlow from "./taskFlow.js";
 
@@ -263,8 +263,14 @@ export async function createTask(
  * заявки и заводит следующую задачу цепочки.
  */
 export type ReceiptInput = {operationId:string; version:number; quantities:Record<string,number>};
+async function taskOperation<T>(id:string,fn:()=>Promise<T>) {
+  const [row]=await db.select().from(tasks).where(eq(tasks.id,id)).limit(1);
+  const source=(row?.metadata as MovementMeta | undefined)?.sourceTaskId;
+  return withOperationLock("task-operation:"+(row?.kind==="movement_accept" && source ? source : id),fn);
+}
+
 export async function completeTask(id: string, by: string, receipt?: ReceiptInput): Promise<Task | null> {
-  return withOperationLock("task-operation:"+id, () => completeTaskLocked(id,by,receipt));
+  return taskOperation(id, () => completeTaskLocked(id,by,receipt));
 }
 async function completeTaskLocked(id:string,by:string,receipt?:ReceiptInput): Promise<Task | null> {
   const [current] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
@@ -328,7 +334,7 @@ async function completeTaskLocked(id:string,by:string,receipt?:ReceiptInput): Pr
  * Если отправка ещё не принята, задача приёмки снимается.
  */
 export async function reopenTask(id: string, by: string): Promise<Task | null> {
-  return withOperationLock("task-operation:"+id, () => reopenTaskLocked(id,by));
+  return taskOperation(id, () => reopenTaskLocked(id,by));
 }
 async function reopenTaskLocked(id:string,by:string): Promise<Task | null> {
   const [current] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
@@ -467,7 +473,7 @@ function movementPositions(raw: MovementMeta["positions"]): MovementPosition[] {
 }
 
 export async function scanMovement(id:string, raw:string, event:string) {
-  return withOperationLock("task-operation:"+id, async () => {
+  return taskOperation(id, async () => {
     const [row] = await db.select().from(tasks).where(eq(tasks.id,id));
     if (!row || row.status !== "pending" || !["movement","movement_accept"].includes(row.kind)) throw new Error("Перемещение уже изменилось. Обновите задачу");
     const meta = (row.metadata ?? {}) as MovementMeta;
@@ -589,6 +595,7 @@ async function acceptMovement(row: TaskRow, by: string, input?:ReceiptInput): Pr
   if (!source || !target || !org) throw new Error("Не найдены организация или склады МойСклад");
 
   if (input && meta.receipts?.[input.operationId]) return toTask(row);
+  if (meta.activeReceipt && input && meta.activeReceipt.operationId!==input.operationId) throw new Error("Предыдущая приёмка уже отправлена. Обновите задачу для сверки");
   const batch = meta.activeReceipt ?? input;
   if (!batch) throw new Error("Откройте приёмку в обновлённой кассе и подтвердите фактическое количество");
   if (batch.version !== (meta.receiptVersion ?? 0)) throw new Error("Другая приёмка уже проведена. Обновите задачу");
@@ -622,6 +629,7 @@ async function acceptMovement(row: TaskRow, by: string, input?:ReceiptInput): Pr
     positions,
     description: `Касса MANSBAND · принял ${by}${row.dealNumber ? ` · заявка #${row.dealNumber}` : ""}`,
   }))).result;
+  await refreshReceiptStock(Object.keys(batch.quantities),[meta.fromStoreMsId,meta.toStoreMsId]);
   const done = movePositions.every(p=>received[p.productId] === p.quantity);
   const receiptMeta:MovementMeta = {...meta,received,scans:{},scanEvents:{},receiptVersion:batch.version+1,
     receipts:{...meta.receipts,[batch.operationId]:movement.id}, msMovementId:movement.id};
@@ -653,6 +661,35 @@ async function acceptMovement(row: TaskRow, by: string, input?:ReceiptInput): Pr
     }
   }
   return toTask(updated ?? row);
+}
+
+export async function closeMovementLoss(id:string,lossId:string,by:string) {
+  return taskOperation(id,()=>withOperationLock("movement-loss:"+lossId,async()=>{
+    const [row]=await db.select().from(tasks).where(eq(tasks.id,id));
+    const meta=(row?.metadata??{}) as MovementMeta;
+    if(row?.kind==="movement_accept" && meta.lossId===lossId) return toTask(row);
+    if(!row || row.kind!=="movement_accept" || row.status!=="pending" || !meta.discrepancy || meta.activeReceipt)
+      throw new Error("Нет открытого расхождения для сверки");
+    const [used]=await db.select({id:tasks.id}).from(tasks).where(sql`${tasks.metadata}->>'lossId'=${lossId}`).limit(1);
+    if(used) throw new Error("Это списание уже учтено");
+    const {doc,positions}=await ms.readMovementLoss(lossId);
+    const org=await getMsRef("organization","default");
+    if(!doc.applicable || !org || doc.organization?.meta.href!==org.meta.href ||
+      doc.store?.meta.href.split("/").pop()!==meta.fromStoreMsId ||
+      Date.parse(doc.moment.replace(" ","T")+"+03:00")<row.createdAt.getTime()-1000)
+      throw new Error("Проверьте проведение, дату, организацию и склад списания");
+    const remaining=new Map(movementPositions(meta.positions).map(p=>[p.productId,p.quantity-(meta.received?.[p.productId]??0)]));
+    for(const p of positions) {
+      const product=p.assortment.meta.href.split("/").pop()!;
+      if(!remaining.has(product) || !(p.quantity>0)) throw new Error("Состав списания не соответствует расхождению");
+      remaining.set(product,remaining.get(product)!-p.quantity);
+    }
+    if([...remaining.values()].some(n=>n!==0))throw new Error("Количество списания не соответствует остатку расхождения");
+    await refreshReceiptStock([...remaining.keys()],[meta.fromStoreMsId!]);
+    const updatedMeta:MovementMeta={...meta,lossId,lossConfirmedBy:by};delete updatedMeta.discrepancy;
+    const [done]=await db.update(tasks).set({status:"done",metadata:updatedMeta,completedAt:new Date(),completedBy:by}).where(eq(tasks.id,id)).returning();
+    return toTask(done!);
+  }));
 }
 
 async function setItemState(
@@ -752,7 +789,9 @@ export async function createMovement(input: {
     const authorRoleFromMeta =
       typeof input.metadata?.authorRole === "string" ? input.metadata.authorRole : undefined;
     const movementMeta = {
-      ...input.metadata,
+      createdByUserId: input.metadata?.createdByUserId,
+      dueDate: input.metadata?.dueDate,
+      assigneeName: input.metadata?.assigneeName,
       positions: positionsWithNames,
       fromStoreMsId: input.fromStoreMsId,
       toStoreMsId: input.toStoreMsId,

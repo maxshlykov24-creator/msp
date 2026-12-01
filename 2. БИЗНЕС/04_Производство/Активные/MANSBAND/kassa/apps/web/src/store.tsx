@@ -2,7 +2,7 @@ import { createContext, useContext, useEffect, useMemo, useState, type ReactNode
 import { mansbandPayoutAmount } from "@kassa/shared";
 import type { Certificate, Deal, QueueItem, SaryPayout, Store } from "./data/types";
 import { CERTIFICATES, DEALS, QUEUE, SARY } from "./data/mock";
-import { api, USE_MOCK } from "./api/client";
+import { api, ApiError, USE_MOCK } from "./api/client";
 import { useAuth } from "./auth/AuthContext";
 import { connectWs } from "./api/ws";
 import type { PhotoUploadItem } from "./lib/photo";
@@ -65,6 +65,28 @@ function isDealFormOpen(): boolean {
 
 export function StoreProvider({ children }: { children: ReactNode }) {
   const { user } = useAuth();
+  const [restoredNumber,setRestoredNumber] = useState<number>();
+  const pendingPrefix = user ? "kassa:checkout:"+user.id+":" : "";
+  useEffect(()=>{
+    if (!pendingPrefix || USE_MOCK) return;
+    let active=true;
+    async function recover() {
+      for (const slot of Object.keys(sessionStorage).filter(key=>key.startsWith(pendingPrefix))) {
+        const key=sessionStorage.getItem(slot);
+        if (!key) continue;
+        try {
+          const saved=await api.get<Deal>("/deals/saved/"+encodeURIComponent(key));
+          if (!active || sessionStorage.getItem(slot)!==key) continue;
+          setDeals(prev=>[saved,...prev.filter(row=>row.number!==saved.number && row.id!==saved.id)]);
+          setRestoredNumber(saved.number);
+          sessionStorage.removeItem(slot);
+        } catch { /* Обрыв мог произойти до записи. Следующая попытка сохранит тот же ключ. */ }
+      }
+    }
+    void recover();
+    window.addEventListener("online",recover);
+    return ()=>{active=false;window.removeEventListener("online",recover);};
+  },[pendingPrefix]);
   const isLogist = user?.role === "logist";
   const [deals, setDeals] = useState<Deal[]>(USE_MOCK ? DEALS : []);
   const [dealsLoading, setDealsLoading] = useState(!USE_MOCK);
@@ -281,8 +303,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           }
         }
         if (USE_MOCK) return d;
+        const {id,number:_number,createdAt:_createdAt,idempotencyKey:_prior,...fields}=d;
+        const fingerprint = await crypto.subtle.digest("SHA-256",new TextEncoder().encode(JSON.stringify([fields,photos??[]])));
+        const slot = pendingPrefix+Array.from(new Uint8Array(fingerprint), byte=>byte.toString(16).padStart(2,"0")).join("");
+        const key = sessionStorage.getItem(slot) ?? id;
+        sessionStorage.setItem(slot,key);
         try {
-          const saved = await api.post<Deal>("/deals?background=1", photos?.length ? { ...d, photos } : d);
+          const saved = await api.post<Deal>("/deals?background=1", {...d,id:key,idempotencyKey:key,photos});
+          sessionStorage.removeItem(slot);
           setDeals((prev) => prev.map((x) => (x.id === d.id ? saved : x)));
           // После продажи/оплаты сертификатом — обновить реестр балансов
           const touchedCert =
@@ -295,7 +323,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
 
           return saved;
         } catch (err) {
-          // Не оставляем в доске заявку, которую сервер мог отклонить.
+          if (!(err instanceof ApiError) || err.status>=500 || [408,409].includes(err.status)) {
+            const saved=await api.get<Deal>("/deals/saved/"+encodeURIComponent(key)).catch(()=>null);
+            if(saved) {
+              setDeals(prev=>[saved,...prev.filter(row=>row.id!==d.id && row.number!==saved.number)]);
+              sessionStorage.removeItem(slot);
+              return saved;
+            }
+          } else sessionStorage.removeItem(slot);
+          // Неподтверждённый локальный номер не показываем как принятый.
           setDeals((prev) => prev.filter((x) => x.id !== d.id));
           void api.get<Deal[]>("/deals").then(setDeals).catch(() => {});
           throw err;
@@ -557,10 +593,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         );
       },
     }),
-    [deals, dealsLoading, certificates, queue, sary, activeStore, activeConsultant]
+    [deals, dealsLoading, certificates, queue, sary, activeStore, activeConsultant, pendingPrefix]
   );
 
-  return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
+  return <Ctx.Provider value={value}>{restoredNumber && <div role="status" className="p-3 text-center">Заявка №{restoredNumber} сохранена в кассе. <button onClick={()=>setRestoredNumber(undefined)}>Закрыть</button></div>}{children}</Ctx.Provider>;
 }
 
 export function useStore(): StoreState {

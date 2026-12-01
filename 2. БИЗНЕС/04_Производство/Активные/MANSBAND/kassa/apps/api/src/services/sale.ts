@@ -763,7 +763,19 @@ async function buildMsPositions(
 async function fulfillMoysklad(deal: Deal, photos: PhotoInput[], who: string): Promise<void> {
   const { org, agent, warehouse } = await resolveMsParty(deal);
 
-  const { positions } = await buildMsPositions(dealItemsToPositions(deal));
+  const { positions,stockDeltas } = await buildMsPositions(dealItemsToPositions(deal));
+  if(!deal.msDemandId) {
+    const warehouseId=extractIdFromHref(warehouse.meta.href);
+    const transit=await catalog.transitQuantities(stockDeltas.map(line=>line.productMsId));
+    const needed=new Map<string,number>();
+    for(const item of stockDeltas) needed.set(item.productMsId,(needed.get(item.productMsId)??0)+item.qty);
+    for(const [id,qty] of needed) {
+      if(!(transit.get(id+":"+warehouseId)??0)) continue;
+      const report=await catalog.getProductStockByWarehouses(id);
+      const available=report.warehouses.find(line=>line.warehouseMsId===warehouseId)?.available??0;
+      if(qty>available) throw new Error("Часть товара уже в пути. Проверьте доступное количество на складе отправителя");
+    }
+  }
   const fees = [["Ателье", deal.atelierAmount ?? 0], ["Доставка", deal.deliveryAmount ?? 0]] as const;
   let feeBudget = Math.min(Math.max(0, toKopecks(deal.total)), toKopecks((deal.atelierAmount ?? 0) + (deal.deliveryAmount ?? 0)));
   for (const [name, amount] of fees) {

@@ -356,6 +356,13 @@ export async function createCashOut(input: {
   });
 }
 
+export async function readMovementLoss(id:string) {
+  const doc=await http.get<MsRow & {applicable:boolean;moment:string;store:{meta:MsMeta};organization:{meta:MsMeta}}>("/entity/loss/"+id);
+  const positions=await http.get<MsList<{assortment:{meta:MsMeta};quantity:number}>>("/entity/loss/"+id+"/positions?limit=1000");
+  if(positions.rows.length!==positions.meta.size) throw new Error("Списание содержит дополнительные позиции");
+  return {doc,positions:positions.rows};
+}
+
 export async function moveByExternalCode(code: string): Promise<MsRow | null> {
   const found = await http.get<MsList<MsRow>>(`/entity/move?filter=${encodeURIComponent("externalCode="+code)}&limit=2`);
   if (found.rows.length > 1) throw new Error("Найдено несколько документов приёмки. Нужна сверка.");

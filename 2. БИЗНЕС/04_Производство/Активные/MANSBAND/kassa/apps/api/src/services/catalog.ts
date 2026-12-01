@@ -1,5 +1,5 @@
 import { and, or, ilike, eq, inArray, asc, sql, type SQL } from "drizzle-orm";
-import { db } from "../db/index.js";
+import { db, sql as pg } from "../db/index.js";
 import { products, stock, msRefs, productFolders } from "../db/schema.js";
 import {
   CDEK_LOCATION,
@@ -82,6 +82,35 @@ function cdekLine(qty: number): NonNullable<Product["warehouses"]>[number] {
   };
 }
 
+export async function transitQuantities(ids: string[]) {
+  if (!ids.length) return new Map<string,number>();
+  const rows=await pg<{product:string; warehouse:string; units:number}[]>`
+    select planned.product, planned.warehouse, sum(greatest(0, planned.qty - planned.received))::int units from (
+      select t.id, t.metadata->>'fromStoreMsId' warehouse, p->>'productId' product,
+        sum((p->>'quantity')::numeric) qty, coalesce((t.metadata->'received'->>(p->>'productId'))::numeric,0) received
+      from tasks t cross join lateral jsonb_array_elements(case when jsonb_typeof(t.metadata->'positions')='array'
+        then t.metadata->'positions' else '[]'::jsonb end) p
+      where t.kind='movement_accept' and t.status='pending' and p->>'productId' in ${pg(ids)}
+      group by t.id, p->>'productId'
+    ) planned group by planned.product,planned.warehouse`;
+  return new Map(rows.map(r=>[r.product+":"+r.warehouse,Number(r.units)]));
+}
+
+export async function refreshReceiptStock(ids:string[], warehouses:string[]) {
+  for(const id of ids) {
+    const item=await resolveAssortment(id);
+    if(!item) throw new Error("Позиция приёмки отсутствует в каталоге");
+    const rows=await ms.getStockForProduct(id,item.type==="variant"?"variant":"product");
+    for(const row of rows) for(const entry of row.stockByStore??[]) {
+      const warehouse=extractIdFromHref(entry.meta.href);
+      if(!warehouse || !warehouses.includes(warehouse)) continue;
+      const quantity=String((entry.stock??0)-(entry.reserve??0));
+      await db.insert(stock).values({productMsId:id,warehouseMsId:warehouse,warehouseName:entry.name,quantity})
+        .onConflictDoUpdate({target:[stock.productMsId,stock.warehouseMsId],set:{quantity,updatedAt:new Date()}});
+    }
+  }
+}
+
 async function attachStock(rows: ProductRow[], storeName?: string): Promise<Product[]> {
   if (rows.length === 0) return [];
   const preferredWarehouse = storeName
@@ -89,11 +118,11 @@ async function attachStock(rows: ProductRow[], storeName?: string): Promise<Prod
     : undefined;
 
   const msIds = rows.map((r) => r.msId);
-  const stockRows = await db.select().from(stock).where(inArray(stock.productMsId, msIds));
+  const [stockRows,transit] = await Promise.all([db.select().from(stock).where(inArray(stock.productMsId, msIds)),transitQuantities(msIds)]);
   const warehousesByProduct = new Map<string, Product["warehouses"]>();
   const stockByProduct = new Map<string, number>();
   for (const s of stockRows) {
-    const qty = Number(s.quantity) || 0;
+    const qty = (Number(s.quantity)||0)-(transit.get(s.productMsId+":"+s.warehouseMsId)??0);
     const line = {
       warehouseMsId: s.warehouseMsId,
       name: s.warehouseName || s.warehouseMsId,
@@ -424,6 +453,11 @@ export async function getProductStockByWarehouses(
     }
   }
 
+  const transit=await transitQuantities([productMsId]);
+  for(const line of byId.values()) {
+    const traveling=transit.get(productMsId+":"+line.warehouseMsId)??0;
+    line.available-=traveling;
+  }
   const warehouses = sortWarehousesByDisplayOrder([...byId.values()]);
   // СДЭК — не склад МойСклад. Строка всегда видна, даже при нуле:
   // «В пути» это свои перемещения, СДЭК — доставка клиенту по открытым заявкам.

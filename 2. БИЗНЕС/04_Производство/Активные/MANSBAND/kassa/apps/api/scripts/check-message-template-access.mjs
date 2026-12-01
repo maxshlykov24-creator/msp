@@ -74,7 +74,7 @@ await hooks.close();console.log(JSON.stringify({checks,result:'passed',scope:'in
 
 const {default:dealRoutes}=await import(new URL('../src/routes/deals.routes.ts',import.meta.url));
 const closedApi=Fastify();await closedApi.register(auth);
-await closedApi.register(dealRoutes,{resolveDeal:async()=>({id:'fixture-closed',number:9001,stage:'Успех',kind:'company',total:100,paid:100,items:[],payments:[],clientName:'Тест',clientPhone:'',store:'На Бауманской',consultant:'Тест'})});
+await closedApi.register(dealRoutes,{resolveDeal:async()=>({id:'fixture-closed',number:9001,stage:'Успех',kind:'company',total:100,paid:100,items:[],payments:[],clientName:'Клиент',clientPhone:'',store:'На Бауманской',consultant:'Тест'})});
 const mutations=[['',{comment:'правка'}],['/stage',{stage:'Провал',reason:'тест'}],['/kind',{kind:'promise',reason:'тест'}],['/handover',{issued:true,reason:'тест'}],['/company',{invoiceNo:'TEST',reason:'тест'}]];
 for(const role of ['consultant','logist','crm','seller','finance']) {
  const headers={authorization:'Bearer '+closedApi.jwt.sign({sub:'test',name:'Максим',role})};

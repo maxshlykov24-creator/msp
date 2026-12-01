@@ -32,6 +32,7 @@ export default async function tasksRoutes(app: FastifyInstance) {
   app.post("/tasks", { preHandler: [app.authenticate] }, async (req, reply) => {
     const parsed = taskSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ message: parsed.error.issues[0]?.message });
+    if(parsed.data.kind==="movement_accept") return reply.code(400).send({message:"Приёмка создаётся подтверждённой отправкой"});
     const dueDate = parsed.data.metadata?.dueDate;
     if (typeof dueDate !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) {
       return reply.code(400).send({ message: "Укажите срок" });
@@ -44,7 +45,7 @@ export default async function tasksRoutes(app: FastifyInstance) {
       {
         ...parsed.data,
         metadata: {
-          ...(parsed.data.metadata ?? {}),
+          ...(parsed.data.kind==="movement" ? {needsSetup:true, dueDate, assigneeName:parsed.data.metadata?.assigneeName} : parsed.data.metadata ?? {}),
           createdByUserId: req.user.sub,
         },
       },
@@ -137,6 +138,13 @@ export default async function tasksRoutes(app: FastifyInstance) {
     catch(e){return reply.code(409).send({message:(e as Error).message});}
   });
 
+  app.post("/tasks/:id/loss",{preHandler:[app.requireRoles(["admin","rop"])]},async(req,reply)=>{
+    const parsed=z.object({document:z.string().uuid()}).safeParse(req.body);
+    if(!parsed.success) return reply.code(400).send({message:"Укажите ID проведённого списания МойСклад"});
+    try {
+      return await taskService.closeMovementLoss((req.params as {id:string}).id,parsed.data.document,req.user.name);
+    } catch (e) {return reply.code(409).send({message:(e as Error).message});}
+  });
   app.patch("/tasks/:id/complete", { preHandler: [app.authenticate] }, async (req, reply) => {
     const { id } = req.params as { id: string };
     const current = await taskService.getTask(id);

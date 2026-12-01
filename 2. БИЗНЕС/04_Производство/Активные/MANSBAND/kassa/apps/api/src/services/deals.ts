@@ -77,6 +77,10 @@ export async function listLocal(): Promise<Deal[]> {
 export async function testDealKeys(): Promise<{ numbers: Set<number>; amoIds: Set<number> }> {
   const numbers = new Set<number>();
   const amoIds = new Set<number>();
+  for (const row of await pg`select number,amo_id from removed_test_deals`) {
+    numbers.add(row.number);
+    if(row.amo_id) amoIds.add(Number(row.amo_id));
+  }
   for (const deal of await listLocal()) {
     if (!isTestDeal(deal)) continue;
     numbers.add(deal.number);
@@ -125,6 +129,7 @@ export async function bindAmoLead(
       .from(dealsTable).where(sql`${dealsTable.amoLeadId} is not null`);
     const claimed = new Set(rows.filter(row => row.number !== deal.number &&
       (row.data as Deal).id !== `amo-${row.leadId}`).map(row => row.leadId!));
+    for (const removed of await tx.execute(sql`select amo_id from removed_test_deals where amo_id is not null union select amo_id from removed_test_crm`)) claimed.add(Number(removed.amo_id));
     const leadId = await choose(claimed);
     if (leadId) await tx.update(dealsTable).set({
       amoLeadId: leadId,
@@ -350,7 +355,7 @@ export async function reserveServerDeal(
     if (existing[0]) return { deal: existing[0].data as Deal, duplicate: true };
 
     const removed = await tx.execute(sql`select 1 from removed_test_deals where operation_key = ${idempotencyKey}
-      or amo_id = ${requested.amoLeadId ?? null} limit 1`);
+      or amo_id = ${requested.amoLeadId ?? null} union all select 1 from removed_test_crm where amo_id=${requested.amoLeadId ?? null} limit 1`);
     if (removed.length) throw Object.assign(new Error("Тестовая заявка удалена"), {statusCode:410});
     const [seq] = await tx.execute(sql`select greatest(nextval('kassa_deal_number_seq'),
       coalesce((select max(number) from deals),0)::bigint+1) as number`);
@@ -420,7 +425,7 @@ async function updateDealFieldsLocked(
   // The first queue release accepts descriptive edits only. Financial and workflow
   // mutations must finish through their existing synchronous handlers.
   const descriptive = new Set(["consultant", "purpose", "channel", "comment", "referredBy", "callManager"]);
-  const queueEdit = getEnv().AMOCRM_ASYNC_EDITS === "true" && Object.keys(fields).every(key => descriptive.has(key)) &&
+  const queueEdit = getEnv().AMOCRM_ASYNC_EDITS === "true" && Object.entries(fields).every(([key,value]) => descriptive.has(key) || JSON.stringify((deal as unknown as Record<string,unknown>)[key])===JSON.stringify(value)) &&
     !["Успех", "Сертификат оплачен", "Аренда оплачена"].includes(nextStage) && !deal.financialSyncRequired;
   if (!queueEdit && deal.amoEditOutbox) throw Object.assign(new Error("Дождитесь синхронизации предыдущей правки"), {statusCode:409});
   const updated: Deal = {
@@ -1193,7 +1198,8 @@ export async function listAmoBoardDeals(): Promise<Deal[]> {
   for (const deal of listAmoClosedSnapshot()) {
     if (deal.amoLeadId) byId.set(deal.amoLeadId, deal);
   }
-  return [...byId.values()];
+  const removed = await removedAmoIds();
+  return [...byId.values()].filter(row=>!removed.has(row.amoLeadId!));
 }
 
 /** Прогрев открытых в фоне (старт + таймер 35с). */
@@ -1215,7 +1221,7 @@ export function prewarmAmoClosed(): void {
 }
 
 export async function removedAmoIds(): Promise<Set<number>> {
-  const rows = await pg`select distinct amo_id from removed_test_deals where amo_id is not null`;
+  const rows = await pg`select amo_id from removed_test_deals where amo_id is not null union select amo_id from removed_test_crm`;
   return new Set(rows.map(row => Number(row.amo_id)));
 }
 

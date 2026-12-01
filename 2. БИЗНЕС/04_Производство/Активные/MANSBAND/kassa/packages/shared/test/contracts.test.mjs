@@ -275,7 +275,7 @@ test("promise-to-reserve logistics preserves kind, source queue and idempotency"
         "../lib/idempotency.js": {withOperationLock: async (_key,fn)=>fn(), withIdempotency: async (_key,_scope,fn)=>({result:await fn()})},
         "../clients/ms.js": { moveByExternalCode: async () => null, createMove: async () => { moves++; return { id: "test-move" }; } },
         "./bootstrap.js": { getMsRef: async () => ({ meta: {} }) },
-        "./catalog.js": { lookupBarcode: async code=>[{id:code}], resolveAssortment: async () => ({ href: "test", type: "variant" }), productNamesByMsIds: async () => new Map(), productCodesByMsIds: async () => new Map() },
+        "./catalog.js": { lookupBarcode: async code=>[{id:code}], refreshReceiptStock:async()=>{}, resolveAssortment: async () => ({ href: "test", type: "variant" }), productNamesByMsIds: async () => new Map(), productCodesByMsIds: async () => new Map() },
       };
       for (const name of ["taskFlow", "tasks"]) {
         const filename = new URL(`../../../apps/api/src/services/${name}.ts`, import.meta.url);
