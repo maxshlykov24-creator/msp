@@ -597,6 +597,33 @@ def ledger_fixture(qty=4, same_day=False):
             'documents':[{'id':'IN','kind':'supply','name':'IN','moment':'2026-09-10T10:00:00','party':'A','store':'S','positions':[{'id':'I1','product':'P','qty':10}]},
                          {'id':'OUT','kind':'demand','name':'OUT','moment':'2026-09-%sT12:00:00'%('10' if same_day else '12'),'party':'B','store':'S','positions':[{'id':'O1','product':'P','qty':qty}]}],
             'stock':{'P':10-qty}}
+# Поздно оформленная приёмка закрывает только точно подтверждённый расход.
+late = ledger_fixture(qty=10)
+incoming, outgoing = late['documents']
+incoming.update(posted=True, moment='2026-09-15T10:00:00')
+outgoing.update(posted=True, party='A')
+try:
+    accept.build_plan(late, [])
+except accept.ReceiptShortage:
+    pass
+else:
+    raise AssertionError('будущая приёмка автоматически закрыла расход')
+late['matched_late_postings'] = [dict(party='A', store='S', product='P',
+    receipt=dict(id='IN', moment=incoming['moment'], position='I1', qty=10),
+    demand=dict(id='OUT', moment=outgoing['moment'], position='O1', qty=10))]
+matched = accept.build_plan(late, [])
+received = matched['lots']['ms:supply:IN:I1']
+assert received['accepted_at'] == incoming['moment'] and received['qty_left'] == 0
+assert [(m['kind'], m['qty'], m['created_at']) for m in matched['moves'].values()
+        if m['lot_key'] == received['source_key']] == [('ship', 10, outgoing['moment'])]
+incoming['positions'][0]['qty'] = 11
+try:
+    accept.build_plan(late, [])
+except ValueError as exc:
+    assert 'позиция' in str(exc)
+else:
+    raise AssertionError('подмена количества в приёмке осталась незамеченной')
+
 snap=ledger_fixture();groups=[['A','B']];plan=accept.build_plan(snap,groups)
 accept.apply_plan(snap,plan,groups)
 receipt=next(x for x in db.list_lots() if x['ledger_kind']=='receipt');assembly=next(x for x in db.list_lots() if x['ledger_kind']=='assembly')
