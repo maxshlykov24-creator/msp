@@ -1676,7 +1676,6 @@ html.theme-light .analytics-workspace-mailings {
 .analytics-menu .analytics-cash:hover { border-color: var(--analytics-muted); }
 .analytics-pane { display: flex; flex: 1 1 0%; flex-direction: column; min-height: 0; }
 .analytics-pane[hidden] { display: none; }
-.analytics-date { display: flex; justify-content: flex-end; padding-bottom: 8px; }
 .analytics-workspace .mail-layout { max-width: none; }
 
 @media (max-width: 640px) {

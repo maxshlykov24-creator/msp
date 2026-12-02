@@ -14,6 +14,10 @@ type Props = {
   required?: boolean;
   id?: string;
   "aria-label"?: string;
+  external?: {
+    rect: () => Pick<DOMRect, "left" | "top" | "bottom"> | undefined;
+    onDismiss: (restoreFocus: boolean) => void;
+  };
 };
 const months = Array.from({ length: 12 }, (_, i) => new Date(2024, i, 1).toLocaleDateString("ru-RU", { month: "long" }));
 const weekdays = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
@@ -36,11 +40,12 @@ function shiftMonth(date: Date, delta: number) {
 }
 
 /** Дата остаётся YYYY-MM-DD; календарь не зависит от часового пояса браузера. */
-export function DatePicker({ value, onChange, className = "input", disabled, readOnly, min, max, required, id, "aria-label": ariaLabel }: Props) {
+export function DatePicker({ value, onChange, className = "input", disabled, readOnly, min, max, required, id, external, "aria-label": ariaLabel }: Props) {
   const uid = useId();
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
+  const visible = Boolean(external) || open;
   const [cursor, setCursor] = useState(() => parse(value) ?? new Date());
   const [box, setBox] = useState({ top: 0, left: 0, width: 320, maxHeight: 480 });
   const selected = parse(value);
@@ -54,9 +59,10 @@ export function DatePicker({ value, onChange, className = "input", disabled, rea
     if (max && iso(date) > max) return parse(max) ?? date;
     return date;
   }
-  function close() {
+  function close(restoreFocus = true) {
+    if (external) { external.onDismiss(restoreFocus); return; }
     setOpen(false);
-    trigger.current?.focus({ preventScroll: true });
+    if (restoreFocus) trigger.current?.focus({ preventScroll: true });
   }
   function pick(date: Date) {
     if (!allowed(date)) return;
@@ -75,11 +81,11 @@ export function DatePicker({ value, onChange, className = "input", disabled, rea
     setOpen(true);
   }
   useLayoutEffect(() => {
-    if (!open) return;
+    if (!visible) return;
     function place(event?: Event) {
-      if (!trigger.current || !panel.current) return;
+      const rect = external ? external.rect() : trigger.current?.getBoundingClientRect();
+      if (!rect || !panel.current) return;
       if (event?.target instanceof Node && panel.current.contains(event.target)) return;
-      const rect = trigger.current.getBoundingClientRect();
       const view = popoverViewport();
       const width = Math.min(328, view.right - view.left);
       const maxHeight = Math.max(0, Math.min(480, view.bottom - view.top));
@@ -107,23 +113,24 @@ export function DatePicker({ value, onChange, className = "input", disabled, rea
       window.visualViewport?.removeEventListener("resize", place);
       window.visualViewport?.removeEventListener("scroll", place);
     };
-  }, [open]);
+  }, [visible, external]);
   useEffect(() => {
-    if (!open) return;
+    if (!visible) return;
     const handle = requestAnimationFrame(() => panel.current?.querySelector<HTMLButtonElement>(`[data-date="${iso(cursor)}"]`)?.focus({ preventScroll: true }));
     return () => cancelAnimationFrame(handle);
-  }, [open, cursor]);
+  }, [visible, cursor]);
   useEffect(() => {
-    if (!open) return;
+    if (!visible) return;
     function outside(event: PointerEvent) {
       const node = event.target as HTMLElement;
       // Списки месяца и года рендерятся порталом общего Select.
       if (panel.current?.contains(node) || trigger.current?.contains(node) || node.closest(".kassa-select-menu")) return;
-      setOpen(false);
+      if (external) external.onDismiss(false);
+      else setOpen(false);
     }
     document.addEventListener("pointerdown", outside);
     return () => document.removeEventListener("pointerdown", outside);
-  }, [open]);
+  }, [visible, external]);
 
   function onKey(event: KeyboardEvent) {
     if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); close(); return; }
@@ -147,7 +154,7 @@ export function DatePicker({ value, onChange, className = "input", disabled, rea
 
   return (
     <div className="date-picker">
-      <button ref={trigger} type="button" id={id} disabled={disabled} aria-readonly={readOnly || undefined}
+      {!external && <><button ref={trigger} type="button" id={id} disabled={disabled} aria-readonly={readOnly || undefined}
         aria-label={ariaLabel} aria-describedby={`${uid}-value`} aria-haspopup="dialog" aria-expanded={open} aria-controls={open ? `${uid}-calendar` : undefined}
         className={`${className} date-picker-trigger${open ? " kassa-select-trigger-open" : ""}`}
         onClick={() => open ? close() : show()}
@@ -163,8 +170,8 @@ export function DatePicker({ value, onChange, className = "input", disabled, rea
         <span className={selected ? "" : "date-picker-placeholder"}>{selected ? selected.toLocaleDateString("ru-RU") : "Выбрать дату"}</span>
         <CalendarDays size={17} aria-hidden="true" />
       </button>
-      <span id={`${uid}-value`} className="sr-only">{selected ? `Выбрана дата: ${selected.toLocaleDateString("ru-RU")}` : "Дата не выбрана"}</span>
-      {open && createPortal(
+      <span id={`${uid}-value`} className="sr-only">{selected ? `Выбрана дата: ${selected.toLocaleDateString("ru-RU")}` : "Дата не выбрана"}</span></>}
+      {visible && createPortal(
         <div ref={panel} id={`${uid}-calendar`} className="date-picker-panel" role="dialog" aria-label="Выбор даты"
           style={{ position: "fixed", ...box, zIndex: 119 }} onKeyDown={onKey}>
           <div className="date-picker-header">
@@ -202,7 +209,7 @@ export function DatePicker({ value, onChange, className = "input", disabled, rea
             {[{ label: "Сегодня", date: new Date() }, { label: "Завтра", date: shift(new Date(), 1) }, { label: "+7 дней", date: shift(new Date(), 7) }].map(({ label, date }) => <button type="button" key={label} disabled={!allowed(date)} onClick={() => pick(date)}>{label}</button>)}
           </div>
           <div className="date-picker-footer">
-            <button type="button" onClick={close}>Закрыть</button>
+            <button type="button" onClick={() => close()}>Закрыть</button>
           </div>
         </div>, document.body)}
     </div>

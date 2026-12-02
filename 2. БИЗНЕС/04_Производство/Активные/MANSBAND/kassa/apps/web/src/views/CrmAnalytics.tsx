@@ -4,32 +4,83 @@ import { DatePicker } from "../components/DatePicker";
 import { api, ApiError } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
 
-type ReportDate = { value: string; min?: string; max?: string };
+type DateField = "from" | "to" | "anchor";
+type ReportDate = { field: DateField; value: string; min?: string; max?: string; left: number; top: number; bottom: number };
+const validDay = (day: unknown): day is string => typeof day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(day);
+const dateField = (field: unknown): field is DateField => field === "from" || field === "to" || field === "anchor";
 
 function connectReportCalendar(html: string): string {
-  // Календарь кассы живёт снаружи sandbox. В обеих версиях отчёта #anchor
-  // передаёт дату штатному обработчику change внутри отчёта.
-  return html.replace(/<\/body>/i, `<script>
+  return html.replace(/<\/body>/i, String.raw`<script>
     (() => {
-      let last;
-      const anchor = () => document.querySelector("input#anchor[type=date]");
-      const sync = () => {
-        const input = anchor();
-        if (input) input.hidden = true;
-        const date = input ? { value: input.value, min: input.min, max: input.max } : null;
-        const key = JSON.stringify(date);
-        if (key === last) return;
-        last = key;
-        parent.postMessage({ type: "kassa-report-date", date }, "*");
-      };
-      addEventListener("message", (event) => {
-        const value = event.data?.value;
-        const input = anchor();
-        if (event.source !== parent || event.data?.type !== "kassa-report-set-date" || !input ||
-            typeof value !== "string" || !/^\\d{4}-\\d{2}-\\d{2}$/.test(value)) return;
-        input.value = value;
-        if (input.checkValidity()) input.dispatchEvent(new Event("change", { bubbles: true }));
+      const selector = "input#anchor[type=date],#report-range input[type=date]";
+      const key = input => input.id === "anchor" ? "anchor" : input.name;
+      const find = field => Array.from(document.querySelectorAll(selector)).find(input => key(input) === field);
+      const button = input => input?.nextElementSibling?.matches(".report-date-trigger") ? input.nextElementSibling : null;
+      let active = null;
+      function dismiss(notify) {
+        if (!active) return;
+        active.setAttribute("aria-expanded", "false");
+        active = null;
+        if (notify) parent.postMessage({ type: "kassa-report-close-date" }, "*");
+      }
+      function sync() {
+        if (active && !active.isConnected) dismiss(true);
+        for (const input of document.querySelectorAll(selector)) {
+          let trigger = button(input);
+          if (!trigger) {
+            trigger = document.createElement("button");
+            trigger.type = "button";
+            trigger.className = "date report-date-trigger";
+            trigger.setAttribute("aria-label", ({ from: "Дата от", to: "Дата до", anchor: "Дата внутри периода" })[key(input)]);
+            trigger.setAttribute("aria-haspopup", "dialog");
+            trigger.setAttribute("aria-expanded", "false");
+            trigger.innerHTML = '<span></span><svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2v4m8-4v4M3 10h18"/><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M8 14h.01m3.99 0h.01m3.99 0h.01M8 18h.01m3.99 0h.01m3.99 0h.01"/></svg>';
+            input.after(trigger);
+            input.hidden = true;
+            trigger.addEventListener("click", () => {
+              if (active === trigger) { dismiss(true); return; }
+              dismiss(false);
+              active = trigger;
+              trigger.setAttribute("aria-expanded", "true");
+              const { left, top, bottom } = trigger.getBoundingClientRect();
+              parent.postMessage({ type: "kassa-report-open-date", date: {
+                field: key(input), value: input.value, min: input.min, max: input.max, left, top, bottom,
+              } }, "*");
+            });
+          }
+          const label = input.value ? input.value.split("-").reverse().join(".") : "Выбрать дату";
+          if (trigger.firstElementChild.textContent !== label) {
+            trigger.firstElementChild.textContent = label;
+            trigger.setAttribute("aria-description", label);
+          }
+        }
+      }
+      addEventListener("message", event => {
+        if (event.source !== parent) return;
+        const { type, field, value, restoreFocus } = event.data ?? {};
+        if (type !== "kassa-report-set-date" && type !== "kassa-report-dismiss-date") return;
+        const input = find(field);
+        if (!input) return;
+        if (type === "kassa-report-set-date" && /^\d{4}-\d{2}-\d{2}$/.test(value)) {
+          const previous = input.value;
+          input.value = value;
+          if (!input.checkValidity()) { input.value = previous; return; }
+          if (value !== previous) {
+            input.dispatchEvent(new Event("input", { bubbles: true }));
+            input.dispatchEvent(new Event("change", { bubbles: true }));
+          }
+          sync();
+        }
+        if (type === "kassa-report-dismiss-date") {
+          dismiss(false);
+          if (restoreFocus) button(input)?.focus({ preventScroll: true });
+        }
       });
+      document.addEventListener("pointerdown", event => {
+        if (!event.target.closest(".report-date-trigger")) dismiss(true);
+      });
+      document.addEventListener("keydown", event => { if (event.key === "Escape") dismiss(true); });
+      addEventListener("scroll", () => dismiss(true), true);
       new MutationObserver(sync).observe(document.body, { childList: true, subtree: true });
       sync();
     })();
@@ -126,14 +177,17 @@ function CrmReport({ page }: { page: ReportPage | null }) {
         if (window.location.hash !== target) window.location.hash = target;
         return;
       }
-      if (event.data?.type !== "kassa-report-date") return;
+      if (event.data?.type === "kassa-report-close-date") { setDate(null); return; }
+      if (event.data?.type !== "kassa-report-open-date") return;
       const value = event.data.date;
-      const validDay = (day: unknown): day is string => typeof day === "string" && /^\d{4}-\d{2}-\d{2}$/.test(day);
-      setDate(value && validDay(value.value) ? {
-        value: value.value,
+      if (!value || !dateField(value.field) || !validDay(value.value) ||
+          ![value.left, value.top, value.bottom].every(Number.isFinite)) return;
+      setDate({
+        field: value.field, value: value.value,
         min: validDay(value.min) ? value.min : undefined,
         max: validDay(value.max) ? value.max : undefined,
-      } : null);
+        left: value.left, top: value.top, bottom: value.bottom,
+      });
     }
     window.addEventListener("message", receiveReportMessage);
     return () => window.removeEventListener("message", receiveReportMessage);
@@ -144,19 +198,30 @@ function CrmReport({ page }: { page: ReportPage | null }) {
   }, [page]);
 
   useEffect(() => {
+    setDate(null);
     if (html) showPage();
   }, [html, showPage]);
 
   const datedPage = page && page !== "home" && page !== "review";
   return <section className="analytics-screen">
-    {datedPage && date && <div className="analytics-date">
-      <DatePicker
-        {...date}
-        required
-        aria-label="Дата внутри периода"
-        onChange={(value) => iframe.current?.contentWindow?.postMessage({ type: "kassa-report-set-date", value }, "*")}
-      />
-    </div>}
+    {datedPage && date && <DatePicker
+      key={date.field}
+      value={date.value}
+      min={date.min}
+      max={date.max}
+      required
+      external={{
+        rect: () => {
+          const frame = iframe.current?.getBoundingClientRect();
+          return frame && { left: frame.left + date.left, top: frame.top + date.top, bottom: frame.top + date.bottom };
+        },
+        onDismiss: restoreFocus => {
+          iframe.current?.contentWindow?.postMessage({ type: "kassa-report-dismiss-date", field: date.field, restoreFocus }, "*");
+          setDate(null);
+        },
+      }}
+      onChange={value => iframe.current?.contentWindow?.postMessage({ type: "kassa-report-set-date", field: date.field, value }, "*")}
+    />}
     {error ? <div role="alert" className="card p-4">{error} <button className="ml-2 underline" onClick={() => setAttempt((n) => n + 1)}>Повторить</button></div>
       : html ? <iframe ref={iframe} title="Аналитика CRM и логистики" sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox"
           srcDoc={html} onLoad={showPage} className="block w-full border-0" />

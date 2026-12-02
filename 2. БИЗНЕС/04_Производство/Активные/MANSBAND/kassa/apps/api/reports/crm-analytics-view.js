@@ -16,7 +16,7 @@ const dateFmt = (ms, month = "short") => new Intl.DateTimeFormat("ru-RU", { time
 const stamp = (ms) => `${dateFmt(ms)} · ${new Intl.DateTimeFormat("ru-RU", { timeZone: tz, hour: "2-digit", minute: "2-digit" }).format(ms)}`;
 const CHANNEL = { off: "Офлайн", on: "Онлайн", unknown: "Канал не определён" };
 const touchText = { yes: "С касанием", no: "Без касания", unknown: "Касание не определено" };
-const titles = { home: "Статистика", quality: "Качество работы CRM", general: "Общая статистика", effect: "Эффективность CRM", log: "Логистика", queue: "Сейчас в работе", review: "Границы среза" };
+const titles = { home: "Статистика", quality: "Качество работы", general: "Общая статистика", effect: "Эффективность", log: "Логистика", queue: "Сейчас в работе", review: "Границы среза" };
 const intro = {
   home: "Цифры этого среза из amoCRM.",
   quality: "",
@@ -310,7 +310,7 @@ function applyRange() {
     error.textContent = "Дата «До» должна быть не раньше даты «От».";
     error.hidden = false;
     to.setAttribute("aria-invalid", "true");
-    to.focus();
+    (to.nextElementSibling?.matches(".report-date-trigger") ? to.nextElementSibling : to).focus();
     return;
   }
   const end = dateBounds(to.value);
@@ -478,6 +478,10 @@ function crmSelection(extraFilter = "") {
   return { mode, period, picked, filters };
 }
 function metric(name, value, sub, fn, tone = "") { return `<button class="metric" ${reg(fn)}><span>${name}</span><strong class="${tone}">${value}</strong><small>${sub}</small></button>`; }
+const closedPanels = new Set();
+function collapsiblePanel(id, title, body, className = "") {
+  return `<details class="panel report-panel ${className}" data-panel="${id}" ${closedPanels.has(id) ? "" : "open"}><summary><h2>${title}</h2></summary><div class="report-panel-body">${body}</div></details>`;
+}
 const panel = (title, text, body) => `<section class="panel"><h2>${title}</h2>${text ? `<p class="note aside">${text}</p>` : ""}${body}</section>`;
 function barRow(label, count, total, fn, sub = "", stage = null) {
   const title = stage ? `${stageBadge(stage)}<span class="task-title">${esc(label)}</span>` : esc(label);
@@ -547,7 +551,7 @@ function generalReport() {
     if (outside.length) tails.push(`квалы без даты ${fmt(outside.length)}`);
     if (tails.length) html += `<p class="note">${tails.join(", ")}</p>`;
   } else {
-    html += `<details class="panel loss-reasons" ${app.querySelector(".loss-reasons")?.open ? "open" : ""}><summary><h2>Причины провалов</h2></summary>${breakdownTableHtml(groups.fail, period, true)}</details>`;
+    html += collapsiblePanel("loss-reasons", "Причины провалов", breakdownTableHtml(groups.fail, period, true), "loss-reasons");
     if (!addedOpen && state.outcomes.size === 3 && state.reasons.size === 0 && groups.success.length + groups.fail.length !== groups.all.length) html += `<p class="hintline">Ошибка расчёта: успех и провал не дают сумму закрытых сделок.</p>`;
   }
   return html;
@@ -635,7 +639,7 @@ function groupPanel(title, rows, tasks = false) {
       : () => occurrenceList(name, deals, "этап", "этапа", "этапов");
     return barRow(name, deals.length, rows.length, open, stage ? "" : dealCount(deals), stage);
   });
-  return panel(title, "", buttons.length ? `<div class="stack">${buttons.join("")}</div>` : empty("Таких записей нет."));
+  return collapsiblePanel(tasks ? "overdue-tasks" : "overdue-stages", title, buttons.length ? `<div class="stack">${buttons.join("")}</div>` : empty("Таких записей нет."));
 }
 function funnelReport(logistics) {
   const period = bounds();
@@ -676,7 +680,7 @@ function stageDetail(item, goal) {
   const returnTo = () => stageDetail(item, goal);
   show(item.stage, "Цель · " + goal, `<div class="stack">${[["Побывали на этапе", item.visited], ["Дошли до цели", item.hit], ["Не дошли до цели", missed]].map(([label, group]) => `<button class="item" ${reg(() => list(label, group, "", null, returnTo), true)}><span>${label}</span><strong>${group.length}</strong></button>`).join("")}</div>${why ? `<h3 class="sectiontitle">Причины и исходы</h3><ul class="reasonlist">${why}</ul>` : ""}`);
 }
-const dailyQueueState = { key: "", trail: [], at: null, expanded: false };
+const dailyQueueState = { key: "", trail: [], at: null, cleared: false, expanded: false };
 const queueAgeBands = [
   ["До 7 дней", 7],
   ["7–13 дней", 14],
@@ -760,28 +764,15 @@ function dailyQueueChart(trail) {
   const model = dailyQueueState;
   const first = trail[0];
   const last = trail.at(-1);
-  const selected = trail.find(point => point.at === model.at) ?? last;
-  model.at = selected.at;
-  const index = trail.indexOf(selected);
-  const records = queueRows(selected);
-  let prev = trail[index - 1];
-  if (!prev && meta.yearCoverage && meta.queueArchiveFrom != null) {
-    const picked = dateBounds(dayKey(selected.at));
-    const before = dateBounds(dayKey(picked.from - 1));
-    if (before.from >= queueFrom && periodCovered("results", before, meta.coverage)) {
-      const history = historicalQueueAt(deals, before.to - 1);
-      prev = { at: before.to - 1, ids: history.rows.map(deal => deal.id), uncertain: history.uncertain };
-    }
-  }
-  const priorRecords = prev ? queueRows(prev) : [];
-  const uncertain = point => point.uncertain > 0 || point.incomplete;
-  const dayTitle = dateFmt(selected.at);
-  const choose = (point, focus) => {
+  const active = trail.find(point => point.at === model.at) ?? last;
+  model.at = active.at;
+  const selected = model.cleared ? null : active;
+  const choose = (point, focus, toggle = false) => {
     if (!point) return;
-    Object.assign(model, { at: point.at, expanded: false });
+    Object.assign(model, { at: point.at, cleared: toggle && point === selected, expanded: false });
     render();
     const control = document.querySelector(focus);
-    (control && !control.disabled ? control : document.querySelector('.qd-bar[aria-pressed="true"]'))?.focus({ preventScroll: true });
+    (control && !control.disabled ? control : document.querySelector('.qd-bar[tabindex="0"]'))?.focus({ preventScroll: true });
   };
   const maximum = trail.reduce((a, b) => b.ids.length >= a.ids.length ? b : a);
   const change = last.ids.length - first.ids.length;
@@ -805,9 +796,9 @@ function dailyQueueChart(trail) {
     const current = point === selected;
     const pointLabel = point.partial ? stamp(point.at) + " МСК" : dateFmt(point.at);
     const mark = `.qd-bar[data-qd-point="${point.at}"]`;
-    return `<button type="button" class="qd-bar" data-qd-point="${point.at}" tabindex="${current ? 0 : -1}" aria-pressed="${current}"
+    return `<button type="button" class="qd-bar" data-qd-point="${point.at}" tabindex="${point === active ? 0 : -1}" aria-pressed="${current}"
       aria-label="${esc(pointLabel)}, ${fmt(value)} в очереди" title="${esc(pointLabel)} · ${fmt(value)}"
-      ${reg(() => choose(point, mark))}><span class="qd-column" style="--size:${100 * value / scale}%">
+      ${reg(() => choose(point, mark, true))}><span class="qd-column" style="--size:${100 * value / scale}%">
       ${current ? `<b aria-hidden="true">${fmt(value)}</b>` : ""}</span></button>`;
   }).join("");
   const dates = trail.map((point, i) => `<span${extraDateIndexes.has(i) && !dateIndexes.has(i) ? ' class="qd-extra-date"' : ""}>${dateIndexes.has(i) || extraDateIndexes.has(i) ? esc(shortDate(point.at)) : ""}</span>`).join("");
@@ -815,6 +806,34 @@ function dailyQueueChart(trail) {
     <div><span>Изменение к ${esc(shortDate(first.at))}</span><strong>${queueSigned(change)}<small>${baseline}</small></strong></div>
     <div><span>Максимум</span><strong>${fmt(maximum.ids.length)} <small>${esc(shortDate(maximum.at))}</small></strong></div>
   </div>` : "";
+  return `<section class="panel qd" aria-labelledby="qd-title"><style>${queueDayStyles}</style>
+    <h2 id="qd-title">Очередь по дням</h2>
+    ${summary}
+    <div class="qd-scroll"><div class="qd-series" style="min-width:${trail.length * (scrollable ? 22 : 13) + 33}px">
+      <div class="qd-graph" role="group" aria-label="Открытые заявки по дням">
+        <div class="qd-grid" aria-hidden="true">${ticks.map(value => `<div style="bottom:${100 * value / scale}%"><span>${fmt(value)}</span></div>`).join("")}</div>
+        <div class="qd-bars">${bars}</div>
+      </div>
+      <div class="qd-dates" aria-hidden="true">${dates}</div>
+    </div></div>
+    ${selected ? queueDayDetail(trail, selected, choose) : ""}</section>`;
+}
+function queueDayDetail(trail, selected, choose) {
+  const model = dailyQueueState;
+  const index = trail.indexOf(selected);
+  const records = queueRows(selected);
+  let prev = trail[index - 1];
+  if (!prev && meta.yearCoverage && meta.queueArchiveFrom != null) {
+    const picked = dateBounds(dayKey(selected.at));
+    const before = dateBounds(dayKey(picked.from - 1));
+    if (before.from >= queueFrom && periodCovered("results", before, meta.coverage)) {
+      const history = historicalQueueAt(deals, before.to - 1);
+      prev = { at: before.to - 1, ids: history.rows.map(deal => deal.id), uncertain: history.uncertain };
+    }
+  }
+  const priorRecords = prev ? queueRows(prev) : [];
+  const uncertain = point => point.uncertain > 0 || point.incomplete;
+  const dayTitle = dateFmt(selected.at);
   const groupButton = (label, group, delta, point = selected) => `<button type="button" class="qd-row" ${reg(() => queueDayList(label, point, group))}>
     <span>${esc(label)}</span><b>${fmt(group.length)}</b>${delta == null ? "" : `<small aria-label="Изменение за день: ${queueSigned(delta)}">${queueSigned(delta)}</small>`}</button>`;
   let flow = "";
@@ -838,7 +857,7 @@ function dailyQueueChart(trail) {
     render();
     document.querySelector(".qd-expand")?.focus({ preventScroll: true });
   })}>${model.expanded ? "Свернуть этапы" : "Все этапы · " + stages.length}</button>` : "";
-  const detailHtml = `<div class="qd-detail">
+  return `<div class="qd-detail">
     <div class="qd-head"><div aria-live="polite"><h3>${esc(dayTitle)} · ${fmt(records.length)} в очереди</h3>
       ${selected.partial ? `<p class="note">Срез на ${esc(queueClock.format(selected.at))} МСК</p>` : ""}
       ${prev ? `<p class="note">${queueSigned(records.length - priorRecords.length)} к концу предыдущего дня${compare ? "" : " по восстановленной истории"}</p>` : ""}</div>
@@ -851,17 +870,6 @@ function dailyQueueChart(trail) {
       ${toggle}</div><div><h4>Возраст заявки</h4>${queueAgeBands.filter(([label]) => byAge.has(label)).map(([label]) => groupButton(label, byAge.get(label), null)).join("")}</div></div>
       <button type="button" class="link qd-all" ${reg(() => queueDayList("Все заявки в очереди", selected, records))}>Все заявки в очереди</button>` : `<p class="note">Очередь пуста.</p>`}
     </div>`;
-  return `<section class="panel qd" aria-labelledby="qd-title"><style>${queueDayStyles}</style>
-    <h2 id="qd-title">Очередь по дням</h2>
-    ${summary}
-    <div class="qd-scroll"><div class="qd-series" style="min-width:${trail.length * (scrollable ? 22 : 13) + 33}px">
-      <div class="qd-graph" role="group" aria-label="Открытые заявки по дням">
-        <div class="qd-grid" aria-hidden="true">${ticks.map(value => `<div style="bottom:${100 * value / scale}%"><span>${fmt(value)}</span></div>`).join("")}</div>
-        <div class="qd-bars">${bars}</div>
-      </div>
-      <div class="qd-dates" aria-hidden="true">${dates}</div>
-    </div></div>
-    ${detailHtml}</section>`;
 }
 
 document.addEventListener("keydown", event => {
@@ -870,7 +878,7 @@ document.addEventListener("keydown", event => {
   const i = bars.indexOf(event.target);
   const next = { ArrowLeft: Math.max(0, i - 1), ArrowRight: Math.min(bars.length - 1, i + 1), Home: 0, End: bars.length - 1 }[event.key];
   event.preventDefault();
-  bars[next].click();
+  if (next !== i || bars[i].getAttribute("aria-pressed") !== "true") bars[next].click();
 });
 
 const queueDayStyles = `
@@ -939,7 +947,7 @@ function queueReport() {
     if (!meta.yearCoverage && period.cut === builtAt && dayKey(builtAt) === dayKey(builtAt - 1)) {
       trail.push({ at: builtAt, ids: queueAt(deals, builtAt).map(deal => deal.id), partial: true });
     }
-    Object.assign(dailyQueueState, { key, trail, at: null, expanded: false });
+    Object.assign(dailyQueueState, { key, trail, at: null, cleared: false, expanded: false });
   }
   const { trail } = dailyQueueState;
   return trail.length ? dailyQueueChart(trail) : empty("За выбранные даты нет срезов очереди.");
@@ -963,6 +971,10 @@ function review() {
 }
 function uncovered() { return `<div class="empty"><strong>Этот период в срезе не собран</strong>Доступен период ${esc(coveragePeriod.label)}.</div>`; }
 function render() {
+  for (const panel of app.querySelectorAll("details[data-panel]")) {
+    if (panel.open) closedPanels.delete(panel.dataset.panel);
+    else closedPanels.add(panel.dataset.panel);
+  }
   actions.clear();
   document.body.classList.toggle("hub", page === "home");
   document.body.classList.toggle("report", page !== "home");
@@ -977,7 +989,7 @@ function render() {
     (report ? toolbar() : "") + content() + `<footer class="footer"><span>${meta.accepted ? "Боевой срез" : "Сверка не закрыта"} · ${stamp(builtAt)}</span><div class="flex"><label class="switch"><input type="checkbox" id="explain" ${state.explain ? "checked" : ""}><span>Пояснения</span></label></div></footer>`;
   if (page === "queue") {
     const chart = app.querySelector(".qd-scroll");
-    const selected = chart?.querySelector('.qd-bar[aria-pressed="true"]');
+    const selected = chart?.querySelector('.qd-bar[tabindex="0"]');
     if (selected) chart.scrollLeft = selected.getBoundingClientRect().left - chart.getBoundingClientRect().left - chart.clientWidth / 2;
   }
   document.title = titles[page] + " · MANSBAND";
