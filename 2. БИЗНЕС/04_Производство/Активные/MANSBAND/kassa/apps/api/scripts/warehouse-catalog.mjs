@@ -59,8 +59,12 @@ async function run(){
     }
   }
   if(!process.argv.includes("--sample") && Object.keys(mapping).length===products.length){
-    await sql`insert into app_settings(key,value,updated_by) values('warehouse:catalog-map',${sql.json(mapping)},'Склад')
-      on conflict(key) do update set value=excluded.value,updated_at=now(),updated_by=excluded.updated_by`;
+    await sql.begin(async tx=>{
+      await tx`insert into app_settings(key,value,updated_by) values('warehouse:catalog-map',${JSON.stringify(mapping)}::jsonb,'Склад')
+        on conflict(key) do update set value=excluded.value,updated_at=now(),updated_by=excluded.updated_by`;
+      await tx`insert into app_settings(key,value,updated_by) values('warehouse:catalog-ready',${JSON.stringify(products.length)}::jsonb,'Склад')
+        on conflict(key) do update set value=excluded.value,updated_at=now()`;
+    });
   }
   console.log("catalog mapped",Object.keys(mapping).length);
 }

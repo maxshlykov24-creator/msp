@@ -192,6 +192,23 @@ export function DealWorkspace({
   const [items, setItems] = useState<CartItem[]>(
     live.items.map((it) => ({ ...it, itemStatus: it.itemStatus ?? "waiting" }))
   );
+  const sourceItems = useRef(live.items);
+  const latestItems = useRef(items);
+  latestItems.current = items;
+  const replaceCurrent = useRef(replaceDeal);
+  replaceCurrent.current = replaceDeal;
+  const [changedOrder, setChangedOrder] = useState<Deal | null>(null);
+  function acceptWarehouseItems(fresh: Deal) {
+    sourceItems.current = fresh.items;
+    const freshForm = formFromDeal(fresh);
+    setItems(freshForm.items);
+    setBaseline(previous => {
+      const snapshot = JSON.parse(previous);
+      return JSON.stringify({ ...snapshot, items: JSON.parse(formSnapshot(freshForm)).items });
+    });
+    replaceCurrent.current(fresh);
+    setChangedOrder(null);
+  }
   const [payments, setPayments] = useState<Payment[]>(live.payments);
   const [comment, setComment] = useState(live.comment || "");
   const [stage, setStage] = useState(live.stage);
@@ -258,6 +275,8 @@ export function DealWorkspace({
     const form = formFromDeal(live);
     setConsultants(form.consultants);
     setClient(form.client);
+    sourceItems.current = live.items;
+    setChangedOrder(null);
     setItems(form.items);
     setPayments(form.payments);
     setComment(form.comment);
@@ -280,6 +299,32 @@ export function DealWorkspace({
     setReturnInfo(form.returnInfo);
     setBaseline(formSnapshot(form));
   }, [live.id, live.number, live.kind]);
+
+  useEffect(() => {
+    if (USE_MOCK || !live.amoLeadId || saving) return;
+    let active = true;
+    let pending = false;
+    async function refresh() {
+      if (pending || document.hidden) return;
+      pending = true;
+      try {
+        const fresh = await api.get<Deal>(`/deals/${live.number}`);
+        if (!active || fresh.id !== live.id || !fresh.amoLeadId) return;
+        if (JSON.stringify(fresh.items) === JSON.stringify(sourceItems.current)) {
+          setChangedOrder(null);
+          return;
+        }
+        const original = sourceItems.current.map(i => ({ ...i, itemStatus: i.itemStatus ?? "waiting" }));
+        if (JSON.stringify(latestItems.current) === JSON.stringify(original)) acceptWarehouseItems(fresh);
+        else setChangedOrder(fresh);
+      } catch { /* The next refresh retries without changing the open form. */ }
+      finally { pending = false; }
+    }
+    const timer = window.setInterval(() => void refresh(), 30000);
+    window.addEventListener("focus", refresh);
+    void refresh();
+    return () => { active = false; window.clearInterval(timer); window.removeEventListener("focus", refresh); };
+  }, [live.id, live.number, live.amoLeadId, saving]);
 
   const dirty =
     formSnapshot({
@@ -471,11 +516,12 @@ export function DealWorkspace({
             }
           : {}),
         ...(refundAmount > 0 ? returnDealFields(refundAmount, returnInfo) : {}),
-      });
+      }, sourceItems.current);
       if (!saved) {
         setError("Не удалось сохранить — проверьте права или сеть");
         return;
       }
+      sourceItems.current = saved.items;
       setBaseline(
         formSnapshot({
           consultants,
@@ -503,6 +549,8 @@ export function DealWorkspace({
       setStage(nextStage);
       setSavedFlash(true);
       window.setTimeout(() => setSavedFlash(false), 1500);
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : "Не удалось сохранить заявку");
     } finally {
       setSaving(false);
     }
@@ -917,6 +965,10 @@ export function DealWorkspace({
             </ul>
           </div>
         )}
+        {changedOrder && <div role="status" className="space-y-2 text-sm text-amber-200">
+          Состав заказа изменился, пока ты редактировал товары.
+          <Button variant="subtle" onClick={() => { acceptWarehouseItems(changedOrder); setError(null); }}>Загрузить актуальные товары</Button>
+        </div>}
         {error && (
           <div className="rounded-lg border border-red-400/30 bg-red-400/10 px-4 py-3 text-sm text-red-200">
             {error}

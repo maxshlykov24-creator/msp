@@ -20,7 +20,7 @@ interface StoreState {
   addDeal: (d: Deal, photos?: PhotoUploadItem[], opts?: { strict?: boolean }) => Promise<Deal>;
   updateDealStage: (id: string, stage: string, reason?: string) => void;
   /** Полное обновление заявки (карточка как форма). */
-  updateDeal: (id: string, patch: Partial<Deal> & { reason?: string }) => Promise<Deal | null>;
+  updateDeal: (id: string, patch: Partial<Deal> & { reason?: string }, expectedItems?: Deal["items"]) => Promise<Deal | null>;
   /** Положить в список заявку, которую уже вернул сервер. */
   replaceDeal: (deal: Deal) => void;
   addDealComment: (id: string, text: string, who: string) => void;
@@ -358,7 +358,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         );
         if (!USE_MOCK) api.patch(`/deals/${id}/stage`, { stage, reason }).catch(() => {});
       },
-      updateDeal: async (id, patch) => {
+      updateDeal: async (id, patch, expectedItems) => {
         const current = deals.find((d) => d.id === id);
         if (!current) return null;
         const { reason, ...rest } = patch;
@@ -380,7 +380,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         setDeals((prev) => prev.map((d) => (d.id === id ? next : d)));
         if (USE_MOCK) return next;
         try {
-          const saved = await api.patch<Deal>(`/deals/${current.number}`, { ...rest, reason });
+          const saved = await api.patch<Deal>(`/deals/${current.number}`, { ...rest, reason, expectedItems });
           setDeals((prev) => prev.map((d) => (d.id === id ? saved : d)));
           return saved;
         } catch (error) {

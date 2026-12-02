@@ -1,0 +1,4 @@
+SHELL=/bin/sh
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+* * * * * root cd /opt/mansband-kassa && flock -n /run/lock/mansband-warehouse-orders.lock docker compose exec -T api node --input-type=module - < apps/api/scripts/warehouse-orders.mjs 2>&1 | logger -t mansband-warehouse-orders
+23 * * * * root cd /opt/mansband-kassa && flock -n /run/lock/mansband-warehouse-catalog.lock docker compose exec -T api node --input-type=module - < apps/api/scripts/warehouse-catalog.mjs 2>&1 | logger -t mansband-warehouse-catalog

@@ -25,7 +25,7 @@ async function getState(key) {
   return row?.value;
 }
 async function setState(key,value,db=sql) {
-  await db`insert into app_settings(key,value,updated_by) values(${key},${db.json(value)},'Склад')
+  await db`insert into app_settings(key,value,updated_by) values(${key},${JSON.stringify(value)}::jsonb,'Склад')
     on conflict(key) do update set value=excluded.value,updated_at=now(),updated_by=excluded.updated_by`;
 }
 function basket(items) {
@@ -130,7 +130,8 @@ async function reconcile(lead){
   await withOperationLock("deal-edit:"+d.id,async()=>{
     d=await deals.getByNumber(d.number);
     if(!d||d.amoLeadId!==lid) throw Error("Изменилась привязка сделки");
-    if(d.syncStatus==="pending"||d.amoEditOutbox) return hold("Касса ещё сохраняет заказ");
+    const [activeSave]=await sql`select 1 from deal_save_jobs where deal_number=${d.number} and state='pending' limit 1`;
+    if(activeSave||d.syncStatus==="pending"||d.amoEditOutbox) return hold("Касса ещё сохраняет заказ");
     const cash=basket(d.items), baseline=state.baseline??{};
     if(state.number && state.number!==d.number) return hold("Изменилась заявка кассы");
     const remember=async(qty)=>setState(key,{number:d.number,baseline:qty});
@@ -164,9 +165,9 @@ async function reconcile(lead){
       // the edit and the baseline. Checkout and payment data remain untouched.
       const inboundState={number:d.number,baseline:remote,pending:{target:remote,from:remote,budget:totals.total}};
       await withOperationLock("amo-sync:"+lid,()=>sql.begin(async tx=>{
-        const changed=await tx`update deals set data=data || ${tx.json({items,total:totals.total,history:[...(d.history??[]),
+        const changed=await tx`update deals set data=data || ${JSON.stringify({items,total:totals.total,history:[...(d.history??[]),
           {at:new Date().toISOString(),who:"amoCRM · Склад",action:"Изменён состав заказа"}]})}::jsonb, updated_at=now()
-          where number=${d.number} and amo_lead_id=${lid} and data=${tx.json(d)}::jsonb and ms_order_id is null and ms_demand_id is null returning number`;
+          where number=${d.number} and amo_lead_id=${lid} and data=${JSON.stringify(d)}::jsonb and ms_order_id is null and ms_demand_id is null returning number`;
         if(changed.length!==1) throw Error("Параллельное изменение заявки");
         await setState(key,inboundState,tx);
       }));
@@ -176,13 +177,13 @@ async function reconcile(lead){
     const original=state.pending?.from??remote;
     if(state.pending && Object.keys({...original,...cash,...remote}).some(k=>remote[k]!==original[k]&&remote[k]!==cash[k])) return hold("Товары изменились в процессе отправки");
     // On the first backfill protect historical budgets when catalog list prices differ.
-    if(!state.baseline && !state.pending && locked){
+    if(!state.baseline && !state.pending && (locked || lead.price!==Math.abs(d.total))){
       const ids=Object.keys(cash).map(id=>reverse.get(Number(id)));
       const priced=await sql`select ms_id,price from products where ms_id in ${sql(ids.concat([""]))}`;
       const gross=priced.reduce((s,p)=>s+p.price*cash[map[p.ms_id]]/100,0);
       if(gross!==lead.price) return hold("Исторический бюджет отличается от каталожной суммы");
     }
-    const budget=state.pending?.budget??(!state.baseline && locked?lead.price:Math.abs(d.total));
+    const budget=state.pending?.budget??(!state.baseline?lead.price:Math.abs(d.total));
     if(!state.pending) {state={...state,number:d.number,pending:{target:cash,from:remote,budget}};await setState(key,state);}
     const fresh=await current(lid);
     if(!equal(crmBasket(fresh),remote)) throw Error("CRM изменена перед отправкой");
@@ -219,6 +220,7 @@ async function run(){
   reverse=new Map(Object.entries(map).map(([k,v])=>[v,k]));
   if(reverse.size!==Object.keys(map).length) throw Error("Неоднозначные ID каталога");
   const target=process.argv[2];
+  if(!target && !await getState("warehouse:catalog-ready")) throw Error("Первичная выгрузка каталога ещё не завершена");
   if(target && !/^\d+$/.test(target)) throw Error("Некорректный ID");
   if(!target) await discover();
   const ids=target?[Number(target)]: (await sql`select distinct amo_lead_id as id from deals where amo_lead_id is not null
