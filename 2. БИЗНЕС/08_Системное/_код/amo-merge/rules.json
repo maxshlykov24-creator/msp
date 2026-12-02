@@ -1,0 +1,19 @@
+{
+  "account_id": 30999222,
+  "interval_seconds": 60,
+  "contacts": {
+    "enabled": true,
+    "name_prefix": "MSMergePilot ",
+    "equal_fields": ["EMAIL"],
+    "exclude_values": [],
+    "keep": "oldest"
+  },
+  "leads": {
+    "enabled": true,
+    "name_prefix": "MSMergePilot ",
+    "stages": [[9999914, 79359006]],
+    "equal_fields": ["name"],
+    "exclude_values": [],
+    "keep": "oldest"
+  }
+}

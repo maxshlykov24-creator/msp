@@ -105,8 +105,9 @@ ssh_do "cd $REMOTE && (test -d .venv || python3 -m venv .venv) && \
 
 echo "→ systemd"
 ssh_do "install -m 644 $REMOTE/deploy/divo-proxy.service /etc/systemd/system/divo-proxy.service && \
+  install -m 644 $REMOTE/deploy/divo-autoteka-proxy.service /etc/systemd/system/divo-autoteka-proxy.service && \
   install -m 644 $REMOTE/deploy/divo-ai-bot.service /etc/systemd/system/divo-ai-bot.service && \
-  systemctl daemon-reload && systemctl enable --now divo-proxy && systemctl enable --now divo-ai-bot"
+  systemctl daemon-reload && systemctl enable --now divo-proxy divo-autoteka-proxy && systemctl enable --now divo-ai-bot"
 
 echo "→ статус"
 sleep 4

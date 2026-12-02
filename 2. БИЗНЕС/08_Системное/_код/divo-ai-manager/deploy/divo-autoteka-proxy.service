@@ -1,0 +1,16 @@
+[Unit]
+Description=DIVO Autoteka SOCKS proxy via personal-vpn
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/ssh -N -D 127.0.0.1:1081 \
+  -i /root/.ssh/id_ed25519_proxy \
+  -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+  -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+  root@201.51.26.182
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

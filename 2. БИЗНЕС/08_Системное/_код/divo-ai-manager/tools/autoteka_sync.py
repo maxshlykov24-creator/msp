@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -58,6 +59,13 @@ CACHE = "autoteka.json"
 PAUSE_SEC = 6.0
 RETRY_SEC = 120.0
 MAX_PER_RUN = 12
+
+# Размещённые на VPS клиенты OpenRouter используют 1080, Автотека — прежний выход.
+_old_shared_proxy = "socks5://127.0.0.1:1080"
+REPORT_PROXY = os.environ.get(
+    "AUTOTEKA_PROXY",
+    "socks5://127.0.0.1:1081" if settings.llm_proxy == _old_shared_proxy else settings.llm_proxy,
+)
 
 # «Не найдено» и «не проверено» в кэш не кладём: модель немедленно превращает
 # это в «по базам чисто», а отсутствие записи в реестре ничего не доказывает.
@@ -114,8 +122,8 @@ def fetch_curl(uuid: str) -> dict[str, Any] | None:
     cmd = ["curl", "-sS", "--max-time", "30", "-A", HEADERS["User-Agent"]]
     for name in ("Accept", "Referer"):
         cmd += ["-H", "%s: %s" % (name, HEADERS[name])]
-    if settings.llm_proxy:
-        proxy = settings.llm_proxy
+    if REPORT_PROXY:
+        proxy = REPORT_PROXY
         if proxy.startswith("socks5://"):
             cmd += ["--socks5-hostname", proxy[len("socks5://"):]]
         else:
@@ -139,7 +147,7 @@ def fetch_curl(uuid: str) -> dict[str, Any] | None:
 
 
 def fetch(uuid: str) -> dict[str, Any] | None:
-    """JSON отчёта. С VPS напрямую 403, поэтому идём тем же прокси, что LLM."""
+    """Получить JSON отчёта через настроенный для Автотеки маршрут."""
     import httpx
 
     data = fetch_curl(uuid)
@@ -147,8 +155,8 @@ def fetch(uuid: str) -> dict[str, Any] | None:
         return data
 
     kwargs: dict[str, Any] = {"timeout": 30.0, "headers": HEADERS}
-    if settings.llm_proxy:
-        kwargs["proxy"] = settings.llm_proxy
+    if REPORT_PROXY:
+        kwargs["proxy"] = REPORT_PROXY
     resp = None
     for attempt in (1, 2):
         try:
