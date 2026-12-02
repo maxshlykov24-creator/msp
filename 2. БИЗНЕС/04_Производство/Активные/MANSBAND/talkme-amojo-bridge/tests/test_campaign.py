@@ -445,3 +445,13 @@ def test_configured_channel_block_stops_before_post(db,monkeypatch):
     c.wz.get=lambda _:httpx.Response(200,json=[{'channelId':'one','state':'blocked'}],request=httpx.Request('GET','https://example.test'))
     assert m.send_part(db,j,c,0,'text','asset')=='halt'
     assert m.account_halt(db).data['reason']=='CHANNEL_BLOCKED' and not c.wz.posts
+
+
+def test_bad_contact_on_post_retains_attempt_without_fallback(db):
+    j=job(db);j.test=False;db.commit()
+    c=Client((400,))
+    c.wz.post=lambda *args,**kwargs:httpx.Response(400,json={'error':'BAD_CONTACT'})
+    assert m.send_part(db,j,c,0,'text','asset')=='halt'
+    p=db.scalar(select(m.Part))
+    assert p.state=='error' and j.reason=='provider_bad_contact'
+    assert m.open_bundle(db) is None and not m.account_halt(db)

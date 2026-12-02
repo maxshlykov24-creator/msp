@@ -344,6 +344,10 @@ def send_part(db,j,c,position,kind,asset):
             p.state='pending';p.message_id=str(data['messageId']);j.state='pending';db.commit();return 'pending'
         if 400<=r.status_code<500 and code in ABSENT and kind=='text':
             p.state='absent';p.reason=code;j.state='prepared';db.commit();return 'absent'
+        if r.status_code == 400 and code == 'BAD_CONTACT':
+            p.state, p.reason = 'error', code
+            stop(db, j, 'provider_bad_contact')
+            return 'halt'
         if code in ACCOUNT_ERRORS or r.status_code in (401,403,429):
             if not db.get(Control,'campaign-halt'):db.add(Control(id='campaign-halt',data={'reason':code or str(r.status_code),'at':now().isoformat()}))
         p.state='unknown';p.reason=f'http_{r.status_code}'
@@ -370,7 +374,12 @@ def dispatch(db,j,c,asset):
     if not j.test and j.state=='prepared':
         if provider_retry_at(db, local):return
         used,_=daily_usage(db,now())
-        if used>=day_budget(db,j.segment,now()) and not db.scalar(select(Part.id).where(Part.recipient_id==j.id).limit(1)):return
+        if used >= day_budget(db, j.segment, local):
+            midnight = local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
+            charged = select(Part.id).where(Part.recipient_id == j.id, Part.kind == 'text',
+                                            Part.at >= midnight, ~Part.reason.startswith('preflight_'))
+            if not db.scalar(charged.limit(1)):
+                return
     if db.get(Control,'unsubscribe-'+j.person) or j.replied_at:
         j.state='reply_handoff';db.commit();return
     if not j.lead_id:stop(db,j,'missing_campaign_deal');return
@@ -746,9 +755,14 @@ def queue_condition(db):
         return 'production', None, f'Пауза связи до {retry_at.astimezone(MSK):%H:%M} МСК'
     if current and current.state in ('pending', 'inflight'):
         return 'production', None, 'Ожидает подтверждения отправки'
-    used, _ = daily_usage(db, local)
-    if not current and used >= day_budget(db, segment, local):
-        return 'production', None, 'Достигнут дневной лимит'
+    if not current:
+        used, usage = daily_usage(db, local)
+        if used >= day_budget(db, segment, local):
+            return 'production', None, 'Достигнут дневной лимит'
+        limits = channel_budgets(db, local)
+        available = {name for name, limit in limits.items() if usage[name] + 2 <= limit}
+        if len(available) < len(limits) and queue_next(db) and not queue_next(db, available_channels=available):
+            return 'production', None, 'Ожидает дневного бюджета канала'
     return 'production', None, 'Работает по расписанию'
 
 def mode(db):
