@@ -505,7 +505,7 @@ function generalReport() {
   return html;
 }
 function qualityReport() {
-  const consultantControl = `<div class="consultant-filter" role="group" aria-label="Консультант"><span class="checks-kicker">Консультант</span>${segment("manager", qualityOptions)}</div>`;
+  const consultantControl = selectFilter("manager", "Консультант", qualityOptions);
   if (!ready()) return `<div class="filterbar">${consultantControl}</div>` + uncovered();
   const { period, picked, filters } = crmSelection(consultantControl);
   if (!state.outcomes.size) return filters + empty("Отметьте хотя бы один исход.");
