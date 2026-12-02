@@ -488,7 +488,7 @@ function generalReport() {
     if (tails.length) html += `<p class="note">${tails.join(", ")}</p>`;
   } else {
     const reasons = [...new Set(groups.fail.map(failReason))].map((reason) => [reason, groups.fail.filter((deal) => failReason(deal) === reason)]).sort((a, b) => b[1].length - a[1].length);
-    html += panel("Причины провалов", "", reasons.length ? `<div class="stack">${reasons.map(([reason, group]) => barRow(reason, group.length, groups.fail.length, () => list(reason, group, ""))).join("")}</div>` : empty("Провалов за период нет."));
+    html += `<details class="panel loss-reasons" ${app.querySelector(".loss-reasons")?.open ? "open" : ""}><summary><h2>Причины провалов</h2></summary>${reasons.length ? `<div class="stack">${reasons.map(([reason, group]) => barRow(reason, group.length, groups.fail.length, () => list(reason, group, ""))).join("")}</div>` : empty("Провалов за период нет.")}</details>`;
     if (!addedOpen && state.outcomes.size === 3 && state.reasons.size === 0 && groups.success.length + groups.fail.length !== groups.all.length) html += `<p class="hintline">Ошибка расчёта: успех и провал не дают сумму закрытых сделок.</p>`;
   }
   return html;

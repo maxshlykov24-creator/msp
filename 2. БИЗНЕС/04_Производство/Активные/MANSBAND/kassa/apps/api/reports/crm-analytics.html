@@ -126,6 +126,9 @@ body.report.embedded .shell{padding-bottom:12px}
 /* Горизонтальные поля встроенного отчёта задаёт касса. */
 body.embedded .shell { width:100%; max-width:none; margin:0; padding-inline:0; }
 body.embedded .shell :focus-visible { outline-offset:-2px; }
+.loss-reasons > summary{cursor:pointer}
+.loss-reasons > summary h2{display:inline}
+.loss-reasons[open] > .stack{margin:12px 4px 0}
 </style></head><body>
 <header class="mast"><div class="mastin"><button class="brand" data-page="home" aria-label="MANSBAND, к выбору статистики"><svg aria-hidden="true" viewBox="0 0 14 14"><path fill="currentColor" d="M1 10H13V4H9L7 8 5 4H1Z"/></svg>MANSBAND <small>Касса</small></button><div class="identity"><span class="demo">Демоданные</span><span class="avatar">А</span><span>Администратор</span></div></div></header>
 <main class="shell" id="app"></main>
@@ -346,7 +349,7 @@ function general(){
   html+=panel('Результаты по источникам','Количество и конверсия на конец периода. Нажми на число, чтобы увидеть заявки.',`<div class="tablewrap source-table"><table><thead><tr><th>Источник</th>${statNames.map(n=>`<th>${n}</th>`).join('')}</tr></thead><tbody>${ranked.map(([s,g])=>`<tr><td><button class="sourcename" ${reg(()=>list(s,g[0],'Все заявки этого источника.',cut))}>${esc(s)}</button></td>${g.map((rs,i)=>`<td><button aria-label="${esc(s+' · '+statNames[i]+' · '+rs.length)}" ${reg(()=>list(s+' · '+statNames[i],rs,'Заявки этого источника.',cut))}><span class="source-label">${statNames[i]}</span>${rs.length}${i?`<small>${percent(rs.length,(i===2?g[1]:g[0]).length)}</small>`:''}</button></td>`).join('')}</tr>`).join('')}</tbody></table></div>`);
  }else{
   const fail=groups[4],reasons=[...new Set(fail.map(d=>d.reason))].map(r=>[r,fail.filter(d=>d.reason===r)]).sort((a,b)=>b[1].length-a[1].length);
-  html+=panel('Причины провалов','Доля от всех провалов в выбранном периоде.',reasons.length?`<div class="stack">${reasons.map(([r,g])=>barRow(r,g.length,fail.length,()=>list(r,g,'Причина, указанная при закрытии.',cut))).join('')}</div>`:empty('Провалов за период нет.'));
+  html += `<details class="panel loss-reasons" ${app.querySelector(".loss-reasons")?.open ? "open" : ""}><summary><h2>Причины провалов</h2></summary><p class="note">Доля от всех провалов в выбранном периоде.</p>${reasons.length?`<div class="stack">${reasons.map(([r,g])=>barRow(r,g.length,fail.length,()=>list(r,g,'Причина, указанная при закрытии.',cut))).join('')}</div>`:empty('Провалов за период нет.')}</details>`;
  }
  return html+info('Как определяются целевые, квалы и касание?','Успех автоматически считается и целевым, и квалом. У остальных заявок учитываются отдельные отметки. Без касания в интернете — сделка, которую консультант впервые создал при успехе или провале; остальные — с касанием.');
 }
