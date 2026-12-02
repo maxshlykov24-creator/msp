@@ -1,3 +1,4 @@
+import { refreshStageSla } from "./services/stageSla.js";
 import { buildServer } from "./server.js";
 import { getEnv } from "./env.js";
 import { runBootstrap, syncProducts, syncStock } from "./services/bootstrap.js";
@@ -24,6 +25,7 @@ async function main() {
   await app.listen({ port: env.PORT, host: env.HOST });
   app.log.info(`Касса API слушает ${env.HOST}:${env.PORT}`);
 
+  setInterval(refreshStageSla, 3 * 60000).unref();
   // Bootstrap-синк в фоне (не блокирует старт; ошибки не валят сервер).
   runBootstrap((m) => app.log.info(m));
   setInterval(() => { flushAmoEdits().catch(() => app.log.warn("Очередь правок CRM недоступна")); }, 3000);

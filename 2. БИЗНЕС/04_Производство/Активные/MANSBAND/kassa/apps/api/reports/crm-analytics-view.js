@@ -576,6 +576,40 @@ function stageBadge({ name, color }) {
   }
   return `<span class="task-stage"${style}>${esc(name)}</span>`;
 }
+let requestedSlaDay, requestedSlaAt = 0, currentSla;
+function requestSla(day) {
+  if (requestedSlaDay === day && Date.now() - requestedSlaAt < 60000) return;
+  if (requestedSlaDay !== day) currentSla = undefined;
+  requestedSlaDay = day;
+  requestedSlaAt = Date.now();
+  if (window.parent !== window) window.parent.postMessage({type:"kassa-report-sla",day},"*");
+}
+window.addEventListener("message", event => {
+  if(event.source !== window.parent || event.data?.type !== "kassa-report-sla-data" || event.data.day !== requestedSlaDay) return;
+  currentSla = event.data.snapshot;
+  if(page === "quality" && !drawer.open) render();
+});
+setInterval(() => { if(page === "quality" && !document.hidden) requestSla(requestedSlaDay || ""); }, 60000);
+function operationalSla(period) {
+  const day = dayKey(period.to-1) < dayKey(Date.now()) ? dayKey(period.to-1) : "";
+  requestSla(day);
+  const title = day ? "Открытые обязательства на конец периода" : "Сейчас просрочено";
+  if(!currentSla) return panel(title,day || "", '<p class="note">'+(currentSla === undefined ? "Загрузка среза…" : "Подтверждённый срез за эту дату отсутствует.")+'</p>');
+  const s = currentSla;
+  const included = r => state.manager === "all" || Number(r.owner) === Number(state.manager);
+  const late = rows => rows.filter(r => included(r) && Math.floor(r.due/1000) < Math.floor(s.at/1000));
+  const categories = [["Этапы",late(s.stages)],["Задачи",late(s.tasks)],["Требуют уточнения",s.issues.filter(included)]];
+  function rowsView(name,rows) {
+    const sorted = [...rows].sort((a,b) => (a.due??0)-(b.due??0) || Number(a.lead_id)-Number(b.lead_id));
+    const details = sorted.map(r => {
+      const id = Number(r.lead_id);
+      const ref = id > 0 ? `<a href="https://mansband.amocrm.ru/leads/detail/${id}" target="_blank" rel="noopener">Сделка ${id}</a>` : "";
+      return `<div class="dlgrow"><span>${ref}${r.number?" · Касса №"+esc(r.number):""}${r.id?" · Задача "+esc(r.id):""}<br>${esc(r.stage)}</span><strong>${r.reason?esc(r.reason):stamp(r.due)}</strong></div>`;
+    }).join("");
+    show(name,stamp(s.at),details || empty("По выбранному ответственному записей нет."));
+  }
+  return panel(title,stamp(s.at)+(s.stale?" · обновление задержано":""),'<div class="metrics">'+categories.map(([name,rows])=>metric(name,fmt(rows.length),"",()=>rowsView(name,rows))).join("")+"</div>");
+}
 function qualityReport() {
   const consultantControl = selectFilter("manager", "Консультант", qualityOptions);
   if (!ready()) return `<div class="filterbar">${consultantControl}</div>` + uncovered();
@@ -588,8 +622,8 @@ function qualityReport() {
     tasks: deal.tasks.filter(task => manager.ids.has(task.responsibleId)),
     messages: deal.messages?.filter(message => message.at < period.cut) ?? null,
   }));
-  const tasks = overdueTasks(group, tz);
-  const stages = overdueStages(group.filter(deal => manager.ids.has(deal.ownerId)), builtAt);
+  const tasks = overdueTasks(group, tz, period.cut);
+  const stages = overdueStages(group.filter(deal => manager.ids.has(deal.ownerId)), period.cut);
   const replies = responseSummary(group, tz, manager);
   const audit = replyAudit(group, tz, manager);
   const tasksReady = meta.tasksAvailable !== false && group.every(deal => deal.tasksComplete !== false);
@@ -608,7 +642,7 @@ function qualityReport() {
   const quiet = [];
   if (stages.missing.length) quiet.push(`без сохранённого срока ${fmt(stages.missing.length)}`);
   if (chatReady && replies.pending) quiet.push(`серий без ответа ${fmt(replies.pending)}`);
-  return `${filters}<div class="metrics">${cards.join("")}</div><div class="double">${groupPanel("Просрочки по задачам", tasks, true)}${groupPanel("Просрочки по этапам", stages.overdue)}</div>${quiet.length ? `<p class="note aside">${quiet.join(", ")}</p>` : ""}`;
+  return `${filters}${operationalSla(period)}<div class="metrics">${cards.join("")}</div><div class="double">${groupPanel("Просрочки по задачам", tasks, true)}${groupPanel("Просрочки по этапам", stages.overdue)}</div>${quiet.length ? `<p class="note aside">${quiet.join(", ")}</p>` : ""}`;
 }
 function dealCount(rows) {
   const n = new Set(rows.map(deal => deal.id)).size;

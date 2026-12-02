@@ -364,11 +364,11 @@ test("hold stages require promise details and reserve dates without premature re
     assert.equal(isDealOverdue({ ...promise, stage: "Ждет товар", actualUntil: "2026-10-01" }, "2026-10-24"), false);
   }
   assert.equal(defaultHoldUntil(0, "2026-10-24"), "2026-10-25");
-  assert.equal(defaultHoldUntil(3000, "2026-10-24"), "2026-11-07");
+  assert.equal(defaultHoldUntil(3000, "2026-10-24"), "2026-10-31");
   const { isPartialPayment, reserveUntilForSave } = await import("../dist/index.js");
   assert.equal(isPartialPayment(3000, 34900), true);
   assert.equal(isPartialPayment(34900, 34900), false);
-  assert.equal(reserveUntilForSave({ paid: 3000, total: 34900, stage: "Товар в магазине", today: "2026-10-26" }), "2026-11-09");
+  assert.equal(reserveUntilForSave({ paid: 3000, total: 34900, stage: "Товар в магазине", today: "2026-10-26" }), "2026-11-02");
   assert.equal(reserveUntilForSave({ paid: 0, total: 34900, stage: "Товар в магазине", today: "2026-10-26" }), "2026-10-27");
   assert.equal(reserveUntilForSave({ paid: 0, total: 34900, stage: "Успех", today: "2026-10-26" }), undefined);
   assert.equal(reserveUntilForSave({ paid: 3000, total: 34900, stage: "Товар в магазине", chosen: "2026-12-01", today: "2026-10-26" }), "2026-12-01");
@@ -379,7 +379,7 @@ test("hold stages require promise details and reserve dates without premature re
   );
   assert.deepEqual(
     amoOtlozhka({ paid: 3000, total: 34900, stage: "Встреча назначена", today: "2026-10-26" }),
-    { kind: "Платная", until: "2026-11-09" }
+    { kind: "Платная", until: "2026-11-02" }
   );
   assert.deepEqual(
     amoOtlozhka({ paid: 0, total: 34900, stage: "Товар отложен", today: "2026-10-26" }),
@@ -395,7 +395,7 @@ test("hold stages require promise details and reserve dates without premature re
 test("hold payment threshold is shared by dates, CRM and validation", async () => {
   const { amoOtlozhka, defaultHoldUntil, defaultPromiseUntil, holdStageError, holdPaymentError, reserveUntilForSave, HOLD_DEAL_KINDS } = await import("../dist/index.js");
   const today = "2026-11-03";
-  assert.equal(defaultPromiseUntil(today), "2026-11-17", "promise default remains two weeks");
+  assert.equal(defaultPromiseUntil(today), "2026-11-10", "promise default is seven days");
   for (const paid of [1, 100, 2999]) {
     assert.match(holdPaymentError(paid), /3 000/);
     assert.deepEqual(amoOtlozhka({ paid, total: 34900, stage: "Товар отложен", today }), { kind: null, until: null });
@@ -405,7 +405,7 @@ test("hold payment threshold is shared by dates, CRM and validation", async () =
     }
   }
   for (const paid of [0, 3000, 34900]) {
-    const expected = paid === 0 ? "2026-11-04" : "2026-11-17";
+    const expected = paid === 0 ? "2026-11-04" : "2026-11-10";
     assert.equal(defaultHoldUntil(paid, today), expected);
     assert.equal(reserveUntilForSave({ paid, total: 34900, stage: "Товар отложен", today }), expected);
     assert.deepEqual(amoOtlozhka({ paid, total: 34900, stage: "Товар отложен", today }), { kind: paid === 0 ? "Бесплатная" : "Платная", until: expected });

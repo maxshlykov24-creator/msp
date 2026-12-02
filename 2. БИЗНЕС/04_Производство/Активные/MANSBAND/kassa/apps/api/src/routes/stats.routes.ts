@@ -1,3 +1,4 @@
+import { readStageSla } from "../services/stageSla.js";
 import type { FastifyInstance } from "fastify";
 import { readCrmAnalytics } from "../services/crmAnalyticsReport.js";
 import { getUserById } from "../services/auth.js";
@@ -21,6 +22,13 @@ export default async function statsRoutes(app: FastifyInstance) {
       return reply.code(503).send({ message: "Срез amoCRM недоступен. Обнови отчёт после следующей синхронизации." });
     }
     return report;
+  });
+  app.get<{ Querystring:{date?:string} }>("/stats/stage-sla", { preHandler:[app.requireAdmin] },async(req,reply)=>{
+    reply.header("Cache-Control","private, no-store");
+    const user=await getUserById(req.user.sub);
+    if(!user || user.role!=="admin" || user.mustChangePassword)return reply.code(403).send({message:"Доступ запрещён"});
+    if(req.query.date && !day.safeParse(req.query.date).success)return reply.code(400).send({message:"Некорректная дата"});
+    return { snapshot:readStageSla(req.query.date) };
   });
   const canStore = (user: {role:string;store?:string}, store:string) => ["admin","rop"].includes(user.role) || user.store === store;
   app.get("/shifts/current",{preHandler:[app.requireRoles(["admin","rop","consultant","seller"])]},async(req,reply)=>{

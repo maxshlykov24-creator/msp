@@ -1397,6 +1397,14 @@ def remote_digest(value):
     return digest({k:value.get(k) for k in ("id","name","content","type","buttons","attachment","updated_at","is_editable","external_id")})
 
 
+@router.get("/stage-sla-evidence")
+def stage_sla_evidence(ids: str, db=Depends(session)):
+    if not re.fullmatch(r"[1-9]\d{0,14}(?:,[1-9]\d{0,14}){0,49}", ids):
+        raise HTTPException(422, "Invalid lead IDs")
+    from app.stage_sla_evidence import evidence
+    return evidence(db, [int(value) for value in ids.split(",")])
+
+
 @router.get("/journal")
 def journal(db=Depends(session)):
     labels={"ready":"Запланировано","blocked":"Заблокировано","pending":"Принято провайдером",

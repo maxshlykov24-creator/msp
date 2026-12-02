@@ -690,7 +690,7 @@ export function DealWorkspace({
             <Field
               label="Отложка до"
               required={stage === "Товар отложен"}
-              hint={holdPaymentError(paid) || (isPaidHold(paid) ? "Платная отложка — 14 дней" : "Бесплатная отложка — 1 день")}
+              hint={holdPaymentError(paid) || (isPaidHold(paid) ? "Платная отложка — до 7 дней" : "Бесплатная отложка — 1 день")}
             >
               <DatePicker
                 className="input"

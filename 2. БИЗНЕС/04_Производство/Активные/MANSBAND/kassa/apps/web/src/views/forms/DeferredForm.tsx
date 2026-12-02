@@ -253,7 +253,7 @@ export function DeferredForm({ onDone, onBack = onDone }: { onDone: () => void; 
           <Field label="Дата отложки">
             <DatePicker className="input opacity-70" readOnly value={reservedAt} />
           </Field>
-          <Field label="Отложка до" required hint={holdPaymentError(totalPaid) || (isPaidHold(totalPaid) ? "Платная отложка — 14 дней" : "Бесплатная отложка — 1 день")}>
+          <Field label="Отложка до" required hint={holdPaymentError(totalPaid) || (isPaidHold(totalPaid) ? "Платная отложка — до 7 дней" : "Бесплатная отложка — 1 день")}>
             <DatePicker
               className="input"
               value={reservedUntil}

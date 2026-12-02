@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, ClipboardList } from "lucide-react";
-import { TASK_FLOW, TASK_QUEUES, taskDeadline, type Task } from "@kassa/shared";
+import { TASK_FLOW, TASK_QUEUES, taskDueLabel, isTaskOverdue, taskDeadline, type Task } from "@kassa/shared";
 import { api } from "../api/client";
 import { Button, Modal } from "./ui";
 import { CreateTaskForm, type CreatedTask } from "./CreateTaskForm";
@@ -17,8 +17,7 @@ function dueOf(task: Task): string {
 }
 
 function isOverdue(task: Task, today: string): boolean {
-  const due = dueOf(task);
-  return task.status === "pending" && /^\d{4}-\d{2}-\d{2}$/.test(due) && due < today;
+  return isTaskOverdue(task, today);
 }
 
 function assigneeOf(task: Task): string {
@@ -37,7 +36,7 @@ function TaskLine({ task, today, onOpen }: { task: Task; today: string; onOpen: 
       <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[12px] text-mute">
         <span>{kind}</span>
         <span>{assigneeOf(task)}</span>
-        {due && <span className={overdue ? "text-red-300" : ""}>{overdue ? "Просрочено · до" : "до"} {due.split("-").reverse().join(".")}</span>}
+        {due && <span className={overdue ? "text-red-300" : ""}>{overdue ? "Просрочено · до" : "до"} {taskDueLabel(task)}</span>}
         {task.status === "cancelled" && <span>отменена</span>}
         {task.status === "done" && task.completedAt && (
           <span>готово {task.completedAt.slice(0, 10).split("-").reverse().join(".")}</span>

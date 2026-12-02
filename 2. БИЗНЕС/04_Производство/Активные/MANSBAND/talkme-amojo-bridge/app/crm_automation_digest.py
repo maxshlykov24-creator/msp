@@ -86,6 +86,26 @@ def collect(c,now,held=frozenset()):
             'pipeline_names':{p:cat.pipelines[p]['name'] for p in PIPELINES}}
 
 
+def live_sla(now):
+    from app.crm_automation_worker import Settings as AutomationSettings
+    config=AutomationSettings()
+    response=httpx.get(config.kassa_url.rstrip("/")+"/api/internal/crm-automation/stage-sla",
+        headers={"X-Automation-Key":config.service_key.get_secret_value()},timeout=15)
+    response.raise_for_status()
+    data=response.json()
+    at=data["at"]
+    if data["stale"] or abs(at/1000-now.timestamp())>600 or set(map(int,data["scope"]))!=set(PIPELINES):
+        raise ValueError("incomplete_or_stale_sla")
+    def late(rows):
+        return sorted(({**r,"due":r["due"]//1000} for r in rows if r["due"]//1000 < at//1000),
+                      key=lambda r:(r["due"],str(r.get("id","")),r.get("lead_id") or 0))
+    missing={x["lead_id"] for x in data["issues"] if x.get("date_required")}
+    return {"stages":late(data["stages"]), "tasks":late(data["tasks"]),
+        "missing_dates":sorted(missing), "unavailable_tasks":[x["lead_id"] for x in data["issues"] if x["reason"]=="Карточка открытой задачи недоступна"],
+        "pipeline_names":{0:"Касса", **{int(k):v for k,v in data["pipelineNames"].items()}},
+        "at":datetime.fromtimestamp(at/1000,MSK)}
+
+
 def render(result,now):
     tasks,stages=result['tasks'],result['stages']
     lines=[f"Просрочки MANSBAND · {now.astimezone(MSK):%d.%m.%Y}",
@@ -101,8 +121,8 @@ def render(result,now):
         lines.extend(['',title+':'])
         for row in rows[:8]:
             due=datetime.fromtimestamp(row['due'],MSK).strftime('%d.%m.%Y')
-            label=f"Задача {row['id']}" if 'id' in row else row['stage']
-            lines.append(f"{label}, срок {due}: https://mansband.amocrm.ru/leads/detail/{row['lead_id']}")
+            label=f"Касса №{row['number']}" if row.get("source")=="cash" else f"Задача {row['id']}" if 'id' in row else row['stage']
+            lines.append(f"{label}, срок {due}" + (f": https://mansband.amocrm.ru/leads/detail/{row['lead_id']}" if row.get("lead_id") else ""))
         if len(rows)>8:lines.append(f"Ещё {len(rows)-8}.")
     body='\n'.join(lines)
     if len(body)>4000:raise ValueError('digest_too_long')
@@ -171,7 +191,8 @@ def tick(settings,now=None):
                 held=frozenset(db.scalars(select(MigrationEntry.lead_id).where(MigrationEntry.state.not_in(('preview','verified','rolled_back')))))
                 c=Clients(db,ReminderSettings());tg=None
                 try:
-                    body=render(collect(c,now,held),now)
+                    result=live_sla(now)
+                    body=render(result,result["at"])
                     if settings.mode=='live':tg=Telegram(get_settings().telegram_bot_token)
                     deliver(db,tg,settings.chat_id,now,body,preview=settings.mode!='live')
                 finally:

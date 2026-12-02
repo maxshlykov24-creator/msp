@@ -7,6 +7,7 @@ import {
   CENTRAL_WAREHOUSE,
   STORE_TO_WAREHOUSE,
   flowsForStage,
+  stageTaskDeadline,
   rentalEndPassed,
   taskFlowOf,
   taskTitle,
@@ -47,8 +48,9 @@ interface NewTask {
 
 /** Вставка задачи без дублей: idempotencyKey уникален в БД. */
 async function insertTask(input: NewTask, createdBy: string): Promise<void> {
-  const metadata = input.metadata
-    ? (JSON.parse(JSON.stringify(input.metadata)) as Record<string, unknown>)
+  const dates = stageTaskDeadline(input.kind, Date.now());
+  const metadata = input.metadata || Object.keys(dates).length
+    ? JSON.parse(JSON.stringify({ ...dates, ...input.metadata }))
     : null;
   const inserted = await db
     .insert(tasks)

@@ -168,6 +168,14 @@ function CrmReport({ page }: { page: ReportPage | null }) {
     function receiveReportMessage(event: MessageEvent) {
       const source = iframe.current?.contentWindow;
       if (!source || event.source !== source) return;
+      if (event.data?.type === "kassa-report-sla") {
+        const day = event.data.day;
+        if (day !== "" && !validDay(day)) return;
+        api.get<{snapshot: unknown}>("/stats/stage-sla"+(day ? "?date="+encodeURIComponent(day) : ""))
+          .then(data => { if (iframe.current?.contentWindow === source) source.postMessage({type:"kassa-report-sla-data",day,snapshot:data.snapshot},"*"); })
+          .catch(() => { if (iframe.current?.contentWindow === source) source.postMessage({type:"kassa-report-sla-data",day,snapshot:null},"*"); });
+        return;
+      }
       if (event.data?.type === "kassa-report-mailings") {
         window.location.hash = analyticsHref("mailings");
         return;

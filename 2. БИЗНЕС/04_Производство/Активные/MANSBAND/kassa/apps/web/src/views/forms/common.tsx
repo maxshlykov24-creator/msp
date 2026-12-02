@@ -1466,7 +1466,7 @@ export function useAutoReserveUntil(paid: number, total: number) {
 
   return {
     partial,
-    hint: holdPaymentError(paid) || (isPaidHold(paid) ? "Платная отложка — 14 дней, дату можно изменить" : "Бесплатная отложка — 1 день, дату можно изменить"),
+    hint: holdPaymentError(paid) || (isPaidHold(paid) ? "Платная отложка — до 7 дней" : "Бесплатная отложка — 1 день, дату можно изменить"),
     until,
     onChange: (value: string) => {
       setManual(true);

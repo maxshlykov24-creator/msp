@@ -12,6 +12,7 @@ import {
   isReturnSource,
   returnableItems,
   holdStageError,
+  newAgreementError,
   isPartialPayment,
   isPaidHold,
   stageDateError,
@@ -242,6 +243,8 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
       const invalid = financialDealError(requested as Deal, photos?.length ?? 0);
       if (invalid) return reply.code(400).send({message:invalid});
     }
+    const agreementError = newAgreementError(requested as Deal);
+    if (agreementError) return reply.code(400).send({ message: agreementError });
     const returnError = await validateReturnItems(requested as Deal);
     if (returnError) return reply.code(400).send({ message: returnError });
 
@@ -338,7 +341,7 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
 
       const financialError = financialDealError(merged);
       if (financialError) return reply.code(400).send({ message: financialError });
-      const holdError = holdStageError(merged);
+      const holdError = holdStageError(merged) || newAgreementError(merged, existing);
       if (holdError) return reply.code(400).send({ message: holdError });
       const dateError = stageDateError(merged);
       if (dateError) return reply.code(400).send({ message: dateError });
@@ -465,7 +468,7 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
     if (editError) return reply.code(editError.status).send({ message: editError.message });
     const financialError = financialDealError({ ...existing, ...parsed.data });
     if (financialError) return reply.code(400).send({ message: financialError });
-    const holdError = holdStageError({ ...existing, ...parsed.data });
+    const holdError = holdStageError({ ...existing, ...parsed.data }) || newAgreementError({ ...existing, ...parsed.data }, existing);
     if (holdError) return reply.code(400).send({ message: holdError });
     if (parsed.data.stage !== existing.stage && HOLD_DEAL_KINDS.includes(existing.kind) && AUTOMATIC_HOLD_STAGES.includes(parsed.data.stage)) return reply.code(400).send({ message: "Этот этап устанавливается после выполнения задачи" });
 

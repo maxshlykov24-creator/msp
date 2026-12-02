@@ -105,6 +105,10 @@ export function stageSla(lead, stage, entered, options = {}) {
     if (key === "hold" && !["Платная", "Бесплатная"].includes(paid)) out.missing.push("Вид отложки");
     const cap = key === "hold" && paid === "Бесплатная" ? dayEnd(entered, 1) : dayEnd(entered, 7);
     out.due = value ? dayEnd(value) : key === "promise" || ["Платная", "Бесплатная"].includes(paid) ? cap : null;
+    if (value && out.due > cap && entered >= (options.since ?? Infinity)) {
+      out.due = cap;
+      out.missing.push("Дата новой договорённости превышает норматив");
+    }
     action(key, out.due);
     if (value && out.due > cap) action("agreement_control", cap);
   } else if (key === "meeting") {
@@ -115,6 +119,7 @@ export function stageSla(lead, stage, entered, options = {}) {
   } else if (key === "rental" || key === "certificate") {
     const value = dated(key === "rental" ? 3322895 : 3169911) ?? options.verifiedDate;
     if (Number.isFinite(value)) {
+      out.missing = [];
       out.due = dayEnd(value);
       action(key, out.due, slaMidnight(value) + 10 * 3600000);
     }

@@ -1,3 +1,4 @@
+import { readStageSla } from "../services/stageSla.js";
 import { CRM_USER_PREFIX } from "../services/settings.js";
 import { getDirectoryUsers } from "../clients/amo.js";
 import type { FastifyInstance } from "fastify";
@@ -7,6 +8,15 @@ import { sql } from "../db/index.js";
 
 /** Authenticated automation contract. Promise details are requested separately. */
 export default async function crmAutomationRoutes(app: FastifyInstance) {
+  app.get("/internal/crm-automation/stage-sla", async(req,reply)=>{
+    const supplied=String(req.headers["x-automation-key"]??"");
+    const key=getEnv().CRM_AUTOMATION_SERVICE_KEY;
+    if(!key || Buffer.byteLength(key)!==Buffer.byteLength(supplied) || !timingSafeEqual(Buffer.from(key),Buffer.from(supplied)))
+      return reply.code(403).send({message:"Доступ запрещён"});
+    const snap=readStageSla();
+    if(!snap || snap.stale)return reply.code(503).send({message:"Ожидается свежий срез"});
+    return snap;
+  });
   app.post<{ Params: { leadId: string }; Body: { task_id?: number; occurrence?: string } }>(
     "/internal/crm-automation/leads/:leadId/courier-completed", {
       preHandler: async (req, reply) => {

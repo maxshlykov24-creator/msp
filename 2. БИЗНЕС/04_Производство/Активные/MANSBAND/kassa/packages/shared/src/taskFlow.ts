@@ -25,13 +25,52 @@ export function taskDeadline(task: {kind: string; metadata?: Record<string, unkn
   return day.toISOString().slice(0, 10);
 }
 
+export function stageTaskDeadline(kind: string, entryMs: number): Record<string, string> {
+  const local = new Date(entryMs + 3 * 3600000);
+  const end = (days: number) => Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate() + days + 1, -3) - 1000;
+  let due: number;
+  switch (kind) {
+    case "movement": due = entryMs + 4 * 86400000; break;
+    case "assemble_cdek": due = entryMs + 86400000; break;
+    case "reserve": due = end(0); break;
+    case "call_courier": due = end(1); break;
+    default: return {};
+  }
+  return { dueAt: new Date(due).toISOString(), dueDate: new Date(due + 3 * 3600000).toISOString().slice(0, 10) };
+}
+
+export function taskDueLabel(task: {kind:string; metadata?:Record<string,unknown>|null}): string {
+  const exact = task.metadata?.dueAt;
+  if (typeof exact === "string" && Number.isFinite(Date.parse(exact))) {
+    return new Intl.DateTimeFormat("ru-RU", {timeZone:"Europe/Moscow", day:"2-digit", month:"2-digit", year:"numeric", hour:"2-digit", minute:"2-digit"}).format(Date.parse(exact));
+  }
+  return taskDeadline(task).split("-").reverse().join(".");
+}
+
+export function isTaskOverdue(task: {kind:string; status:string; metadata?:Record<string,unknown>|null}, today: string, at = Date.now()): boolean {
+  if (task.status !== "pending") return false;
+  const exact = task.metadata?.dueAt;
+  if (typeof exact === "string" && Number.isFinite(Date.parse(exact))) return at > Date.parse(exact);
+  const due = taskDeadline(task);
+  return !!due && due < today;
+}
+
+export function newAgreementError(deal: Pick<Deal, "stage" | "kind" | "paid" | "actualUntil" | "reservedUntil" | "deferredUntil">, prior?: Pick<Deal, "stage" | "actualUntil" | "reservedUntil" | "deferredUntil">): string | null {
+  const promise = deal.stage === "Дано обещание";
+  if (!promise && (deal.stage !== "Товар отложен" || !isPaidHold(deal.paid ?? 0))) return null;
+  const until = promise ? deal.actualUntil : deal.reservedUntil || deal.deferredUntil;
+  const saved = promise ? prior?.actualUntil : prior?.reservedUntil || prior?.deferredUntil;
+  if (!until || (prior?.stage === deal.stage && until === saved)) return null;
+  return until.slice(0, 10) > defaultPromiseUntil() ? "Срок новой договорённости — до семи дней" : null;
+}
+
 export function holdPaymentError(paid: number): string | null {
   return paid > 0 && !isPaidHold(paid) ? "Для платной отложки внесите не менее 3 000 ₽" : null;
 }
 export function defaultPromiseUntil(today?: string): string { return defaultHoldUntil(PAID_HOLD_MINIMUM, today); }
 export function defaultHoldUntil(paid: number, today = new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Moscow" }).format(new Date())): string {
   const date = new Date(`${today}T12:00:00Z`);
-  date.setUTCDate(date.getUTCDate() + (isPaidHold(paid) ? 14 : 1));
+  date.setUTCDate(date.getUTCDate() + (isPaidHold(paid) ? 7 : 1));
   return date.toISOString().slice(0, 10);
 }
 
@@ -45,7 +84,7 @@ export function isPartialPayment(paid: number, total: number): boolean {
 
 /**
  * Срок «Отложка до» при сохранении.
- * Оплата от 3 000 ₽ — выбранная дата или две недели.
+ * Оплата от 3 000 ₽ — выбранная дата или семь дней.
  * Без оплаты и не «Успех» — уже сохранённая дата или следующий день.
  * Полная оплата и пустой заказ срок не назначают.
  */
