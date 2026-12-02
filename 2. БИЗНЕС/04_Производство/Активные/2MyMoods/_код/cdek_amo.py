@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -31,6 +32,8 @@ PREFIX = '/integrations/cdek/amo'
 MSK = dt.timezone(dt.timedelta(hours=3))
 ROOT = Path(os.environ.get('CDEK_AMO_STATE', '/var/lib/2my-cdek/amo'))
 UID = r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
+CRM_GATE = threading.Lock()
+next_crm_request = 0.0
 
 
 def atomic(path, data):
@@ -76,7 +79,27 @@ def amo_client():
     spec = importlib.util.spec_from_file_location('two_my_cdek_crm_client', path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.Amo()
+    return PacedCRM(module.Amo())
+
+
+class PacedCRM:
+    def __init__(self, client):
+        self.client = client
+
+    def req(self, method, path, body=None):
+        global next_crm_request
+        with CRM_GATE:
+            time.sleep(max(0, next_crm_request - time.monotonic()))
+            next_crm_request = time.monotonic() + 0.55
+        try:
+            code, data = self.client.req(method, path, body)
+        except (OSError, ValueError):
+            raise SyncError('amo_unavailable') from None
+        if code == 429:
+            with CRM_GATE:
+                next_crm_request = max(next_crm_request, time.monotonic() + 30)
+            raise SyncError('amo_http_429')
+        return code, data
 
 
 def crm(api, method, path, body=None):
@@ -327,6 +350,7 @@ def sync_one(api, carrier, lead, duplicates, apply):
             raise SyncError('existing_waybill_conflict')
         changes[fid] = val
     # Allow a historical shipment to be held without suppressing a later replacement.
+    day = target[DATE]
     before_sale = handed and day and lead.get('created_at') and day < dt.datetime.fromtimestamp(lead['created_at'], MSK).date().isoformat()
     won = handed and not before_sale and get('hold:' + str(lid)) != number
     if apply:
@@ -351,6 +375,10 @@ def batch(api, carrier, stages, hourly, apply):
     if not hourly and not events:
         return {}
     watched = tracked()
+    if not hourly:
+        events = {lid: rev for lid, rev in events.items() if watched.get(lid, {}).get('retry_at', 0) <= time.time()}
+        if not events:
+            return {}
     candidates = {}
     for lid in events:
         code, lead = api.req('GET', '/api/v4/leads/' + str(lid))
@@ -401,7 +429,15 @@ def batch(api, carrier, stages, hourly, apply):
             reason = exc.code if isinstance(exc, SyncError) else 'data_or_network_error'
             issues[lid] = reason
             if apply:
-                put(lid, dict(get(lid, {}), watch=True, error=reason))
+                transient = (reason in ('amo_unavailable', 'cdek_unavailable', 'source_changed_during_scan',
+                             'lead_changed_before_write', 'source_changed') or 'http_429' in reason
+                             or 'http_5' in reason or reason.startswith('amo_write_unconfirmed'))
+                saved = get(lid, {})
+                put(lid, dict(saved, watch=True, error=reason, retry_at=time.time()+60 if transient else 0))
+                if transient:
+                    if lid not in events:
+                        enqueue([lid])
+                    continue
         if apply and lid in events:
             with database() as db:
                 db.execute('delete from events where lead=? and revision=?', (lid, events[lid]))
@@ -558,7 +594,7 @@ def subscribe(api):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('command', choices=['preview', 'worker', 'subscribe', 'init', 'hold', 'release'])
+    parser.add_argument('command', choices=['preview', 'baseline', 'worker', 'subscribe', 'init', 'hold', 'release'])
     parser.add_argument('--lead', type=int)
     args = parser.parse_args()
     os.umask(0o077)
@@ -575,6 +611,21 @@ def main():
     stages = catalog(api)
     if args.command == 'subscribe':
         return subscribe(api)
+    if args.command == 'baseline':
+        initial = get('initial_handover')
+        if initial is None:
+            initial = []
+            for lid, number in open_shipments(api, stages).items():
+                if not re.fullmatch(r'[0-9]{5,20}', number):
+                    continue
+                entity = carrier.order(number)
+                _, day, handed = delivery(entity)
+                if handed:
+                    put('hold:' + str(lid), number)
+                    initial.append({'id': lid, 'date': day})
+            put('initial_handover', initial)
+        print(json.dumps(initial))
+        return
     if args.command in ('hold', 'release'):
         if not args.lead:
             parser.error('--lead required')
@@ -590,6 +641,8 @@ def main():
     if args.command == 'preview':
         print(json.dumps(batch(api, carrier, stages, True, False), ensure_ascii=False))
         return
+    if get('initial_handover') is None:
+        raise SyncError('initial_handover_not_checked')
     with (ROOT / 'worker.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         while True:

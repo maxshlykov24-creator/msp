@@ -29,6 +29,7 @@ COPY --from=build /app/apps/api/dist ./dist
 COPY --from=build /app/apps/api/reports ./reports
 COPY --from=build /app/apps/api/scripts/reconcile-crm-analytics.mjs ./scripts/reconcile-crm-analytics.mjs
 COPY --from=build /app/apps/api/scripts/crm-analytics-touch.mjs ./scripts/crm-analytics-touch.mjs
+COPY --from=build /app/apps/api/scripts/stage-sla-sync.mjs ./scripts/stage-sla-sync.mjs
 COPY --from=build /app/apps/api/drizzle ./drizzle
 COPY --from=build /app/apps/api/package.json ./package.json
 COPY --from=build /app/packages/shared/dist ./node_modules/@kassa/shared/dist

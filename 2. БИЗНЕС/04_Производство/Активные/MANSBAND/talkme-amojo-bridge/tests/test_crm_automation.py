@@ -272,7 +272,7 @@ def test_rule_dates_use_calendar_identity_across_pipeline_move():
     assert semantic_occurrence(rule, item, "old") == semantic_occurrence(rule, {**item,"pipeline_id":a.RENTAL}, "new")
     starts, due = task_times(rule, item, date-timedelta(days=3))
     assert starts.astimezone(a.MSK).hour == 10
-    assert due.astimezone(a.MSK) == datetime(2026, 11, 18, 23, 59, tzinfo=a.MSK)
+    assert due.astimezone(a.MSK) == datetime(2026, 11, 18, 23, 59, 59, tzinfo=a.MSK)
 
 
 def test_control_tasks_wait_for_sla_without_duplicate_execution():
@@ -280,7 +280,7 @@ def test_control_tasks_wait_for_sla_without_duplicate_execution():
     rule = next(r for r in RULES if r.id == "assembly_control")
     start = datetime(2026, 11, 17, 12, tzinfo=a.MSK)
     activate, due = task_times(rule, lead(), start)
-    assert activate == due == a.stamp(start+timedelta(hours=22))
+    assert activate == due == a.stamp(start+timedelta(days=1))
 
 
 def test_meeting_time_change_same_day_has_new_identity():

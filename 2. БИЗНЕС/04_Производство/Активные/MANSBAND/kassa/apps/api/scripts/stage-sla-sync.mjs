@@ -81,13 +81,14 @@ async function evidence(ids) {
     if(!res.ok)throw Error("SLA evidence HTTP "+res.status);
     const data=await res.json();
     if(!Array.isArray(data.jobs)||!Array.isArray(data.held)||!Array.isArray(data.owners))throw Error("invalid SLA evidence");
+    for(const id of part){held.delete(id); receipts.delete(id); owners.delete(id);}
     for(const id of data.held)held.add(id);
     for(const j of data.jobs)append(receipts,j.lead,j);
     for(const t of data.owners)append(owners,t.lead,t);
   }
 }
 
-const issues=[], actions=[], stages=[], tasks=[], scope={}, skipped={};
+const issues=[], actions=[], stages=[], tasks=[], scope={};
 function issue(id,stage,reason,date_required=false){issues.push({lead_id:id,stage,reason,date_required,owner:books.get(id)?.responsible_user_id||0});}
 const types={new:3946566,qualify:3946570,promise:3946574,wants_visit:2,wants_order:3946594,hold:3946586,meeting_reminder:2,visit_followup:2,transfer:3946582,reserve:3946582,assembly:3946594,courier:3946594,shipped:3946594,pickup:3946594,not_purchased:3946578,rental:3946590,certificate:1,agreement_control:1,failure:3946602,review_certificate:1};
 const messages={new:"Ответить клиенту и зафиксировать потребность",qualify:"Обработать потребность и согласовать следующий шаг",promise:"Выполнить согласованное обещание",wants_visit:"Назначить точную дату встречи",wants_order:"Согласовать дату и адрес отправки",hold:"Напомнить об отложке и согласовать дату визита",meeting_reminder:"Проверить напоминание и подтвердить дату встречи",visit_followup:"Проверить результат встречи и согласовать следующий шаг",shipped:"Проверить исполнение уведомления об отправке",pickup:"Проверить получение заказа в пункте выдачи",not_purchased:"Обработать причину невыкупа и согласовать повторную отправку",rental:"Проверить возврат аренды",certificate:"Проверить остаток сертификата в последний день действия",agreement_control:"Проверить действующую договорённость с клиентом",failure:"Зафиксировать причину отказа и обратную связь",review_certificate:"Уточнить по документу выпуска срок действия сертификата и заполнить дату в карточке"};
@@ -245,11 +246,11 @@ function calculate(lead) {
   if(policy.key==="certificate" && !policy.due) {
     policy.tasks.push({kind:"review_certificate",start:now,due:slaMidnight(now,2)-1000});
   }
-  if(lead.status_id===143 && SLA_PIPELINES.includes(lead.pipeline_id))policy.tasks=[{kind:"failure",due:entry.at+day,start:entry.at}];
+  if(lead.status_id===143 && SLA_PIPELINES.includes(lead.pipeline_id) && ["Не было размера","Нет в ассортименте","Много перешивать","Не устроило качество","Не нравится крой","Другое"].includes(field(lead,3134051)))policy.tasks=[{kind:"failure",due:entry.at+day,start:entry.at}];
   for(const a of policy.tasks){
     if(a.start>now)continue;
     const k=a.kind;
-    if(k==="certificate" && !cert){issue(lead.id,stage,"Подтвердить остаток и статус сертификата");continue;}
+    if(k==="certificate" && (!cert || Number(cert.balance)<=0)){issue(lead.id,stage,"Подтвердить остаток и статус сертификата");continue;}
     const link=links[0];
     const jobs=receipts.get(lead.id)||[];
     const date=slaDate(lead,3382311);
@@ -274,8 +275,11 @@ function calculate(lead) {
     const marker="[MB-SLA:"+key+"]";
     const own=group.filter(t=>t.text?.includes(marker));
     const native=group.filter(t=>kindOf(t)===k);
-    const matching=own.length?own:native;
-    if(matching.some(t=>t.is_completed))continue;
+    const matching=[...new Map([...own,...native].map(t=>[t.id,t])).values()];
+    if(matching.some(t=>t.is_completed)){
+      if(matching.some(t=>!t.is_completed))issue(lead.id,stage,"Открыта задача по уже выполненному действию");
+      continue;
+    }
     if(k==="review_certificate" && matching.length)continue;
     if(matching.length>1){issue(lead.id,stage,"Несколько задач для одного действия");continue;}
     const t=matching[0];
@@ -317,7 +321,7 @@ function cashObligations(){
          due:slaMidnight(new Date(t.deal_created).getTime(),1)-1000,owner:t.assignee_role};
       actions.push(a);
     }
-    if(a)due=a.due;
+    if(!due && !a)issue(lead,t.stage,"У открытой кассовой задачи не подтверждён срок");
     if(due)tasks.push({id:t.id,lead_id:lead,number:t.number,stage:t.stage,pipeline_id:current?.pipeline_id??0,source:"cash",owner:0,role:t.assignee_role,due});
   }
 }
@@ -329,9 +333,24 @@ function fingerprint(l) {
   const relevant=[3169911,3815335,3810739,3810737,3382311,3185681,3322895,3135463];
   return hash(JSON.stringify([l.pipeline_id,l.status_id,l.responsible_user_id,l.updated_at,relevant.map(id=>field(l,id))]));
 }
+function evidenceStamp(id){
+  const values = [...(owners.get(id)||[]), ...(receipts.get(id)||[])].map(r=>JSON.stringify(r)).sort();
+  return hash(JSON.stringify([held.has(id),values]));
+}
 async function freshProof(a){
   const l=await amo("/leads/"+a.lead);
   if(l.id!==a.lead || guard(l) || fingerprint(l)!==a.leadHash)return false;
+  if(a.evidenceHash){
+    await evidence([a.lead]);
+    if(held.has(a.lead) || evidenceStamp(a.lead)!==a.evidenceHash)return false;
+  }
+  if(a.kind==="certificate" || a.kind==="review_certificate"){
+    const certNumber=String(field(l,3135463)||"");
+    const fresh=await sql`select c.number,c.valid_until,c.balance,c.status from certificates c left join certificate_numbers n on n.number=c.number
+      where c.number::text=${certNumber} or n.source_key=${"amo:32417154:"+a.lead} or c.buyer_deal_number in (select number from deals where amo_lead_id=${a.lead})`;
+    const initial=chooseCert(l,bindings.get(a.lead)||[]);
+    if(fresh.length>1 || (!!initial!==!!fresh.length) || (initial && ["number","status","balance","valid_until"].some(k=>String(initial[k])!==String(fresh[0][k]))))return false;
+  }
   const rows=await sql`select number,stage,coalesce(data->>'isTest','false') as test,data->>'amoEditOutbox' as outbox from deals where amo_lead_id=${a.lead}`;
   if(rows.length>1 || rows.some(r=>r.test==="true"||r.outbox||cashTests.has(r.number)))return false;
   const old=bindings.get(a.lead)||[];
@@ -398,9 +417,16 @@ async function run(){
     for(const lead of books.values())calculate(lead);
     cashObligations();
     if((apply||save) && !fs.existsSync(path.join(dir,"stage-sla-effective.json"))) write("stage-sla-effective.json",durablePolicy);
+    for(const item of Object.values(journal).filter(j=>j.state==="pending")){
+      const ts=[...(tasksByLead.get(item.lead)||[]),...(completed.get(item.lead)||[])];
+      const matches=ts.filter(t=>item.op==="create"?t.text?.includes(item.marker):t.id===item.id);
+      if(matches.length===1 && matches[0].complete_till===item.due){
+        if(apply){item.id=matches[0].id;item.state="verified";write("stage-sla-journal.json",journal);}
+      }else issue(item.lead,"","Требуется подтверждение предыдущей записи задачи");
+    }
     const snapshot={at:now,scope,pipelineNames,stages,tasks,issues};
     for(const a of actions){
-      if(a.lead && books.has(a.lead))a.leadHash=fingerprint(books.get(a.lead));
+      if(a.lead && books.has(a.lead)){a.leadHash=fingerprint(books.get(a.lead));a.evidenceHash=evidenceStamp(a.lead);}
       a.taskHash=signature(tasksByLead.get(a.lead)||[]);
       a.doneHash=signature(completed.get(a.lead)||[]);
     }

@@ -179,7 +179,6 @@ def tick(settings,now=None):
     if settings.mode=='off' or now.astimezone(MSK).hour!=12:return
     if not settings.chat_id:raise ValueError('missing_digest_chat')
     from app.database import get_engine,get_session_factory
-    from app.reservation_reminders import Clients,ReminderSettings
     from app.config import get_settings
     with get_engine().connect() as lock:
         if not lock.execute(text('SELECT pg_try_advisory_lock(:key)'),{'key':LOCK}).scalar():return
@@ -188,15 +187,13 @@ def tick(settings,now=None):
                 key=f'{settings.chat_id}:{now.astimezone(MSK).date()}'
                 prior=db.get(Digest,key)
                 if prior and prior.state!='planned':return
-                held=frozenset(db.scalars(select(MigrationEntry.lead_id).where(MigrationEntry.state.not_in(('preview','verified','rolled_back')))))
-                c=Clients(db,ReminderSettings());tg=None
+                tg=None
                 try:
                     result=live_sla(now)
                     body=render(result,result["at"])
                     if settings.mode=='live':tg=Telegram(get_settings().telegram_bot_token)
                     deliver(db,tg,settings.chat_id,now,body,preview=settings.mode!='live')
                 finally:
-                    c.close()
                     if tg:tg.close()
         finally:lock.execute(text('SELECT pg_advisory_unlock(:key)'),{'key':LOCK})
 
