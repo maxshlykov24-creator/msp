@@ -782,7 +782,7 @@ def test_vk_dispatch_without_phone_and_callback(db,transport,monkeypatch):
 @pytest.mark.parametrize("scenario,expected", [
     ("old", "closed"), ("fresh", "within_48h"), ("recent_activity", "recent_activity"),
     ("unread", "unread_or_in_progress"), ("closed", "closed"),
-    ("wrong_owner", "other_sale"), ("ambiguous", "no_unique_conversation"),
+    ("other_active", "other_active"), ("wrong_owner", "other_sale"), ("ambiguous", "no_unique_conversation"),
     ("moved", "conversation_binding_changed"), ("open_sale", "sale_not_closed_or_contact_changed"),
 ])
 def test_review_talk_closes_only_after_verified_quiet_period(db, transport, monkeypatch, scenario, expected):
@@ -818,9 +818,13 @@ def test_review_talk_closes_only_after_verified_quiet_period(db, transport, monk
             return {"_embedded":{"events":events}}
         if path.endswith("/talks/801"): return talk.copy()
         if path == "/api/v4/contacts":
-            return {"_embedded":{"contacts":[{"id":702,"_embedded":{"leads":[{"id":17}]}}]}}
+            linked = [{"id":17}] + ([{"id":24}] if scenario == "other_active" else [])
+            return {"_embedded":{"contacts":[{"id":702,"_embedded":{"leads":linked}}]}}
         if path == "/api/v4/leads":
-            return {"_embedded":{"leads":[{"id":17,"status_id":142,"closed_at":ts}]}}
+            deals = [{"id":17,"status_id":142,"closed_at":ts}]
+            if scenario == "other_active":
+                deals.append({"id":24,"status_id":10})
+            return {"_embedded":{"leads":deals}}
         assert path in ("/api/v4/leads/17", "/api/v4/leads/18")
         return {"id":int(path.rsplit("/",1)[1]), "status_id":10 if scenario=="open_sale" else 142,
                 "_embedded":{"contacts":[{"id":702,"is_main":True}]}}
