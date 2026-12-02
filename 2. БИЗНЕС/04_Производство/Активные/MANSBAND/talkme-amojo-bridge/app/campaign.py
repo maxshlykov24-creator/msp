@@ -34,7 +34,7 @@ PERSON_ATTENTION = (
     'interrupted_or_unknown_send', 'network_result_unknown', 'provider_confirmation_missing',
     'provider_bad_contact', 'provider_result_unknown', 'late_text_confirmation', 'contact_phone_changed', 'campaign_stage_changed',
     'no_safe_campaign_chat', 'campaign_chat_binding_changed', 'campaign_text_field_in_use',
-    'campaign_text_layout_mismatch', 'campaign_text_readback_mismatch',
+    'campaign_text_layout_mismatch', 'campaign_text_readback_mismatch', 'campaign_exact_text_already_claimed',
 )
 BUNDLE_STATES = ('prepared', 'pending', 'inflight', 'photo_ready', 'crm_inflight')
 ACCOUNT_ERRORS = {'SPAM', 'MESSAGES_IS_SPAM', 'CHANNEL_BLOCKED', 'CHANNEL_LIMIT_EXCEEDED'}
@@ -302,6 +302,11 @@ def bad_contact(db, j, p, code='BAD_CONTACT'):
     db.commit()
     return 'absent' if j.state == 'prepared' else 'halt'
 
+def exact_text_key(channel, transport, body, address):
+    encoded = json.dumps([channel, transport, body, address], ensure_ascii=False).encode()
+    return 'collection-exact-' + hashlib.sha256(encoded).hexdigest()
+
+
 def match_native_callback(db, message):
     from app.message_templates import body_hash, recipient_hash
     try:
@@ -315,6 +320,17 @@ def match_native_callback(db, message):
                  recipient_hash('username',contact.get('username'))}
     if message.get('chatType')=='whatsapp':
         addresses.add(recipient_hash('phone',message['chatId']))
+    keys = [exact_text_key(message.get('channelId'), message.get('chatType'), message['text'], addr)
+            for addr in addresses if addr]
+    receipts = list(db.scalars(select(Control).where(Control.id.in_(keys)).with_for_update()))
+    for row in receipts:
+        started = datetime.fromisoformat(row.data['started'])
+        if started - timedelta(seconds=60) <= at <= started + timedelta(minutes=5):
+            ids = set(row.data.get('messages', []))
+            ids.add(str(message['messageId']))
+            row.data = {**row.data, 'messages': sorted(ids)}
+    if receipts:
+        db.commit()
     matches = []
     for p in db.scalars(select(Part).where(Part.reason==NATIVE_TEXT, Part.message_id=='',
             Part.at.between(at-timedelta(minutes=5),at+timedelta(seconds=60)))):
@@ -341,6 +357,10 @@ def bound_native_echo(db, c, j, p):
     if len(echoes)!=1 or (p.message_id and p.message_id!=echoes[0].id):
         return None
     echo = echoes[0]
+    if route.get('exact_text_key'):
+        receipt = db.get(Control, route['exact_text_key'])
+        if not receipt or receipt.data.get('messages') != [echo.id]:
+            return None
     if db.scalar(select(Part.id).where(Part.message_id==echo.id, Part.id!=p.id).limit(1)):
         return None
     when = int(aware(echo.at).timestamp())
@@ -457,9 +477,13 @@ def collection_text_fields(body, source, layout):
 
 def collection_field_values(lead, fields, desired):
     from app.message_templates import entries
-    return {str(fid): [v.get(key) for v in entries(lead, fid)]
-            for fid in fields for key in ['enum_id' if fid == fields[0] else 'value']
-            if fid in desired or entries(lead, fid)}
+    result = {}
+    for fid in fields:
+        values = entries(lead, fid)
+        if fid in desired or values:
+            attribute = 'enum_id' if fid == fields[0] else 'value'
+            result[str(fid)] = [v.get(attribute) for v in values]
+    return result
 
 
 def prepare_campaign_bot(db, j, c, route, position, config):
@@ -534,6 +558,16 @@ def prepare_campaign_bot(db, j, c, route, position, config):
         return None,'halt'
     routes = [dict(r) for r in j.snapshot['routes']]
     routes[position]['deal_source_id'] = config['channels'][route['transport']]['source']
+    if layout:
+        from app.message_templates import recipient_hash
+        kind, value = next((k, v) for k, v in route['recipient'].items() if v)
+        key_id = exact_text_key(route['channelId'], route['transport'], body, recipient_hash(kind, value))
+        existing = db.get(Control, key_id)
+        if existing:
+            stop(db,j,'campaign_exact_text_already_claimed')
+            return None,'halt'
+        db.add(Control(id=key_id, data={'started':now().isoformat(), 'messages':[]}))
+        routes[position]['exact_text_key'] = key_id
     j.snapshot = {**j.snapshot,'routes':routes,'prepared_deal_text':body}
     if layout:
         j.snapshot = {**j.snapshot, 'prepared_deal_fields': expected}

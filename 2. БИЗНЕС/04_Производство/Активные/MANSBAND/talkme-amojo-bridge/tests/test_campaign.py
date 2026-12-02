@@ -141,6 +141,29 @@ def test_existing_text_field_is_preserved_and_no_bot_runs(db,native):
     assert n.j.reason=='campaign_text_field_in_use' and not n.calls
     assert n.lead['custom_fields_values'][0]['values'][0]['value']=='another workflow'
 
+@pytest.mark.parametrize('received, exact', [('Проверка🎁\n\nТекст🙌🏻', True),
+                                            ('Проверка🎁 Текст🙌🏻', False)])
+def test_collection_bot_requires_verbatim_provider_echo(db, native, received, exact):
+    n = native
+    expected = 'Проверка🎁\n\nТекст🙌🏻'
+    row = db.get(m.Control, m.DEAL_ROUTING)
+    row.data = {**row.data, 'message_layout': {'fields': [31, 32, 33, 34], 'bot': 77,
+                'options': [{'source': 42, 'enum': 123, 'message': '{{lead.cf.32}}🎁\n\n{{lead.cf.33}}🙌🏻'}]}}
+    n.j.snapshot = {**n.j.snapshot, 'text': expected}
+    db.commit()
+    assert m.send_part(db, n.j, n.c, 0, 'text', 'asset') == 'pending'
+    assert n.calls == [('/api/v4/bots/77/run', {'entity_type':'leads', 'entity_id':123})]
+    saved = n.j.snapshot
+    n.j.snapshot = {**saved, 'text': received}
+    db.commit()
+    n.echo()
+    n.j.snapshot = {**n.j.snapshot, 'text': expected}
+    db.commit()
+    m.reconcile(db, n.c)
+    assert bool(n.j.sent_at) == exact
+    assert not n.c.wz.posts
+
+
 def test_native_photo_stops_when_chat_moves_after_text_confirmation(db,native):
     n=native
     m.send_part(db,n.j,n.c,0,'text','asset')
