@@ -175,7 +175,7 @@ function detail(deal, back, replyCutoff) {
   if (deal.result === "Провал") props.push(["Причина провала", deal.reason]);
   if (deal.kassaNumber) props.push(["Заявка кассы", String(deal.kassaNumber)]);
   const history = (deal.history ?? []).map((event) => `<li>${esc(event.stage)}<small>${stamp(event.at)}</small></li>`).join("");
-  const tasks = (deal.tasks ?? []).map((task) => `<div class="dlgrow"><span class="taskname">${esc(task.name)}${page === "quality" ? `<br><small>${esc(taskStageLabel(deal, task))}</small>` : ""}</span><strong>Срок ${stamp(task.due)}<br><small class="tiny">${task.done ? "Обновлена " + stamp(task.done) : "Ещё открыта"}</small></strong></div>`).join("");
+  const tasks = (deal.tasks ?? []).map((task) => `<div class="dlgrow"><span class="taskname">${page === "quality" ? stageBadge(taskStage(deal, task)) + "<br>" : ""}${esc(task.name)}</span><strong>Срок ${stamp(task.due)}<br><small class="tiny">${task.done ? "Обновлена " + stamp(task.done) : "Ещё открыта"}</small></strong></div>`).join("");
   const audit = replyAudit([deal], tz, page === "quality" ? qualityScope(bounds().from) : null);
   const backButton = typeof back === "function" ? `<p class="actions"><button class="back" ${reg(() => back(), true)}>К списку</button></p>` : "";
   show("Заявка " + deal.id, deal.result ?? "В работе", backButton + `<p><a class="link" href="https://mansband.amocrm.ru/leads/detail/${deal.id}" target="_blank" rel="noreferrer">Открыть в amoCRM</a>${deal.kassaNumber ? ` · <a class="link" href="https://mansband-kassa.ru/#board/all/all/${deal.kassaNumber}" target="_blank" rel="noreferrer">Заявка кассы ${deal.kassaNumber}</a>` : ""}</p>` + props.map(([key, value]) => `<div class="dlgrow"><span>${esc(key)}</span><strong>${esc(value)}</strong></div>`).join("") + replyRows(deal, replyCutoff ?? audit.cutoff) + `<h3 class="sectiontitle">История этапов</h3>${history ? `<ol class="timeline">${history}</ol>` : empty(deal.historyComplete ? "Смен этапа нет." : "История этапа неполная.")}` + (tasks ? `<h3>Задачи</h3>${tasks}` : ""), 0, typeof back === "function" ? back : null);
@@ -441,7 +441,10 @@ function crmSelection(extraFilter = "") {
 }
 function metric(name, value, sub, fn, tone = "") { return `<button class="metric" ${reg(fn)}><span>${name}</span><strong class="${tone}">${value}</strong><small>${sub}</small></button>`; }
 const panel = (title, text, body) => `<section class="panel"><h2>${title}</h2>${text ? `<p class="note aside">${text}</p>` : ""}${body}</section>`;
-function barRow(label, count, total, fn, sub = "", rowClass = "") { return `<button class="stage bar-row${rowClass ? " " + rowClass : ""}" ${reg(fn)}><span>${esc(label)}${sub ? `<small>${esc(sub)}</small>` : ""}</span><span class="track"><i style="width:${total ? 100 * count / total : 0}%"></i></span><span class="alignr"><b>${count}</b><small>${percent(count, total)}</small></span></button>`; }
+function barRow(label, count, total, fn, sub = "", stage = null) {
+  const title = stage ? `${stageBadge(stage)}<span class="task-title">${esc(label)}</span>` : esc(label);
+  return `<button class="stage bar-row${stage ? " taskname" : ""}" ${reg(fn)}><span>${title}${sub ? `<small>${esc(sub)}</small>` : ""}</span><span class="track"><i style="width:${total ? 100 * count / total : 0}%"></i></span><span class="alignr"><b>${count}</b><small>${percent(count, total)}</small></span></button>`;
+}
 function missingSource(title, reason) { show(title, "Нет источника", `<p class="note">${esc(reason)}</p>`); }
 const SOURCE_ORDER = [["all", "Все заявки"], ["target", "Целевые"], ["qual", "Квалы"], ["success", "Успех"], ["fail", "Провал"]];
 function breakdownTableHtml(records, period, byReason = false) {
@@ -511,17 +514,26 @@ function generalReport() {
   }
   return html;
 }
-function taskStageLabel(deal, task) {
-  if (!Number.isFinite(task.createdAt) || !deal.historyComplete) return "Этап не определён";
-  const stage = stageAt(deal, task.createdAt);
-  if (!stage) return "Этап не определён";
-  const simultaneous = deal.history.filter(event => event.at === task.createdAt);
-  if (new Set(simultaneous.map(event => event.stage)).size > 1) return "Несколько этапов в момент постановки";
-  const previous = simultaneous.length ? stageAt(deal, task.createdAt - 1) : "";
-  if (previous && previous !== stage) {
-    return "При переходе на этап «" + stage + "»";
+function taskStage(deal, task) {
+  const unknown = { name: "Этап не определён", color: "" };
+  if (!Number.isFinite(task.createdAt) || !deal.historyComplete) return unknown;
+  const event = deal.history.findLast(item => item.at <= task.createdAt && item.stage);
+  if (!event) return unknown;
+  const sameTime = deal.history.filter(item => item.at === task.createdAt);
+  const simultaneous = new Set(sameTime.map(item => JSON.stringify([item.pipelineId ?? deal.pipelineId, item.stage])));
+  if (simultaneous.size > 1) return { name: "Этап неоднозначен", color: "" };
+  const color = meta.stageColors?.[event.pipelineId ?? deal.pipelineId]?.[event.stage] ?? "";
+  return { name: event.stage, color };
+}
+function stageBadge({ name, color }) {
+  let style = "";
+  if (/^#[0-9a-f]{6}$/i.test(color)) {
+    const rgb = color.slice(1).match(/../g).map(channel => parseInt(channel, 16) / 255);
+    const [r, g, b] = rgb.map(value => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
+    const text = 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.179 ? "#000" : "#fff";
+    style = ` style="--stage-color:${color};--stage-text:${text}"`;
   }
-  return "Этап при постановке · " + stage;
+  return `<span class="task-stage"${style}>${esc(name)}</span>`;
 }
 function qualityReport() {
   const consultantControl = selectFilter("manager", "Консультант", qualityOptions);
@@ -573,18 +585,17 @@ function groupPanel(title, rows, tasks = false) {
   const groups = new Map();
   for (const row of rows) {
     const name = tasks ? row.task.name : row.stage;
-    const stage = tasks ? taskStageLabel(row.deal, row.task) : "";
+    const stage = tasks ? taskStage(row.deal, row.task) : null;
     const key = JSON.stringify([name, stage]);
     if (!groups.has(key)) groups.set(key, { name, stage, deals: [] });
     groups.get(key).deals.push(row.deal);
   }
   const entries = [...groups.values()].sort((a, b) => b.deals.length - a.deals.length);
   const buttons = entries.map(({ name, stage, deals }) => {
-    const caption = [stage, dealCount(deals)].filter(Boolean).join(" · ");
-    const open = tasks
-      ? () => occurrenceList(name + " · " + stage, deals, "задача", "задачи", "задач")
+    const open = stage
+      ? () => occurrenceList(name + " · " + stage.name, deals, "задача", "задачи", "задач")
       : () => occurrenceList(name, deals, "этап", "этапа", "этапов");
-    return barRow(name, deals.length, rows.length, open, caption, tasks ? "taskname" : "");
+    return barRow(name, deals.length, rows.length, open, stage ? "" : dealCount(deals), stage);
   });
   return panel(title, "", buttons.length ? `<div class="stack">${buttons.join("")}</div>` : empty("Таких записей нет."));
 }

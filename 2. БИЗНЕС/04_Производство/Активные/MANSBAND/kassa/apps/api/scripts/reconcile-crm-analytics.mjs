@@ -116,6 +116,13 @@ function statusMap(pipelines) {
   return { names, types };
 }
 
+function stageColorsFrom(pipelines) {
+  return Object.fromEntries(pipelines.filter(pipeline => REPORT_PIPELINES.includes(pipeline.id)).map(pipeline => {
+    const colored = (pipeline._embedded?.statuses ?? []).filter(status => /^#[0-9a-f]{6}$/i.test(status.color));
+    return [pipeline.id, Object.fromEntries(colored.map(status => [canonicalStage(status.name), status.color]))];
+  }));
+}
+
 function historyFrom(events, names, created) {
   const sorted = [...events].sort((a, b) => a.created_at - b.created_at || String(a.id).localeCompare(String(b.id)));
   const history = [];
@@ -800,6 +807,7 @@ const meta = {
   chat: weekIds.every((id) => checkpoint.leads[id]?.messagesComplete) ? "wazzup" : "missing",
   digest,
   liveStages: stages,
+  stageColors: stageColorsFrom(pipelines),
   chains: {
     effectOff: chain("effect", "off", new Set(stages)),
     effectOn: chain("effect", "on", new Set(stages)),
