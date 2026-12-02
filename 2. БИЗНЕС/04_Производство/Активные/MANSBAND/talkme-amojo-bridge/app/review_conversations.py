@@ -7,6 +7,7 @@ import httpx
 from sqlalchemy import String, cast, or_, select
 
 from app import message_templates as templates
+from app import terminal_conversations as terminal
 from app.pipeline_guard import migration_blocked
 from app.reservation_reminders import ReminderEvent, SUCCESS, primary_contact
 from app.stage_notifications import ORIGINS
@@ -179,6 +180,11 @@ def close_candidate(db, c, job, stamp, *, apply=False):
     quiet_until = max(at, talk["updated_at"]) + int(QUIET.total_seconds())
     if quiet_until > ts:
         return "recent_activity", quiet_until, talk_id
+    state, closed_at = terminal.ownership(c, {talk_id: talk})[talk_id]
+    if state != "eligible":
+        return state, ts + 3600, talk_id
+    if ts < closed_at + terminal.GRACE:
+        return "within_48h", closed_at + terminal.GRACE, talk_id
     if not apply:
         return "would_close", ts + 60, talk_id
     result = c.amo.post(talk_url + "/close", json={"force_close": True})
@@ -192,6 +198,7 @@ def close_candidate(db, c, job, stamp, *, apply=False):
 
 def sweep(db, c, stamp):
     """Run under the template worker lock; page the backlog without delaying sends."""
+    terminal.sweep_events(db, c, stamp)
     op = templates.Operation
     job = templates.Job
     eligible = select(job).outerjoin(op, op.id == PREFIX + cast(job.id, String)).where(

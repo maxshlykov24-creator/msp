@@ -802,6 +802,7 @@ def test_review_talk_closes_only_after_verified_quiet_period(db, transport, monk
     ts = int(sent.timestamp())
     talk = {"talk_id":801, "entity_type":"lead", "entity_id":17, "contact_id":702,
             "status":"in_work", "is_read":True, "updated_at":ts}
+    talk["_embedded"] = {"contacts":[{"id":702}], "leads":[{"id":17}], "customers":[]}
     if scenario == "unread": talk["is_read"] = False
     if scenario == "closed": talk["status"] = "closed"
     if scenario == "moved": talk["entity_id"] = 19
@@ -816,6 +817,10 @@ def test_review_talk_closes_only_after_verified_quiet_period(db, transport, monk
                 events.append({**event, "value_after":[{"message":{"talk_id":802,"origin":"com.wazzup24-1"}}]})
             return {"_embedded":{"events":events}}
         if path.endswith("/talks/801"): return talk.copy()
+        if path == "/api/v4/contacts":
+            return {"_embedded":{"contacts":[{"id":702,"_embedded":{"leads":[{"id":17}]}}]}}
+        if path == "/api/v4/leads":
+            return {"_embedded":{"leads":[{"id":17,"status_id":142,"closed_at":ts}]}}
         assert path in ("/api/v4/leads/17", "/api/v4/leads/18")
         return {"id":int(path.rsplit("/",1)[1]), "status_id":10 if scenario=="open_sale" else 142,
                 "_embedded":{"contacts":[{"id":702,"is_main":True}]}}

@@ -33,7 +33,7 @@ class Lab:
         if not self.allowed or any(x<=0 for x in self.allowed):raise RuntimeError('Private user allowlist required')
         self.runtime=ROOT/'runtime';self.runtime.mkdir(exist_ok=True)
         self.store=Storage(self.runtime/'lab.sqlite3');self.planner=Planner(cfg,self.store)
-        self.tg=httpx.AsyncClient(timeout=40,proxy=cfg.get('LAB_PROXY') or None,trust_env=False)
+        self.tg=httpx.AsyncClient(timeout=40,trust_env=False)
         self.catalog=json.loads((ROOT/'catalog.json').read_text())
     async def api(self,method,**payload):
         r=await self.tg.post('https://api.telegram.org/bot'+self.token+'/'+method,json=payload)
