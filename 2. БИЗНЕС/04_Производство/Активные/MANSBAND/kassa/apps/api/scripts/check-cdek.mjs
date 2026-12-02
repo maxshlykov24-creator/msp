@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { interpret, field, targetStage } from "../src/services/cdekPolicy.ts";
@@ -79,6 +79,34 @@ try{
   assert.equal(await validNotice(crmLead.id,uid),sale);assert.ok(await documentAllowed(crmLead.id,uid));
   await runSync(true);assert.equal(writes,1);assert.equal(notices,1);
   fail=true;await runSync(true);assert.equal(writes,1);fail=false;
+  delete payload.entity.planned_delivery_date;await runSync(true);
+  assert.ok(!crmLead.custom_fields_values.some(f=>f.field_id===field.date));
+  // Exercise document permissions through a normal login against the isolated database.
+  const {default:Fastify}=await import("fastify");
+  const server=Fastify();
+  await server.register((await import("../src/plugins/auth.ts")).default);
+  await server.register((await import("../src/routes/auth.routes.ts")).default,{prefix:"/api"});
+  await server.register((await import("../src/routes/cdek.routes.ts")).default,{prefix:"/api"});
+  const {createUser,changePassword}=await import("../src/services/auth.ts");
+  const login="cdek-qa-"+randomUUID(),initial=randomUUID(),password=randomUUID();
+  const {user}=await createUser({login,password:initial,name:"CDEK QA",role:"consultant"});
+  const file="/api/cdek/doc/"+crmLead.id+"/"+uid+"/invoice/file";
+  try {
+    const loginAsStaff=async(pass)=>(await server.inject({method:"POST",url:"/api/auth/login",payload:{login,password:pass}})).json().token;
+    assert.equal((await server.inject(file)).statusCode,401);
+    const getFile=(url,token)=>server.inject({url,headers:{authorization:"Bearer "+token}});
+    assert.equal((await getFile(file,await loginAsStaff(initial))).statusCode,403);
+    assert.equal((await changePassword(user.id,initial,password)).ok,true);
+    const session=await loginAsStaff(password);
+    await mkdir(join(directory,"prints"),{recursive:true});
+    for(const kind of ["invoice","barcode"]) {
+      await writeFile(join(directory,"prints",uid+"-"+kind+".pdf"),"%PDF-1.4 test fixture");
+      const doc=await getFile(file.replace("invoice",kind),session);
+      assert.equal(doc.statusCode,200);assert.equal(doc.headers["content-type"],"application/pdf");
+      assert.equal(doc.rawPayload.subarray(0,5).toString(),"%PDF-");
+    }
+    assert.equal((await getFile(file.replace(uid,back),session)).statusCode,404);
+  } finally {await server.close();}
   payload=direct("ACCEPTED_AT_PICK_UP_POINT");await runSync(true);assert.equal(crmLead.status_id,76655114);
   payload=received;await runSync(true);assert.equal(crmLead.status_id,142);assert.equal(await validNotice(crmLead.id,uid),null);
   const winWrites=writes;await runSync(true);assert.equal(writes,winWrites);

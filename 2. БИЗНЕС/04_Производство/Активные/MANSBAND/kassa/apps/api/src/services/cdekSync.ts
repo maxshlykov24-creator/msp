@@ -198,7 +198,7 @@ async function one(id:number, duplicate:Set<string>, c:CdekConfig, apply:boolean
   const p=interpret(await getOrder(n),n);
   const target:Owned={ [field.status]:p.status,[field.invoice]:fileLink(id,p.uuid,"invoice"),[field.barcode]:fileLink(id,p.uuid,"barcode") };
   if(p.date)target[field.date]=String(p.date);
-  else if(p.outcome==="refused" && state.owned[field.date] && equal(field.date,value(l,field.date),state.owned[field.date]!))target[field.date]="";
+  else if(state.owned[field.date] && equal(field.date,value(l,field.date),state.owned[field.date]!))target[field.date]="";
   const changes:Owned={};
   for(const [k,v] of Object.entries(target)) {
     const current=value(l,+k);
