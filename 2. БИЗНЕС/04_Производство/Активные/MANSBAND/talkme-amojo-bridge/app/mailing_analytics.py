@@ -301,18 +301,20 @@ def details(db, key, view='all', page=1, segment=0, lead=0):
         if collection and purchase_known:
             found=people_index.get(str(row['id']))
             if found:
-                row.update({k:v for k,v in found.items() if k in ('name','contact_id','sales','buyer','reply','category')})
+                row.update({k:v for k,v in found.items() if k in ('name','contact_id','sales','buyer','reply','reply_counted')})
             else:
                 row.update(buyer=False,reply=None,category=None)
                 if row['sent_at'] and row['sent_at'] > datetime.fromisoformat(snapshot['at']):
                     row['sent_at']=None
         sent=row['sent_at']
         reply=bool(sent and row['reply'])
-        category=row['category'] if reply else None
+        category=row['category'] if reply and not collection else None
+        if collection:
+            row['category'] = None
         buyer=bool(sent and (row['buyer'] if audience else row['lead_id'] in after and after[row['lead_id']]>=sent))
         problem=row['state'] in {'attention','blocked','failed','uncertain'} or row.get('confirmations',0)>1 or (
             not audience and row['state'] in {'delivered','sent'} and not sent)
-        flags={'all':True,'sent':bool(sent),'reply':reply,'interest':category=='interest',
+        flags={'all':True,'sent':bool(sent),'reply':reply and row.get('reply_counted', True),'interest':category=='interest',
                'buyer':buyer and purchase_known,'review':category in ('review','unclassified'),'attention':problem or category in ('review','unclassified'),
                'refusal':category=='refusal','unsubscribe':category=='unsubscribe'}
         if is_vk:
@@ -328,6 +330,11 @@ def details(db, key, view='all', page=1, segment=0, lead=0):
         if collection and view=='all' and page==1 and not segment and not lead and (flags['reply'] or flags['buyer']):
             outcomes.append(visible)
     stats={k:counts[k] for k in VIEWS}
+    if collection:
+        for unused in ('interest','refusal','unsubscribe','review'):
+            stats.pop(unused)
+        if not purchase_known:
+            stats['reply'] = None
     if is_vk:
         stats.update(moved=counts['moved'], interest=None, refusal=None, unsubscribe=None)
     if not purchase_known:
@@ -347,9 +354,8 @@ def details(db, key, view='all', page=1, segment=0, lead=0):
         if code==templates.FRIDAY_ID:
             conditions.append('Один раз на сделку. Промокод до '+templates.FRIDAY_UNTIL.strftime('%d.%m.%Y'))
     return dict(item=item,at=stamp,stats=stats,segments=list(segments.values()),conditions=conditions,
-                purchase_at=last,purchase_known=purchase_known,reply_partial=kind=="promo" or collection,
-                **({'stale':stale,'people_rows':outcomes,'paid_buyers':sum(any(s['source']!='crm' for s in r.get('sales',[]))
-                   for r in people_index.values()) if purchase_known else None} if collection else {}),
+                purchase_at=last,purchase_known=purchase_known,reply_partial=kind=="promo",
+                **({'stale':stale,'people_rows':outcomes} if collection else {}),
                 source_at=vk.instant(vk_snapshot.get("through")) if is_vk else snapshot.get('at') or stamp,
                 purchase_rule=mailing_outcomes.PURCHASE_RULE if collection else ('Заказ создан и оплачен по данным кассы и МойСклад, отгрузка проведена. Заказ и отгрузка после сообщения. '
                                + ('Связь по сделке или однозначному покупателю.' if audience else 'Связь по той же сделке amoCRM.')

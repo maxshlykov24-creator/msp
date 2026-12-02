@@ -401,4 +401,23 @@ assert.equal(cases.closedOpen.length, 0);
 assert.equal(periodCovered("results", bounds, { complete: true, closedFrom: bounds.from, closedTo: bounds.to }), true);
 assert.equal(periodCovered("sources", bounds, { complete: true, closedFrom: bounds.from, closedTo: bounds.to, createdFrom: bounds.to, createdTo: bounds.to }), false);
 
+// A colleague, an unattributed outgoing, and a dismissal each close a series
+// without crediting its next outgoing message to the selected manager.
+{
+  const tz = "Europe/Moscow";
+  const start = Date.parse("2026-11-16T08:00:00Z");
+  const event = (minute, dir, authorId) => ({ at: start + minute * 60000, talk: 7, dir, authorId });
+  const messages = [event(-5, "in"), event(-4, "out", 1), event(-1, "in"), event(1, "out", 2),
+    event(2, "out", 1), event(3, "in"), event(4, "in"), event(6, "out", 1),
+    event(7, "in"), event(8, "out", 0), event(9, "in"), event(10, "dismiss"), event(11, "in"),
+    event(12, "out", 1), event(12, "out", 2), event(13, "in")];
+  const sample = [{ id: 8, ownerId: 2, messages }];
+  for (const [id, mean, pending] of [[1, 3, 0], [2, 2, 1]]) {
+    const manager = { id, from: start };
+    const summary = responseSummary(sample, tz, manager);
+    assert.deepEqual([summary.count, summary.mean, summary.pending], [1, mean, pending]);
+    assert.deepEqual(replyAudit(sample, tz, manager).rows[0].stat.minutes, [mean]);
+  }
+}
+
 console.log("check-crm-analytics: ok");

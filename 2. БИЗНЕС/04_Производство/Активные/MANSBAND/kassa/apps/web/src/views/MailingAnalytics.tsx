@@ -10,7 +10,7 @@ import { FridayReport, MailingPerson, MailingSales, type FridaySnapshot, type Pe
 type Campaign = { key: string; name: string; created: string | null; finished: string | null; status: string };
 type Recipient = PersonResult & {
   id: number; lead_id: number; segment: number; state: string; reason: string; sent_at: string | null;
-  reply: string | null; category: string | null; buyer: boolean | null; needs_review: boolean;
+  reply: string | null; reply_counted?: boolean; category: string | null; buyer: boolean | null; needs_review: boolean;
 };
 type Report = Partial<FridaySnapshot> & {
   at: string;
@@ -19,6 +19,7 @@ type Report = Partial<FridaySnapshot> & {
   segments: { id: number; name: string; total: number; sent: number }[];
   source_at?: string;
   reply_partial: boolean;
+  item: Campaign;
   purchase_known: boolean;
   purchase_at: string | null;
   purchase_rule: string;
@@ -29,11 +30,11 @@ type Report = Partial<FridaySnapshot> & {
 };
 
 const labels = {
-  all: "Все получатели", sent: "Отправлено", reply: "Ответили", interest: "Заинтересовались",
+  all: "Все получатели", sent: "Отправлено", reply: "Ответили",
   buyer: "Купили после", review: "Ответы на разбор", refusal: "Отказались",
   unsubscribe: "Отписались", moved: "Перешли в продажи",
 };
-const metrics = ["sent", "reply", "interest", "buyer"] as const;
+const metrics = ["sent", "reply", "buyer"] as const;
 const outcomes = ["moved", "review", "refusal", "unsubscribe"] as const;
 type Result = keyof typeof labels;
 type Tab = "overview" | "recipients" | "attention";
@@ -53,7 +54,7 @@ const reasons: Record<string, string> = {
   photo_delay_exceeded: "Истекло время отправки фото",
 };
 const categories: Record<string, string> = {
-  interest: "Интерес", review: "Ответ на разбор", refusal: "Отказ", unsubscribe: "Отписка",
+  review: "Ответ на разбор", refusal: "Отказ", unsubscribe: "Отписка",
   unclassified: "Ответ на разбор",
 };
 const endpoint = "/message-templates/mailing-analytics";
@@ -92,15 +93,12 @@ function CampaignOverview({ report, openList }: { report: Report; openList: (res
     <div className="mail-metrics" aria-label="Результаты">
       {metrics.map(key => {
         const value = report.stats[key];
-        const partial = report.reply_partial && key === "reply" && !!value;
         let foot = value == null ? "Нет данных" : "";
         if (key === "sent") foot = "из " + count.format(report.stats.all ?? 0);
-        else if (key === "buyer" && report.paid_buyers != null) foot = "С подтверждённой оплатой: " + report.paid_buyers;
-        else if (report.reply_partial && key === "interest" && value === 0) foot = "подтверждено";
-        else if (value != null && report.stats.sent) foot = (partial ? "≥ " : "") + ratio.format(value / report.stats.sent);
+        else if (value != null && report.stats.sent) foot = ratio.format(value / report.stats.sent) + " от отправленных";
         return <button key={key} type="button" className="mail-metric" disabled={value == null} onClick={() => openList(key)}>
           <span>{labels[key]}</span>
-          <strong>{value == null ? "—" : (partial ? "≥ " : "") + count.format(value)}</strong>
+          <strong>{value == null ? "—" : count.format(value)}</strong>
           <small>{foot}</small>
         </button>;
       })}
@@ -129,9 +127,9 @@ function CampaignOverview({ report, openList }: { report: Report; openList: (res
     <details className="mail-note">
       <summary>Как считаются показатели</summary>
       <div>
-        <p>Доля ответов, интереса и покупок считается от отправленных сообщений.</p>
-        {report.reply_partial && <p>Учтены ответы в подтверждённых беседах.</p>}
-        {report.stats.interest == null && <p>Интерес по этой рассылке не отмечен в источнике.</p>}
+        <p>Доля ответов и покупок считается от числа получателей с подтверждённой отправкой.</p>
+        {report.item.key === "audience/collection-2026-11-10" && <p>Ответом считается входящее сообщение клиента после отправки рассылки. Каждый ответивший учитывается один раз.</p>}
+        {report.reply_partial && <p>Показаны зарегистрированные ответы.</p>}
         <p>{report.purchase_rule}</p>
         {report.purchase_at && <p>Сверка покупок {formatted(report.purchase_at, times)} МСК</p>}
       </div>
@@ -182,7 +180,7 @@ export function MailingAnalytics() {
   const showAttention = tab === "attention";
   const peopleReport = !showAttention && tab === "recipients" && (view === "buyer" || view === "reply") ?
     (pinnedPeople?.key === campaignKey ? pinnedPeople?.report : report) : undefined;
-  const people = peopleReport?.people_rows?.filter(row => (view === "buyer" ? row.buyer : row.reply) &&
+  const people = peopleReport?.people_rows?.filter(row => (view === "buyer" ? row.buyer : row.reply && row.reply_counted !== false) &&
     (segment === "0" || row.segment === Number(segment)) && (!search || row.lead_id === Number(search)));
   const defaultList = !showAttention && view === "all" && page === 1 && segment === "0" && !search;
   const listUrl = reportUrl && tab !== "overview" && !defaultList && !people

@@ -124,9 +124,6 @@ def assemble(crm, pipelines, jobs, proofs, test_ids, feed, launched, deleted_ids
         previous = messages.get(proof['mid'])
         if proof['level'] and (not previous or proof['level'] > previous['level']):
             messages[proof['mid']] = proof
-    sales = defaultdict(list)
-    for doc in feed['promo_documents']:
-        sales[doc['lead']].append(datetime.fromisoformat(doc['after']))
     conflicts = defaultdict(list)
     for issue in feed.get('promo_issues', []):
         conflicts[issue['lead']].append(issue)
@@ -166,16 +163,8 @@ def assemble(crm, pipelines, jobs, proofs, test_ids, feed, launched, deleted_ids
             flags.update(('attention', 'duplicate'))
         replies = [r for r in entries if sent and r['reply'] and r['reply'] >= sent]
         reply = max(replies, key=lambda r: r['reply'], default={})
-        category = reply.get('category')
         if reply:
             flags.add('reply')
-        if category in {'review', 'unclassified'}:
-            flags.update(('review','attention'))
-        if category in {'interest','refusal','unsubscribe'}:
-            flags.add(category)
-        buyer = bool(sent and any(after >= sent for after in sales[lead]))
-        if buyer:
-            flags.add('buyer')
         if conflicts[lead]:
             flags.update(('attention','payment_issue'))
         outcome = 'won' if card['stage'] == 142 else 'lost' if card['stage'] == 143 else 'open'
@@ -185,7 +174,7 @@ def assemble(crm, pipelines, jobs, proofs, test_ids, feed, launched, deleted_ids
         test = card['test'] or lead in test_ids
         row = dict(id=lead, lead_id=lead, segment=1, state=delivery, reason=next((r['reason'] for r in entries if r['reason']), ''),
                    created=created.isoformat(), sent_at=sent.isoformat() if sent else None,
-                   reply=reply['reply'].isoformat() if reply else None, category=category, buyer=buyer,
+                   reply=reply['reply'].isoformat() if reply else None, category=None, buyer=False,
                    outcome=outcome, pipeline=pipelines[card['pipeline']], test=test, flags=flags,
                    issues=conflicts[lead], copies=len(messages), related=[])
         output.append(row)
@@ -239,11 +228,6 @@ def collect():
             db.rollback()
             db.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ'))
             feed = reports.control(db, 'purchase-sync-verified')
-            if not feed.get('at') or not {'promo_documents','promo_issues','report_sales'}<=feed.keys():
-                raise RuntimeError('Purchase or reconciliation feed unavailable')
-            age = now - datetime.fromisoformat(feed['at'])
-            if not -timedelta(minutes=1) <= age < STALE:
-                raise RuntimeError('Purchase feed stale')
             launch = db.scalar(select(templates.History.at).where(templates.History.doc_id==templates.FRIDAY_ID,
                         templates.History.action=='publish_webhook').order_by(templates.History.at).limit(1))
             if launch is None:
@@ -253,11 +237,11 @@ def collect():
             rows = assemble(crm,pipes,jobs,proofs,ids,feed,launch,deleted)
             client=Clients(db,ReminderSettings())
             try:
-                collection,history=mailing_outcomes.enrich(db,client,pages,crm,rows,jobs,proofs,ids,feed,prior.get('chat_history',{}),now)
+                collection,history=mailing_outcomes.enrich(db,client,pages,crm,rows,jobs,ids,prior.get('chat_history',{}),now)
             finally:
                 client.close()
             snapshot = dict(through=int(now.timestamp()), full_date=full_date, crm=crm,
-                            at=now.isoformat(), purchase_at=feed['at'], rows=rows, collection=collection, chat_history=history,
+                            at=now.isoformat(), purchase_at=now.isoformat(), rows=rows, collection=collection, chat_history=history,
                             pipelines={str(k):v for k,v in pipes.items()})
             record = db.get(camp.Control, STORE)
             if record is None:
@@ -290,15 +274,14 @@ def report(db, item, view, page, segment, lead):
     counts = Counter(flag for row in rows for flag in row['flags'])
     pipelines = [{'view':'won_'+pid,'name':name,'count':counts['won_'+pid]}
                  for pid,name in snap['pipelines'].items() if counts['won_'+pid]]
-    allowed = VIEWS | {'won_'+pid for pid in snap['pipelines']}
+    allowed = VIEWS - {'interest','refusal','unsubscribe','review'} | {'won_'+pid for pid in snap['pipelines']}
     if view not in allowed:
         raise HTTPException(400,'Некорректный фильтр FRIDAY')
     visible = [r for r in rows if view in r['flags'] and (not lead or r['lead_id']==lead) and segment in (0,1)]
     stale = bool(reports.control(db, FAILURE)) or camp.now()-datetime.fromisoformat(snap['at']) >= STALE
     result = dict(item=item, at=snap['at'], source_at=snap['at'], stats={k:counts[k] for k in allowed},
-                  segments=[], conditions=[], purchase_at=snap['purchase_at'], purchase_known=True, reply_partial=True,
+                  segments=[], conditions=[], purchase_at=snap['purchase_at'], purchase_known=True, reply_partial=False,
                   purchase_rule=mailing_outcomes.PURCHASE_RULE,
-                  paid_buyers=sum(any(s['source']!='crm' for s in r.get('sales',[])) for r in rows),
                   total=len(visible),page=page,size=reports.PAGE,items=visible[(page-1)*reports.PAGE:page*reports.PAGE],
                   stale=stale, pipelines=pipelines)
     if view == 'all' and not lead and not segment and page==1:

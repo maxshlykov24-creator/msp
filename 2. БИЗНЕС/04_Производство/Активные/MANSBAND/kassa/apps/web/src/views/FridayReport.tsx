@@ -16,7 +16,7 @@ type Row = PersonResult & {
 export type FridaySnapshot = {
   friday_rows: Row[]; pipelines: { view: string; name: string; count: number }[];
   stats: Record<string, number | null>; source_at: string; purchase_at: string;
-  purchase_rule: string; stale: boolean; paid_buyers?: number;
+  purchase_rule: string; stale: boolean;
 };
 
 const labels: Record<string, string> = {
@@ -24,8 +24,8 @@ const labels: Record<string, string> = {
   sent: "Отправлено", sent_only: "Только отправлено", failed: "Отправка не подтверждена",
   before_launch: "До запуска отправки", after_end: "После окончания акции", missing: "Нет задания",
   pending: "В обработке", open: "В работе", lost: "Провал", buyer: "Купили после сообщения",
-  reply: "Ответили", interest: "Заинтересовались", refusal: "Отказались", unsubscribe: "Отписались",
-  review: "Ответы на разбор", delivery_issue: "Проблемы отправки", duplicate: "Повторные отправки",
+  reply: "Ответили",
+  delivery_issue: "Проблемы отправки", duplicate: "Повторные отправки",
   repeat_request: "Повторные заявки", payment_issue: "Расхождения оплаты", tests: "Тестовые заявки",
   history: "Отправки вне списка формы", outside_form: "Вне списка действующих заявок формы",
   attention: "Все случаи для проверки", deleted: "Сделка удалена из amoCRM", uncertain: "Исход отправки неизвестен",
@@ -38,9 +38,9 @@ const issueNames: Record<string,string> = {
   missing_order: "Отгрузка без связанного заказа", missing_shipment: "Нет связанной отгрузки",
   shipment_unposted: "Отгрузка не проведена", order_payment: "Расхождение с оплатой заказа",
 };
-const attention = ["attention", "review", "delivery_issue", "duplicate", "payment_issue"];
+const attention = ["attention", "delivery_issue", "duplicate", "payment_issue"];
 const results = ["all", "won", "open", "lost", "sent", "received", "sent_only", "failed", "uncertain", "missing", "before_launch",
-  "after_end", "pending", "reply", "interest", "refusal", "unsubscribe", "buyer", "repeat_request", "tests", "history"];
+  "after_end", "pending", "reply", "buyer", "repeat_request", "tests", "history"];
 const money = (n: number) => (n / 100).toLocaleString("ru-RU", { style: "currency", currency: "RUB", maximumFractionDigits: 2 });
 const date = (s: string) => new Date(s).toLocaleString("ru-RU", { timeZone: "Europe/Moscow", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
 const percent = (a: number, b: number) => b ? (a / b).toLocaleString("ru-RU", { style: "percent", maximumFractionDigits: 1 }) : "—";
@@ -104,8 +104,8 @@ export function FridayReport({ report: latest }: { report: FridaySnapshot }) {
         <button className="mail-metric" onClick={() => go("won")}><span>Успех в CRM</span>
           <strong>{percent(count("won"), count("all"))}</strong><small>{count("won")} из {count("all")} рабочих заявок</small></button>
         {["received", "reply", "buyer"].map(key => <button className="mail-metric" key={key} onClick={() => go(key)}>
-          <span>{titles[key]}</span><strong>{key === "reply" && count(key) > 0 ? "≥ " : ""}{count(key)}</strong>
-          <small>{key === "reply" ? "получателей с ответом" : key === "buyer" ? (report.paid_buyers == null ? "по документам" : "С подтверждённой оплатой: " + report.paid_buyers) : "по данным Wazzup"}</small>
+          <span>{titles[key]}</span><strong>{count(key)}</strong>
+          <small>{key === "reply" ? "получателей с ответом" : key === "buyer" ? "получателей со сделкой в «Успехе»" : "по данным Wazzup"}</small>
         </button>)}
       </div>
       <section className="mail-panel"><h3>Успех по воронкам</h3>
@@ -114,7 +114,7 @@ export function FridayReport({ report: latest }: { report: FridaySnapshot }) {
       <section className="mail-panel"><h3>Требуют внимания</h3>{group(attention.slice(1), "attention")}</section>
       <details className="mail-note"><summary>Как считаются показатели</summary><div>
         <p>Одна заявка формы — одна сделка. Успех считается от всех рабочих заявок по текущему этапу в любой воронке.</p>
-        <p>Ответы подтверждены только для доступных бесед. Покупка показывает результат после сообщения. Применение кода в чеке отдельно не подтверждено.</p>
+        <p>Ответом считается входящее сообщение клиента после отправки рассылки. Каждый ответивший учитывается один раз.</p>
         <p>{report.purchase_rule}</p>
       </div></details>
     </div> : <div className="mail-content">

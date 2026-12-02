@@ -44,7 +44,7 @@ def test_purchase_link_dates_and_refunds():
     rows=friday.assemble([dict(id=i,created=int(at.timestamp()),stage=142,pipeline=1,contact=i,test=False) for i in (2,3,4)],
         {1:'Продажи'},[dict(id=i,lead_id=i,state='sent',reason='',reply=None) for i in (2,3,4)],
         [dict(id=i,mid=str(i),at=at,level=2) for i in (2,3,4)],set(),{'promo_documents':result},at)
-    assert {r['id'] for r in rows if r['buyer']}=={4}
+    assert not any(r['buyer'] for r in rows)  # Payment alone is not CRM success.
 
 
 def test_failed_refresh_preserves_snapshot_and_recovers(monkeypatch):
@@ -85,15 +85,18 @@ def test_failed_refresh_preserves_snapshot_and_recovers(monkeypatch):
         with factory.begin() as db:
             original = mailing.control(db, friday.STORE)
             assert friday.report(db, {}, 'all', 1, 0, 0)['stats']['won'] == 1
-            db.get(friday.camp.Control, 'purchase-sync-verified').data = {'at': at.isoformat()}
+        def unavailable(*args):
+            raise RuntimeError('CRM unavailable')
+        monkeypatch.setattr(mailing, 'test_lead_ids', unavailable)
         crm[0]['stage'] = 143
-        with pytest.raises(RuntimeError, match='feed unavailable'):
+        with pytest.raises(RuntimeError, match='CRM unavailable'):
             friday.collect()
         with factory.begin() as db:
             assert mailing.control(db, friday.STORE) == original
             stale = friday.report(db, {}, 'all', 1, 0, 0)
             assert stale['stale'] and stale['stats']['won'] == 1
             db.get(friday.camp.Control, 'purchase-sync-verified').data = feed
+        monkeypatch.setattr(mailing, 'test_lead_ids', lambda: set())
         friday.collect()
         with factory() as db:
             recovered = friday.report(db, {}, 'all', 1, 0, 0)
@@ -106,7 +109,7 @@ def test_failed_refresh_preserves_snapshot_and_recovers(monkeypatch):
         root.dispose()
 
 
-def test_people_buy_across_deals_repeats_payment_before_send_and_refunds():
+def test_people_count_only_crm_wins_after_send_and_deduplicate_replies():
     from app.mailing_outcomes import people
     at=datetime(2026,11,15,tzinfo=timezone.utc)
     def stamp(days): return (at+timedelta(days=days)).isoformat()
@@ -117,18 +120,15 @@ def test_people_buy_across_deals_repeats_payment_before_send_and_refunds():
     contacts={cid:(str(cid),{str(cid)}) for cid in range(11,18)}
     contacts[17]=('shared',{'16'})
     deals=[dict(source='crm',lead=l,contact=c,at=stamp(4)) for l,c in [(100,11),(101,12),(102,13),(103,14)]]
-    def cash(l,day,net,person=''):
-        return dict(source='kassa',document=str(l),lead=l,number=l,at=stamp(day),net=net,person=person)
-    docs=[cash(101,-1,100),cash(102,1,0),cash(104,1,100,'15'),cash(105,1,100,'16'),
-          cash(106,0,500,'17'),cash(107,1,100,'17')]
-    people(rows,contacts,deals,docs,{103,107})
-    assert [r['id'] for r in rows if r['buyer']]==[1,6]
+    deals.append(dict(source='crm',lead=104,contact=15,at=stamp(-1)))
+    people(rows,contacts,deals,{103,107})
+    assert [r['id'] for r in rows if r['buyer']]==[1,3,4]
     assert rows[0]['person_reply']==rows[1]['reply'] and rows[1]['person_sales']==rows[0]['sales']
     assert rows[0]['sales'][0]['lead']==100 and [r['id'] for r in rows if 'reply' in r['flags']]==[2]
-    assert rows[5]['sales'][0]['source']=='kassa'
+    assert all(s['source']=='crm' for r in rows for s in r['sales'])
 
 
-def test_history_requires_same_talk_unique_outbound_and_no_intervening_message():
+def test_incoming_after_sending_even_if_manager_follows_up_or_transport_is_unknown():
     from app.mailing_outcomes import chat_events
     now=datetime(2026,11,20,tzinfo=timezone.utc)
     start=int(now.timestamp())-600
@@ -140,6 +140,10 @@ def test_history_requires_same_talk_unique_outbound_and_no_intervening_message()
                     value_after=[{'message':{'talk_id':talk,'origin':'com.wazzup24-1'}}])
     events=[event(201,0,True,9),event(201,10,False,91),event(201,18,False,9),event(202,0,True,10),
             event(202,7,True,10),event(202,9,False,10)]
-    replies,state=chat_events(None,lambda *args:iter(events),anchors,{},now)
-    assert replies=={('friday',1):start+18}
-    assert len(state['events'])==6
+    anchors.append(dict(campaign='friday', id=3, lead=202, at=start+12))
+    events.extend([event(202,15,False,11), event(202,-8,False,11), event(203,9,False,11)])
+    events[-3]['value_after'] = []
+    inbound = [e for e in events if e['type']=='incoming_chat_message']
+    replies,state=chat_events(None,lambda *args:iter(inbound),anchors,{},now)
+    assert replies=={('friday',1):start+10, ('collection',2):start+9, ('friday',3):start+15}
+    assert len(state['events'])==5

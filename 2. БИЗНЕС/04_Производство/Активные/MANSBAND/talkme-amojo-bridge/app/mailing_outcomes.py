@@ -3,16 +3,15 @@ from collections import defaultdict
 from datetime import datetime, timezone
 import re
 
-from sqlalchemy import select, text
+from sqlalchemy import select
 
 from app import campaign as camp
 from app.reservation_reminders import primary_contact
-from app.stage_notifications import ORIGINS
+
 
 SALES_PIPELINES = (9601214, 11482373, 11482377, 11482385)
-PURCHASE_RULE = ('Получатель учитывается один раз. Ищем продажу после фактической отправки в том числе в другой сделке '
-                 'того же покупателя. В списке указано основание: оплата в кассе, документ МоегоСклада или успешная '
-                 'сделка в воронке продаж amoCRM. Полный возврат по известным документам исключается.')
+PURCHASE_RULE = ('Получатель учитывается один раз, если после отправки его сделку в воронке продаж '
+                 'закрыли в «Успех». Учитываются и другие сделки того же получателя.')
 
 
 def phone_hash(value):
@@ -73,7 +72,7 @@ def get_sales_and_contacts(client, pages, cohorts, excluded, until):
     return sales, contacts
 
 
-def people(cohort, contacts, crm_sales, documents, excluded):
+def people(cohort, contacts, crm_sales, excluded):
     # Keep one representative per recipient for people counters. Applications and
     # delivery remain individually visible in the original Friday cohort.
     by_id, by_contact, by_phone = {}, defaultdict(set), defaultdict(set)
@@ -116,49 +115,25 @@ def people(cohort, contacts, crm_sales, documents, excluded):
             return next(iter(matches))
         return None
 
-    # Prefer receipt dates over a later CRM close. A fully returned sale cannot
-    # come back through the successful CRM stage, or a duplicate source.
-    by_sale = defaultdict(list)
-    for s in documents:
-        if s.get('lead') in excluded:
-            continue
-        k = ('lead',s['lead']) if s.get('lead') else ('number',s['number']) if s.get('number') else (s['source'],s['document'])
-        by_sale[k].append(s)
     for sale in crm_sales:
-        if sale['lead'] not in excluded:
-            by_sale[('lead',sale['lead'])].append(sale)
-    for records in by_sale.values():
-        financial = [s for s in records if s['source']!='crm']
-        # A kassa row records the entire check. Each MS document records its
-        # own shipment, so one fully returned shipment does not void the others.
-        cash = [s for s in financial if s['source']=='kassa']
-        stock = [s for s in financial if s['source']!='kassa']
-        if any(group and not any(s['net']>0 for s in group) for group in (cash,stock)):
+        if sale['lead'] in excluded:
             continue
-        sources = [s for s in financial if s['net']>0] if financial else records
-        links = {k for s in records if (k:=owner(s)) is not None}
-        if len(links)!=1:
+        identity = owner(sale)
+        if identity is None:
             continue
-        group = groups[next(iter(links))]
-        for s in sources:
-            moment = datetime.fromisoformat(s['at'])
-            if moment.tzinfo is None:
-                raise ValueError('Sale timestamp without time zone')
-            if moment <= datetime.fromisoformat(group[0]['sent_at']):
-                continue
-            identity=next(iter(links))
-            linked=[v for v in records if owner(v)==identity]
-            match=('lead' if any(by_id.get(v.get('lead'))==identity for v in linked) else
-                   'contact' if any(identity in by_contact.get(v.get('contact'),set()) for v in linked) else 'phone')
-            visible = {k:v for k,v in s.items() if k in ('source','at','lead','number','net','document','pipeline')}
-            visible['match']=match
-            group[0]['sales'].append(visible)
+        first = groups[identity][0]
+        if datetime.fromisoformat(sale['at']) <= datetime.fromisoformat(first['sent_at']):
+            continue
+        match = ('lead' if by_id.get(sale['lead']) == identity else
+                 'contact' if identity in by_contact.get(sale.get('contact'), set()) else 'phone')
+        first['sales'].append({k: sale[k] for k in ('source','at','lead','pipeline') if k in sale} | {'match': match})
     for group in groups.values():
         first = group[0]
         first['sales'].sort(key=lambda s:s['at'])
         # Group replies on a sent application which actually received a reply.
         replies = [r for r in group if r.get('reply')]
         for r in group:
+            r['reply_counted'] = bool(replies and r is replies[0])
             r['buyer'] = bool(r['sales'])
             if 'flags' in r:
                 flags = set(r['flags']) - {'buyer','reply'}
@@ -174,53 +149,42 @@ def people(cohort, contacts, crm_sales, documents, excluded):
 def chat_events(client, pages, anchors, previous, now):
     if not anchors:
         return {}, {}
-    scope = {a['lead'] for a in anchors}
-    earliest = int(min(a['at'] for a in anchors))-70
-    day = now.astimezone(camp.MSK).date().isoformat()
-    full = previous.get('day')!=day
-    since = earliest if full else max(earliest, previous['through']-600)
-    if not full:
-        new = [a['at'] for a in anchors if a['lead'] not in previous['leads']]
-        if new: since=min(since,int(min(new))-70)
-    through=int(now.timestamp())
-    events = {k:e for k,e in previous.get('events',{}).items() if not full and e[0] in scope and e[1]<since}
-    for e in pages(client,'events',{'filter[created_at][from]':since,'filter[created_at][to]':through,
-                    'filter[type][]':['incoming_chat_message','outgoing_chat_message']}):
-        m = (e.get('value_after') or [{}])[0].get('message') or {}
-        transport = ORIGINS.get(m.get('origin'))
-        if e['entity_type']=='lead' and e['entity_id'] in scope and m.get('talk_id') and transport:
-            events[e['id']]=[e['entity_id'],e['created_at'],e['type']=='outgoing_chat_message',m['talk_id'],transport]
     by_lead = defaultdict(list)
-    for key,(lead,at,out,talk,tr) in events.items():
-        by_lead[lead,tr].append((at,out,talk,key))
-    owners=defaultdict(set)
-    for a in anchors:
-        window=62 if a['transport']=='whatsapp' else 5
-        matched=[key for at,out,talk,key in by_lead[a['lead'],a['transport']] if out and abs(at-a['at'])<=window]
-        if len(matched)==1:owners[matched[0]].add((a['campaign'],a['id']))
-    replies={}
-    talks=defaultdict(list)
-    for group in by_lead.values():
-        for event in group:talks[event[2]].append(event)
-    for group in talks.values():
-        preceding=None
-        by_time=defaultdict(list)
-        for at,out,talk,key in group:by_time[at].append((out,key))
-        for at,batch in sorted(by_time.items()):
-            outgoing=[key for out,key in batch if out]
-            if outgoing:
-                preceding=owners.get(outgoing[0],set()) if len(outgoing)==1 else set()
-            elif preceding and len(preceding)==1:
-                k=next(iter(preceding))
-                replies[k]=min(at,replies.get(k,at))
-    return replies, dict(day=day,through=through,leads=sorted(scope),events=events)
+    for anchor in anchors:
+        by_lead[anchor['lead']].append(anchor)
+    earliest = int(min(a['at'] for a in anchors))
+    day = now.astimezone(camp.MSK).date().isoformat()
+    starts = {str(lead): min(a['at'] for a in group) for lead, group in by_lead.items()}
+    full = previous.get('day') != day or 'starts' not in previous
+    since = earliest if full else max(earliest, previous['through'] - 600)
+    if not full:
+        for lead, start in starts.items():
+            if lead not in previous['starts'] or start < previous['starts'][lead]:
+                since = min(since, int(start))
+    through = int(now.timestamp())
+    events = {k:e for k,e in previous.get('events',{}).items() if not full and e[0] in by_lead and e[1] < since}
+    for event in pages(client, 'events', {'filter[created_at][from]':since, 'filter[created_at][to]':through,
+                                          'filter[type][]':'incoming_chat_message'}):
+        if event['type'] != 'incoming_chat_message':
+            raise ValueError('CRM ignored the incoming message filter')
+        lead = event['entity_id']
+        if event['entity_type'] == 'lead' and lead in by_lead:
+            events[event['id']] = [lead, event['created_at']]
+    replies = {}
+    for lead, at in events.values():
+        eligible = [a for a in by_lead[lead] if a['at'] < at]
+        if not eligible:
+            continue
+        last = max(a['at'] for a in eligible)
+        owners = {(a['campaign'], a['id']) for a in eligible if a['at'] == last}
+        if len(owners) == 1:
+            owner = next(iter(owners))
+            replies[owner] = min(at, replies.get(owner, at))
+    return replies, dict(day=day, through=through, starts=starts, events=events)
 
 
-def anchors_and_phones(db, friday, proofs, jobs, collection):
-    job_by_id={j['id']:j['lead_id'] for j in jobs}
-    wanted={r['id'] for r in friday}
-    anchors=[dict(campaign='friday', id=job_by_id[p['id']], lead=job_by_id[p['id']], at=p['at'].timestamp(),transport=p['transport'])
-             for p in proofs if p['level'] and job_by_id.get(p['id']) in wanted]
+def capture_phones(friday, jobs):
+    wanted = {r['id'] for r in friday}
     captured=defaultdict(set)
     for j in jobs:
         if j['lead_id'] not in wanted or not j['sent_at']:
@@ -233,28 +197,21 @@ def anchors_and_phones(db, friday, proofs, jobs, collection):
     for row in friday:
         hashes=captured[row['id']]
         if len(hashes)==1: row['person']=next(iter(hashes))
-    by_id={r['id']:r for r in collection}
-    for rid,at,transport in db.execute(text("""
-        select p.recipient_id,coalesce(e.at,p.at),r.snapshot->'routes'->p.position->>'transport'
-        from campaign_part p join campaign_recipient r on r.id=p.recipient_id
-        left join message_template_outbound_evidence e on e.id=p.message_id
-        where p.state='sent' and p.kind in ('text','photo') and not r.test and r.campaign=:campaign and r.sent_at is not null
-    """),{'campaign':camp.CAMPAIGN}):
-        if rid in by_id:
-            anchors.append(dict(campaign='collection',id=rid,lead=by_id[rid]['lead_id'],at=at.timestamp(),transport=transport))
-    return anchors
 
 
-def enrich(db,client,pages,crm,rows,jobs,proofs,excluded,feed,previous,now):
+def enrich(db,client,pages,crm,rows,jobs,excluded,previous,now):
     collection=collection_sent(db,excluded)
     friday=[r for r in rows if 'sent' in r['flags']]
     by_id={r['id']:r for r in crm}
     for r in friday:
         r['contact_id']=by_id[r['id']]['contact']
-    anchors=anchors_and_phones(db,friday,proofs,jobs,collection)
+    capture_phones(friday, jobs)
+    cohorts = (('friday', friday), ('collection', collection))
+    anchors = [dict(campaign=key, id=r['id'], lead=r['lead_id'], at=datetime.fromisoformat(r['sent_at']).timestamp())
+               for key, cohort in cohorts for r in cohort]
     replies, history=chat_events(client,pages,anchors,previous,now)
     crm_sales,contacts=get_sales_and_contacts(client,pages,[friday,collection],excluded,int(now.timestamp()))
-    for key,cohort in (('friday',friday),('collection',collection)):
+    for key,cohort in cohorts:
         for r in cohort:
             seconds=replies.get((key,r['id']))
             if not seconds: continue
@@ -262,11 +219,6 @@ def enrich(db,client,pages,crm,rows,jobs,proofs,excluded,feed,previous,now):
             if at <= datetime.fromisoformat(r['sent_at']): continue
             if not r.get('reply') or at<datetime.fromisoformat(r['reply']):
                 r['reply']=at.isoformat()
-            if not r.get('category'):
-                r['category']='unclassified'
-                if key=='friday':
-                    r['flags']=sorted(set(r['flags'])|{'attention','review'})
-                    r['needs_review']=True
-        people(cohort,contacts,crm_sales,feed['report_sales'],excluded)
+        people(cohort,contacts,crm_sales,excluded)
         for r in cohort: r.pop('person',None)
     return {str(r['id']):r for r in collection},history

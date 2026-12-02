@@ -325,6 +325,7 @@ const CHAT_PAGE_CAP = 180;
 async function collectWazzup(ids, fromMs, toMs) {
   const wanted = new Set(ids.map((id) => Number(id)));
   const byLead = new Map();
+  const seen = new Set();
   for (let page = 1; page <= CHAT_PAGE_CAP; page += 1) {
     const data = await amo("/events", {
       "filter[type][]": ["incoming_chat_message", "outgoing_chat_message"],
@@ -335,6 +336,19 @@ async function collectWazzup(ids, fromMs, toMs) {
     });
     const batch = data?._embedded?.events ?? [];
     for (const event of batch) {
+      if (seen.has(event.id)) {
+        // amoCRM can repeat events at a page boundary. Read disjoint seconds.
+        const first = Math.floor(fromMs / 1000), last = Math.floor(toMs / 1000);
+        if (first === last) return { byLead, complete: false };
+        const split = (Math.floor((first + last) / 2) + 1) * 1000;
+        const left = await collectWazzup(ids, fromMs, split - 1);
+        const right = await collectWazzup(ids, split, toMs);
+        for (const [lead, events] of right.byLead) {
+          left.byLead.set(lead, [...(left.byLead.get(lead) ?? []), ...events]);
+        }
+        return { byLead: left.byLead, complete: left.complete && right.complete };
+      }
+      seen.add(event.id);
       if (event.entity_type && event.entity_type !== "lead") continue;
       const id = Number(event.entity_id);
       if (!wanted.has(id)) continue;
@@ -376,6 +390,7 @@ function wazzupMessages(rows, byTalk = new Map()) {
     if (!Number.isFinite(at)) continue;
     const talk = Number(event.value_after?.[0]?.message?.talk_id);
     const item = { at, dir: event.type === "incoming_chat_message" ? "in" : "out" };
+    if (item.dir === "out") item.authorId = Number(event.created_by) || 0;
     if (Number.isFinite(talk) && talk > 0) {
       item.talk = talk;
       talks.add(talk);
@@ -780,6 +795,7 @@ const meta = {
   yearCoverage: yearMode,
   queueArchiveFrom: archiveFetch.complete && openFetch.complete ? archiveFrom : null,
   queueComplete: openFetch.complete,
+  qualityAuthors: true,
   chat: weekIds.every((id) => checkpoint.leads[id]?.messagesComplete) ? "wazzup" : "missing",
   digest,
   liveStages: stages,

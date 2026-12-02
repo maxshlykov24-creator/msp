@@ -301,12 +301,14 @@ export function normalizeLead(lead, users, extras = {}) {
     kassaNumber: extras.kassaNumber ?? null,
     unsorted: extras.unsorted === true,
     duplicate: reason === DUPLICATE_REASON,
+    ownerId: ownerId || 0,
     owner: users.get(ownerId) ?? (ownerId ? `Сотрудник ${ownerId}` : "Не указан"),
     messages: Array.isArray(extras.messages)
       ? extras.messages.flatMap((item) => {
           if (!item || !Number.isFinite(Number(item.at))) return [];
           if (item.dir !== "in" && item.dir !== "out" && item.dir !== "dismiss") return [];
           const message = { at: Number(item.at), dir: item.dir };
+          if (item.dir === "out") message.authorId = Number(item.authorId) || 0;
           const talk = Number(item.talk);
           if (Number.isFinite(talk) && talk > 0) message.talk = talk;
           if (item.dir === "dismiss") message.reason = item.reason === "closed" ? "closed" : "no_reply";
@@ -691,7 +693,7 @@ export function workingMinutes(fromMs, toMs, timeZone = "Europe/Moscow") {
 }
 
 /** Минуты до ответа Wazzup внутри рабочего окна. Повторные входящие в той же серии таймер не сбрасывают. Исходящее без вопроса не считается. Отметка «не требует ответа» и закрытие беседы заканчивают серию в этот момент. */
-export function wazzupReplies(messages, timeZone = "Europe/Moscow") {
+export function wazzupReplies(messages, timeZone = "Europe/Moscow", manager = null) {
   const usable = [...(messages ?? [])].filter((item) => item && (item.dir === "in" || item.dir === "out" || item.dir === "dismiss") && Number.isFinite(item.at));
   const groups = new Map();
   for (const message of usable) {
@@ -705,30 +707,42 @@ export function wazzupReplies(messages, timeZone = "Europe/Moscow") {
   const order = { in: 0, out: 1, dismiss: 2 };
   for (const list of groups.values()) {
     const sorted = list.sort((a, b) => a.at - b.at || (order[a.dir] ?? 9) - (order[b.dir] ?? 9));
+    const authors = new Map();
+    if (manager) {
+      // amoCRM timestamps have one-second precision. Tied authors cannot be ranked.
+      for (const msg of sorted) {
+        if (msg.dir !== "out") continue;
+        const id = msg.authorId || 0;
+        authors.set(msg.at, authors.has(msg.at) && authors.get(msg.at) !== id ? 0 : id);
+      }
+    }
     let open = null;
     for (const message of sorted) {
       if (message.dir === "in") {
         if (open == null) open = message.at;
       } else if (open != null) {
         const close = message.dir === "out" ? "reply" : (message.reason === "closed" ? "closed" : "no_reply");
-        series.push({ from: open, to: message.at, minutes: workingMinutes(open, message.at, timeZone), close });
+        // Close the incoming series even when someone else answered it.
+        if (!manager || (close === "reply" && authors.get(message.at) === manager.id && message.at >= manager.from)) {
+          series.push({ from: open, to: message.at, minutes: workingMinutes(open, message.at, timeZone), close });
+        }
         open = null;
       }
     }
-    if (open != null) waiting.push(open);
+    if (open != null && (!manager || manager.ownsDeal)) waiting.push(open);
   }
   series.sort((a, b) => a.from - b.from);
   waiting.sort((a, b) => a - b);
   return { minutes: series.map((item) => item.minutes), series, pending: waiting.length, pendingFrom: waiting[0] ?? null, waiting };
 }
 
-export function responseSummary(deals, timeZone = "Europe/Moscow") {
+export function responseSummary(deals, timeZone = "Europe/Moscow", manager = null) {
   const minutes = [];
   const answered = [];
   let pending = 0;
   for (const deal of deals) {
     if (!Array.isArray(deal.messages)) continue;
-    const stat = wazzupReplies(deal.messages, timeZone);
+    const stat = wazzupReplies(deal.messages, timeZone, manager && { ...manager, ownsDeal: deal.ownerId === manager.id });
     pending += stat.pending;
     if (!stat.minutes.length) continue;
     minutes.push(...stat.minutes);
@@ -751,11 +765,11 @@ export function slowReplyCutoff(dealMaxMinutes) {
 }
 
 /** Сделки с ответом Wazzup: по среднему времени серии, от большего к меньшему. */
-export function replyAudit(deals, timeZone = "Europe/Moscow") {
+export function replyAudit(deals, timeZone = "Europe/Moscow", manager = null) {
   const rows = [];
   for (const deal of deals) {
     if (!Array.isArray(deal.messages)) continue;
-    const stat = wazzupReplies(deal.messages, timeZone);
+    const stat = wazzupReplies(deal.messages, timeZone, manager && { ...manager, ownsDeal: deal.ownerId === manager.id });
     if (!stat.series.length && !stat.pending) continue;
     const minutes = stat.series.map((item) => item.minutes);
     const max = minutes.length ? Math.max(...minutes) : null;

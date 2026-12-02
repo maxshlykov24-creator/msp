@@ -42,7 +42,8 @@ let page = embedded ? "home" : standalonePage();
 let actions = new Map();
 let dialogActions = new Map();
 let serial = 0;
-const state = { kind: "week", date: meta.week.from + 3600000, range: null, dateDraft: null, mode: "results", source: "*", touch: "*", lane: "off", explain: false, outcomes: new Set(["success", "fail", "open"]), reasons: new Set(), reasonMode: "include", filterMenu: null, reasonQuery: "", reasonFocus: false, reasonCaret: 0 };
+const qualityManagers = [[14292162, "Нина"], [14077886, "Ангелина"]];
+const state = { manager: qualityManagers[0][0], kind: "week", date: meta.week.from + 3600000, range: null, dateDraft: null, mode: "results", source: "*", touch: "*", lane: "off", explain: false, outcomes: new Set(["success", "fail", "open"]), reasons: new Set(), reasonMode: "include", filterMenu: null, reasonQuery: "", reasonFocus: false, reasonCaret: 0 };
 function reg(fn, dialog = false) { const key = String(++serial); (dialog ? dialogActions : actions).set(key, fn); return `data-act="${key}"`; }
 function nav(next, notifyParent = true) {
   if (!Object.hasOwn(titles, next) || next === page) return;
@@ -124,7 +125,8 @@ function replyListMeta(row, cutoff) {
 }
 const closeLabel = { reply: "ответ", no_reply: "не требует ответа", closed: "беседа закрыта" };
 function replyRows(deal, cutoff = 60) {
-  const stat = wazzupReplies(deal.messages, tz);
+  const manager = page === "quality" ? { id: state.manager, from: bounds().from, ownsDeal: deal.ownerId === state.manager } : null;
+  const stat = wazzupReplies(deal.messages, tz, manager);
   if (!stat.series.length && !stat.pending) return "";
   const rows = stat.series.map((item) => {
     const mark = item.minutes >= cutoff;
@@ -138,9 +140,9 @@ function replyRows(deal, cutoff = 60) {
 function openReplyList(title, audit, onlySlow = false) {
   const records = onlySlow ? audit.slow : audit.rows.filter(row => row.mean != null).map(row => row.deal);
   const byId = new Map(audit.rows.map((row) => [row.deal.id, row]));
-  list(title, records, "", (deal) => replyListMeta(byId.get(deal.id), audit.cutoff));
+  list(title, records, "", (deal) => replyListMeta(byId.get(deal.id), audit.cutoff), null, audit.cutoff);
 }
-function list(title, records, explain, timeOf, returnTo) {
+function list(title, records, explain, timeOf, returnTo, replyCutoff) {
   const openList = (limit = 40, scroll = 0) => {
     dialogActions.clear();
     const listBack = () => openList(limit, drawer.querySelector(".sheet").scrollTop);
@@ -150,13 +152,13 @@ function list(title, records, explain, timeOf, returnTo) {
       const timed = Boolean(time);
       const slow = timed && time.slow;
       const timeHtml = timed ? `<b class="replytime${slow ? " slow" : ""}">${time.html}</b>` : "";
-      return `<button class="item${timed ? " timed" : ""}${slow ? " slowreply" : ""}" ${reg(() => detail(deal, listBack), true)}><span><strong>${deal.id}</strong> · ${esc(deal.stage || deal.result || "Без этапа")}<small>${esc(dateFmt(deal.created) + " · " + (CHANNEL[deal.lane] ?? "") + " · " + deal.source)}</small></span>${timeHtml}</button>`;
+      return `<button class="item${timed ? " timed" : ""}${slow ? " slowreply" : ""}" ${reg(() => detail(deal, listBack, replyCutoff), true)}><span><strong>${deal.id}</strong> · ${esc(deal.stage || deal.result || "Без этапа")}<small>${esc(dateFmt(deal.created) + " · " + (CHANNEL[deal.lane] ?? "") + " · " + deal.source)}</small></span>${timeHtml}</button>`;
     }).join("");
     show(title, `${fmt(records.length)} ${plural(records.length, "сделка", "сделки", "сделок")}`, navBack + (explain ? `<p class="note">${esc(explain)}</p>` : "") + (items ? `<div class="stack">${items}</div>` : empty("По выбранным условиям ничего не найдено.")) + (limit < records.length ? `<p class="actions"><button class="pill" ${reg(() => openList(limit + 60, scroll), true)}>Показать ещё</button></p>` : ""), scroll, returnTo ?? null);
   };
   openList();
 }
-function detail(deal, back) {
+function detail(deal, back, replyCutoff) {
   dialogActions.clear();
   const mode = ["general", "quality", "effect"].includes(page) ? modeOf() : "results";
   const flags = general([deal], mode, bounds(), { ready: true });
@@ -168,9 +170,9 @@ function detail(deal, back) {
   if (deal.kassaNumber) props.push(["Заявка кассы", String(deal.kassaNumber)]);
   const history = (deal.history ?? []).map((event) => `<li>${esc(event.stage)}<small>${stamp(event.at)}</small></li>`).join("");
   const tasks = (deal.tasks ?? []).map((task) => `<div class="dlgrow"><span class="taskname">${esc(task.name)}</span><strong>Срок ${stamp(task.due)}<br><small class="tiny">${task.done ? "Обновлена " + stamp(task.done) : "Ещё открыта"}</small></strong></div>`).join("");
-  const audit = replyAudit([deal], tz);
+  const audit = replyAudit([deal], tz, page === "quality" ? { id: state.manager, from: bounds().from } : null);
   const backButton = typeof back === "function" ? `<p class="actions"><button class="back" ${reg(() => back(), true)}>К списку</button></p>` : "";
-  show("Заявка " + deal.id, deal.result ?? "В работе", backButton + `<p><a class="link" href="https://mansband.amocrm.ru/leads/detail/${deal.id}" target="_blank" rel="noreferrer">Открыть в amoCRM</a>${deal.kassaNumber ? ` · <a class="link" href="https://mansband-kassa.ru/#board/all/all/${deal.kassaNumber}" target="_blank" rel="noreferrer">Заявка кассы ${deal.kassaNumber}</a>` : ""}</p>` + props.map(([key, value]) => `<div class="dlgrow"><span>${esc(key)}</span><strong>${esc(value)}</strong></div>`).join("") + replyRows(deal, audit.cutoff) + `<h3 class="sectiontitle">История этапов</h3>${history ? `<ol class="timeline">${history}</ol>` : empty(deal.historyComplete ? "Смен этапа нет." : "История этапа неполная.")}` + (tasks ? `<h3>Задачи</h3>${tasks}` : ""), 0, typeof back === "function" ? back : null);
+  show("Заявка " + deal.id, deal.result ?? "В работе", backButton + `<p><a class="link" href="https://mansband.amocrm.ru/leads/detail/${deal.id}" target="_blank" rel="noreferrer">Открыть в amoCRM</a>${deal.kassaNumber ? ` · <a class="link" href="https://mansband-kassa.ru/#board/all/all/${deal.kassaNumber}" target="_blank" rel="noreferrer">Заявка кассы ${deal.kassaNumber}</a>` : ""}</p>` + props.map(([key, value]) => `<div class="dlgrow"><span>${esc(key)}</span><strong>${esc(value)}</strong></div>`).join("") + replyRows(deal, replyCutoff ?? audit.cutoff) + `<h3 class="sectiontitle">История этапов</h3>${history ? `<ol class="timeline">${history}</ol>` : empty(deal.historyComplete ? "Смен этапа нет." : "История этапа неполная.")}` + (tasks ? `<h3>Задачи</h3>${tasks}` : ""), 0, typeof back === "function" ? back : null);
 }
 function methodology() {
   show("Как читать статистику", "Правила расчёта", `<div class="stack"><section><h3>Результаты</h3><p class="note">В CRM в результаты входят сделки, закрытые за период. Галочка «В работе» добавляет открытые на конец периода. Выбранные условия действуют на общую статистику, качество и эффективность. Логистика считает закрытые сделки. Возврат и обмен уже закрытый успех не уменьшают.</p></section><section><h3>Источники</h3><p class="note">Сделки группируются по дате создания. Успех и провал берутся из событий этапа на конец периода. Если история обрывается, заявка остаётся в общем числе и не попадает ни в успех, ни в провал.</p></section><section><h3>Целевые и квалы</h3><p class="note">Целевая: дата взятия в работу не позже границы или успех уже наступил. Квал: дата квалификации или успех. Провал «Спам» квалом не считается. Чекбокс «Целевой» число не меняет. Квал без даты взятия в работу в целевые не дописывается.</p></section><section><h3>Сроки</h3><p class="note">В просрочку периода входят только сроки, которые сохранились на карточке или в задаче. Срок задачи раньше 10:00 считается с 10:00. Срок с 23:00 считается со следующих 10:00. «Сейчас просрочено» считается отдельно и с закрытым периодом не складывается. Время ответа считается ежедневно с 10:00 до 23:00 МСК. Отсчёт идёт с первого входящего сообщения в беседе до исходящего ответа, отметки «Не требует ответа» или закрытия беседы.</p></section></div>`);
@@ -492,16 +494,22 @@ function generalReport() {
   return html;
 }
 function qualityReport() {
-  if (!ready()) return uncovered();
-  const { period, picked: group, filters } = crmSelection();
-  if (!state.outcomes.size) return filters + empty("Отметьте хотя бы один исход.");
+  const managerControl = `<div class="filterbar" role="group" aria-label="Менеджер"><span class="checks-kicker">Менеджер</span>${segment("manager", qualityManagers)}</div>`;
+  if (!ready()) return managerControl + uncovered();
+  const { period, picked, filters } = crmSelection();
+  const controls = filters + managerControl;
+  if (!state.outcomes.size) return controls + empty("Отметьте хотя бы один исход.");
+  if (!meta.qualityAuthors) return controls + empty("Сведения об авторах ответов ещё не загружены.");
+  const manager = { id: state.manager, from: period.from };
+  const group = picked.map(deal => ({
+    ...deal,
+    tasks: deal.tasks.filter(task => task.responsibleId === manager.id),
+    messages: deal.messages?.filter(message => message.at < period.cut) ?? null,
+  }));
   const tasks = overdueTasks(group, tz);
-  const stages = overdueStages(group, builtAt);
-  const conversations = group.map(deal => Array.isArray(deal.messages)
-    ? { ...deal, messages: deal.messages.filter(message => message.at < period.cut) }
-    : deal);
-  const replies = responseSummary(conversations, tz);
-  const audit = replyAudit(conversations, tz);
+  const stages = overdueStages(group.filter(deal => deal.ownerId === manager.id), builtAt);
+  const replies = responseSummary(group, tz, manager);
+  const audit = replyAudit(group, tz, manager);
   const tasksReady = meta.tasksAvailable !== false && group.every(deal => deal.tasksComplete !== false);
   const missingChats = group.filter(deal => !Array.isArray(deal.messages)).length;
   const chatReady = meta.chat === "wazzup" && !missingChats;
@@ -509,6 +517,7 @@ function qualityReport() {
   const taskDeals = tasks.map(row => row.deal);
   const stageDeals = stages.overdue.map(row => row.deal);
   const cards = [
+    metric("Ответы клиентам", chatReady ? fmt(replies.count) : "—", chatReady ? dealCount(replies.deals) : chatGap, () => chatReady ? openReplyList("Ответы клиентам", audit) : missingSource("Ответы клиентам", chatGap)),
     metric("Среднее время ответа", chatReady ? (replies.mean == null ? "—" : fmt(replies.mean) + " мин") : "нет источника", chatReady ? (replies.count ? fmt(replies.count) + " " + plural(replies.count, "ответ", "ответа", "ответов") + " · 10–23 МСК" : "нет ответов") : chatGap, () => chatReady ? openReplyList("Ответы Wazzup", audit) : missingSource("Среднее время ответа", chatGap)),
     metric("Долгие ответы", chatReady ? fmt(audit.slow.length) : "—", chatReady ? (audit.slow.length ? `от ${fmt(Math.ceil(audit.cutoff))} мин или без ответа` : "все ответы короче порога") : chatGap, () => chatReady ? openReplyList("Долгие ответы", audit, true) : missingSource("Долгие ответы", chatGap), audit.slow.length ? "bad" : ""),
     metric("Просроченные задачи", tasksReady ? fmt(tasks.length) : "—", tasksReady ? dealCount(taskDeals) : "история недоступна", () => tasksReady ? occurrenceList("Просроченные задачи", taskDeals, "задача", "задачи", "задач") : missingSource("Просроченные задачи", "История задач неполная.")),
@@ -521,7 +530,7 @@ function qualityReport() {
   const quiet = [];
   if (stages.missing.length) quiet.push(`без сохранённого срока ${fmt(stages.missing.length)}`);
   if (chatReady && replies.pending) quiet.push(`серий без ответа ${fmt(replies.pending)}`);
-  return `${filters}<div class="metrics">${cards.join("")}</div><div class="double">${groupPanel("Просрочки по задачам", byName, tasks.length, "taskname")}${groupPanel("Просрочки по этапам", byStage, stages.overdue.length)}</div>${quiet.length ? `<p class="note aside">${quiet.join(", ")}</p>` : ""}`;
+  return `${controls}<p class="note">Серия входящих считается одним ответом того, кто ответил первым. Учитываются ответы за период с указанным автором. Задачи — по исполнителю, этапы и ожидание ответа — по ответственному за сделку.</p><div class="metrics">${cards.join("")}</div><div class="double">${groupPanel("Просрочки по задачам", byName, tasks.length, "taskname")}${groupPanel("Просрочки по этапам", byStage, stages.overdue.length)}</div>${quiet.length ? `<p class="note aside">${quiet.join(", ")}</p>` : ""}`;
 }
 function dealCount(rows) {
   const n = new Set(rows.map(deal => deal.id)).size;
