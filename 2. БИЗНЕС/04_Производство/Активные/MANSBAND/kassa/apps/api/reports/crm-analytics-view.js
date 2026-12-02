@@ -181,7 +181,7 @@ function detail(deal, back, replyCutoff) {
   show("Заявка " + deal.id, deal.result ?? "В работе", backButton + `<p><a class="link" href="https://mansband.amocrm.ru/leads/detail/${deal.id}" target="_blank" rel="noreferrer">Открыть в amoCRM</a>${deal.kassaNumber ? ` · <a class="link" href="https://mansband-kassa.ru/#board/all/all/${deal.kassaNumber}" target="_blank" rel="noreferrer">Заявка кассы ${deal.kassaNumber}</a>` : ""}</p>` + props.map(([key, value]) => `<div class="dlgrow"><span>${esc(key)}</span><strong>${esc(value)}</strong></div>`).join("") + replyRows(deal, replyCutoff ?? audit.cutoff) + `<h3 class="sectiontitle">История этапов</h3>${history ? `<ol class="timeline">${history}</ol>` : empty(deal.historyComplete ? "Смен этапа нет." : "История этапа неполная.")}` + (tasks ? `<h3>Задачи</h3>${tasks}` : ""), 0, typeof back === "function" ? back : null);
 }
 function methodology() {
-  show("Как читать статистику", "Правила расчёта", `<div class="stack"><section><h3>Результаты</h3><p class="note">В CRM в результаты входят сделки, закрытые за период. Галочка «В работе» добавляет открытые на конец периода. Выбранные условия действуют на общую статистику, качество и эффективность. Логистика считает закрытые сделки. Возврат и обмен уже закрытый успех не уменьшают.</p></section><section><h3>Источники</h3><p class="note">Сделки группируются по дате создания. Успех и провал берутся из событий этапа на конец периода. Если история обрывается, заявка остаётся в общем числе и не попадает ни в успех, ни в провал.</p></section><section><h3>Целевые и квалы</h3><p class="note">Целевая: дата взятия в работу не позже границы или успех уже наступил. Квал: дата квалификации или успех. Провал «Спам» квалом не считается. Чекбокс «Целевой» число не меняет. Квал без даты взятия в работу в целевые не дописывается.</p></section><section><h3>Сроки</h3><p class="note">В просрочку периода входят только сроки, которые сохранились на карточке или в задаче. Срок задачи раньше 10:00 считается с 10:00. Срок с 23:00 считается со следующих 10:00. «Сейчас просрочено» считается отдельно и с закрытым периодом не складывается. Время ответа считается ежедневно с 10:00 до 23:00 МСК. Отсчёт идёт с первого входящего сообщения в беседе до исходящего ответа, отметки «Не требует ответа» или закрытия беседы.</p></section></div>`);
+  show("Как читать статистику", "Правила расчёта", `<div class="stack"><section><h3>Результаты</h3><p class="note">В CRM в результаты входят сделки, закрытые за период. Галочка «В работе» добавляет открытые на конец периода. Выбранные условия действуют на общую статистику, качество и эффективность. В логистике учитываются сделки, находившиеся на этапе в выбранном периоде. В воронке «Продажи» сборка и доставка относятся к онлайн-маршруту, а для общих этапов канал берётся из типа клиента. Возврат и обмен уже закрытый успех не уменьшают.</p></section><section><h3>Источники</h3><p class="note">Сделки группируются по дате создания. Успех и провал берутся из событий этапа на конец периода. Если история обрывается, заявка остаётся в общем числе и не попадает ни в успех, ни в провал.</p></section><section><h3>Целевые и квалы</h3><p class="note">Целевая: дата взятия в работу не позже границы или успех уже наступил. Квал: дата квалификации или успех. Провал «Спам» квалом не считается. Чекбокс «Целевой» число не меняет. Квал без даты взятия в работу в целевые не дописывается.</p></section><section><h3>Сроки</h3><p class="note">В просрочку периода входят только сроки, которые сохранились на карточке или в задаче. Срок задачи раньше 10:00 считается с 10:00. Срок с 23:00 считается со следующих 10:00. «Сейчас просрочено» считается отдельно и с закрытым периодом не складывается. Время ответа считается ежедневно с 10:00 до 23:00 МСК. Отсчёт идёт с первого входящего сообщения в беседе до исходящего ответа, отметки «Не требует ответа» или закрытия беседы.</p></section></div>`);
 }
 const openButton = (target, cls, body) => `<button class="${cls}" data-page="${target}">${body}</button>`;
 function spark(values) {
@@ -201,12 +201,13 @@ function home() {
   const covered = periodCovered("results", period, meta.coverage);
   const closed = covered ? cohort(deals, "results", period, {}) : [];
   const logistics = chain("logistics", state.lane, new Set(meta.liveStages));
-  const goal = logistics.at(-1) ?? "";
-  const delivered = closed.filter((deal) => deal.lane === state.lane && deal.historyComplete && deal.history.some((event) => isReportStage(event) && event.stage === goal));
+  const logReport = logisticsFunnel(deals, state.lane, logistics, period);
+  const goal = logReport.goal;
+  const delivered = logReport.analysis.find(row => row.stage === goal)?.visited;
   const queue = meta.queueComplete ? queueAt(deals, builtAt) : [];
   const trail = archivedQueue();
   const crm = openButton("general", "entry hero", `<h2>CRM</h2><div class="cardfoot"><div><div class="big">${covered ? fmt(closed.length) : "—"}</div><div class="caption">${covered ? "завершено за прошлую неделю" : "период вне среза"}</div></div></div>`);
-  const log = openButton("log", "entry log", `<h2>Логистика</h2><div class="cardfoot"><div><div class="big">${covered && goal ? fmt(delivered.length) : "—"}</div><div class="caption">${esc(CHANNEL[state.lane] + " · " + (goal || "цель не найдена в живой воронке"))}</div></div></div>`);
+  const log = openButton("log", "entry log", `<h2>Логистика</h2><div class="cardfoot"><div><div class="big">${covered && delivered ? fmt(delivered.length) : "—"}</div><div class="caption">${esc(CHANNEL[state.lane] + " · " + (goal || "цель не найдена в живой воронке"))}</div></div></div>`);
   const mailingCard = '<h2>Рассылки</h2><div class="cardfoot"><span class="caption">Отправки, ответы и покупки</span></div>';
   const mailings = embedded
     ? `<button type="button" class="entry mailings" ${reg(() => parent.postMessage({ type: "kassa-report-mailings" }, "*"))}>${mailingCard}</button>`
@@ -263,7 +264,7 @@ function toolbar() {
       </div>
       <p class="range-error" role="alert" hidden></p>
     </div>
-    ${page === "log" ? laneFilter() + '<span class="periodlabel">По дате завершения</span>' : ""}
+    ${page === "log" ? laneFilter() + '<span class="periodlabel">На этапе за период</span>' : ""}
   </div>`;
 }
 function dateBounds(value) {
@@ -590,27 +591,36 @@ function groupPanel(title, rows, tasks = false) {
 function funnelReport(logistics) {
   const period = bounds();
   if (!periodCovered("results", period, meta.coverage)) return uncovered();
-  const { picked: filtered, filters } = logistics
-    ? { picked: cohort(deals, "results", period, {}), filters: "" } : crmSelection(laneFilter());
-  if (!logistics && !state.outcomes.size) return filters + empty("Отметьте хотя бы один исход.");
   const stages = chain(logistics ? "logistics" : "effect", state.lane, new Set(meta.liveStages));
-  const group = filtered.filter((deal) => deal.lane === state.lane);
-  const report = funnel(group, stages);
-  const aside = filtered.filter((deal) => deal.lane !== state.lane);
-  const rowsHtml = report.analysis.map((item) => `<button class="stage" ${reg(() => stageDetail(item, report.goal))}><span><strong>${esc(item.stage)}</strong><small>Побывали · ${item.visited.length}</small></span><span class="track"><i style="width:${item.visited.length ? 100 * item.hit.length / item.visited.length : 0}%"></i></span><span class="alignr"><b>${item.hit.length}</b><small>до цели · ${percent(item.hit.length, item.visited.length)}</small></span></button>`).join("");
-  const speed = logistics && stages.length ? medianHours(group, stages) : null;
-  const speedPanel = speed ? panel("Время до цели", `От «${stages[0]}» до «${stages.at(-1)}».`, `<button class="item" ${reg(() => list("Полный путь", speed.ids.map((id) => byId.get(id)).filter(Boolean), ""))}><span>Медианное время<small>${fmt(speed.ids.length)} заявок с полным путём</small></span><strong>${speed.hours == null ? "—" : fmt(speed.hours) + " ч"}</strong></button>`) : "";
+  let filters = "", aside = [], report;
+  if (logistics) {
+    report = logisticsFunnel(deals, state.lane, stages, period);
+  } else {
+    const selection = crmSelection(laneFilter());
+    filters = selection.filters;
+    if (!state.outcomes.size) return filters + empty("Отметьте хотя бы один исход.");
+    report = funnel(selection.picked.filter(deal => deal.lane === state.lane), stages);
+    aside = selection.picked.filter(deal => deal.lane !== state.lane);
+  }
+  const rowsHtml = report.analysis.map(item => {
+    const count = logistics ? item.visited.length : item.hit.length;
+    const sub = logistics ? `До цели · ${item.hit.length} из ${item.visited.length} (${percent(item.hit.length, item.visited.length)})` : `Побывали · ${item.visited.length}`;
+    return `<button class="stage" ${reg(() => stageDetail(item, report.goal))}><span><strong>${esc(item.stage)}</strong><small>${sub}</small></span><span class="track"><i style="width:${item.visited.length ? 100 * item.hit.length / item.visited.length : 0}%"></i></span><span class="alignr"><b>${count}</b><small>${logistics ? "были на этапе" : "до цели · " + percent(item.hit.length, item.visited.length)}</small></span></button>`;
+  }).join("");
+  const speed = logistics && stages.length ? report.speed : null;
+  const speedPanel = speed ? panel("Время до цели", `От «${stages[0]}» до «${report.goal}» для сделок, достигших цели за период.`, `<button class="item" ${reg(() => list("Полный путь", speed.ids.map((id) => byId.get(id)).filter(Boolean), ""))}><span>Медианное время<small>${fmt(speed.ids.length)} заявок с полным путём</small></span><strong>${speed.hours == null ? "—" : fmt(speed.hours) + " ч"}</strong></button>`) : "";
   return filters +
     panel("Цель · " + (report.goal || "в живой воронке не найдена"), "", stages.length ? `<div class="stack">${rowsHtml}</div>` : empty("В живой воронке нет этапов этой цепочки.")) +
     speedPanel +
+    (logistics && report.unassigned.length ? `<button class="link" ${reg(() => list("Без канала на общих этапах", report.unassigned, "В воронке «Продажи» не указан онлайн или офлайн для общего этапа."))}>Без канала на общих этапах · ${dealCount(report.unassigned)}</button>` : "") +
     (aside.length ? `<p class="note">Другой канал: ${fmt(aside.length)}</p>` : "");
 }
 function stageDetail(item, goal) {
   const missed = item.missed;
   const byReason = new Map();
   for (const deal of missed) {
-    const outcome = dealOutcome(deal, "results", bounds());
-    const reason = outcome === "fail" ? failReason(deal) : { success: "Успех без этого этапа", open: "В работе", unknown: "Исход неизвестен" }[outcome];
+    const outcome = dealOutcome(deal, page === "log" ? "sources" : "results", bounds());
+    const reason = outcome === "fail" ? failReason(deal) : { success: page === "log" ? "Успех без достижения цели" : "Успех без этого этапа", open: "В работе", unknown: "Исход неизвестен" }[outcome];
     byReason.set(reason, (byReason.get(reason) ?? 0) + 1);
   }
   const why = [...byReason.entries()].sort((a, b) => b[1] - a[1]).map(([name, count]) => `<li>${esc(name)} · ${count}</li>`).join("");

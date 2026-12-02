@@ -563,6 +563,53 @@ export function funnel(rows, stages) {
   return { goal, analysis, remainder, incomplete };
 }
 
+// Интервал этапа кончается при следующем переходе, в том числе в другую воронку.
+export function logisticsFunnel(deals, lane, stages, period) {
+  const goal = LOGISTICS[lane].at(-1);
+  const start = LOGISTICS[lane][0];
+  const analysis = stages.map(stage => ({ stage, visited: [], hit: [], missed: [] }));
+  const known = new Set(stages);
+  const unassigned = [];
+  const samples = [];
+  for (const deal of deals) {
+    if (deal.test || deal.created >= period.cut || (deal.closed != null && deal.closed < period.from)) continue;
+    const visited = new Set();
+    const reached = new Set();
+    let unknownChannel = false;
+    let startedAt = null;
+    let hours = null;
+    for (const [index, event] of deal.history.entries()) {
+      if (event.at >= period.cut) break;
+      if (!known.has(event.stage)) continue;
+      const pipeline = event.pipelineId ?? deal.pipelineId;
+      if (!REPORT_PIPELINES.includes(pipeline)) continue;
+      // В «Продажах» сборка и доставка однозначно относятся к онлайн-маршруту.
+      const shipping = LOGISTICS.on.includes(event.stage) && !LOGISTICS.off.includes(event.stage);
+      const eventLane = pipeline === SALES ? (shipping ? "on" : deal.lane) : (pipeline === ONLINE ? "on" : "off");
+      const entered = event.at >= period.from;
+      const leftAt = deal.history[index + 1]?.at ?? deal.closed ?? period.cut;
+      const present = entered || (deal.historyComplete && leftAt > period.from);
+      if (eventLane === "unknown" && present) unknownChannel = true;
+      if (eventLane !== lane) continue;
+      if (deal.historyComplete && event.stage === start && startedAt == null) startedAt = event.at;
+      if (!present) continue;
+      visited.add(event.stage);
+      if (event.stage === goal) {
+        for (const stage of visited) reached.add(stage);
+        if (entered && startedAt != null && hours == null) hours = (event.at - startedAt) / 3600000;
+      }
+    }
+    for (const row of analysis) {
+      if (!visited.has(row.stage)) continue;
+      row.visited.push(deal);
+      (reached.has(row.stage) ? row.hit : row.missed).push(deal);
+    }
+    if (unknownChannel) unassigned.push(deal);
+    if (hours != null) samples.push({ id: deal.id, hours });
+  }
+  return { goal, analysis, unassigned, speed: medianSampleHours(samples) };
+}
+
 export function queueAt(deals, at) {
   return deals.filter((deal) => !deal.test && REPORT_PIPELINES.includes(deal.pipelineId) && deal.created <= at && (deal.closed == null || deal.closed > at));
 }
@@ -799,6 +846,10 @@ export function medianHours(rows, stages) {
     const to = from && deal.history.find((event) => isReportStage(event) && event.stage === goal && event.at >= from.at);
     if (from && to) samples.push({ id: deal.id, hours: (to.at - from.at) / 3600000 });
   }
+  return medianSampleHours(samples);
+}
+
+function medianSampleHours(samples) {
   samples.sort((a, b) => a.hours - b.hours);
   if (!samples.length) return { hours: null, ids: [] };
   const mid = Math.floor(samples.length / 2);

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import {
   DICTIONARY, QUALITY_SOURCES, SALES, OFFLINE, ONLINE, TEST_TAG, acceptance,
   catalogProblems, chain, checkboxDisagreements, cohort, digestOverdue,
-  dealOutcome, funnel, general, isKassaWeekSuccess, kassaCases, kassaNumberFromLink, kassaStatus, liveStageNames, medianHours, normalizeLead, outcomeAt, overdueStages, reopenGate, replyAudit, responseSummary, restrictDeals, slowReplyCutoff, wazzupReplies,
+  dealOutcome, funnel, general, isKassaWeekSuccess, kassaCases, kassaNumberFromLink, kassaStatus, liveStageNames, logisticsFunnel, medianHours, normalizeLead, outcomeAt, overdueStages, reopenGate, replyAudit, responseSummary, restrictDeals, slowReplyCutoff, wazzupReplies,
   overdueTasks, periodBounds, periodCovered, qualOutsideTarget, queueArchiveStart, queueAt, queueHistory, stageAt, zonedParts, zonedTimeToUtc,
 } from "../reports/crm-analytics-calc.mjs";
 import { collectTouch } from "./crm-analytics-touch.mjs";
@@ -196,6 +196,24 @@ const visited = deal({ id: 17, status: 142, closed: monday + 86400_000 }, {
 const report = funnel(cohort([visited], "results", bounds, {}), chain("effect", "off", names));
 assert.equal(report.remainder.length, 1);
 assert.equal(report.analysis.every((row) => row.visited.length === 0), true);
+
+// A legacy sale can remain shipped across the interval without closing.
+const logisticsSteps = ["Дано обещание", "Отправлен", "Доставлен"];
+const logisticsPeriod = { from: monday, cut: monday + 10_000 };
+const carried = { id: 501, pipelineId: SALES, lane: "unknown", created: monday - 20_000, closed: null, historyComplete: true,
+  history: [{ stage: "Отправлен", at: monday - 1000 }, { stage: "Доставлен", at: logisticsPeriod.cut }] };
+const repeatedShipment = { ...carried, id: 502, lane: "on", history: [
+  { stage: "Дано обещание", at: monday - 3600_000 }, { stage: "Отправлен", at: monday + 1000 },
+  { stage: "Отправлен", at: monday + 2000 }, { stage: "Доставлен", at: monday + 3000 },
+] };
+const leftAtStart = { ...carried, id: 503, history: [carried.history[0], { stage: "Успех", at: monday }] };
+const shared = { ...carried, id: 504, history: [{ stage: "Дано обещание", at: monday - 1000 }] };
+const incomplete = { ...carried, id: 505, historyComplete: false };
+const shipments = logisticsFunnel([carried, repeatedShipment, leftAtStart, shared, incomplete, { ...carried, test: true }], "on", logisticsSteps, logisticsPeriod);
+assert.deepEqual(shipments.analysis[1].visited.map(d => d.id), [501, 502]);
+assert.deepEqual(shipments.analysis[1].hit.map(d => d.id), [502]);
+assert.deepEqual(shipments.speed.ids, [502]);
+assert.deepEqual(shipments.unassigned.map(d => d.id), [504]);
 
 const pipelines = [{ id: SALES, _embedded: { statuses: [{ name: "Ждет товар" }, { name: "Счёт выставлен" }] } }, { id: 1, _embedded: { statuses: [{ name: "Товар в пути" }] } }];
 assert.deepEqual([...liveStageNames(pipelines)], ["Ждет товар", "Счет выставлен"]);
