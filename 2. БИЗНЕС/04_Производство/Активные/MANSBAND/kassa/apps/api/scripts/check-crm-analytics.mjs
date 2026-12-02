@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import {
-  DICTIONARY, QUALITY_SOURCES, SALES, OFFLINE, ONLINE, TEST_TAG, acceptance,
+  DICTIONARY, QUALITY_SOURCES, stageSla, SALES, OFFLINE, ONLINE, TEST_TAG, acceptance,
   catalogProblems, chain, checkboxDisagreements, cohort, dailyQueueHistory, digestOverdue,
   dealOutcome, funnel, general, isKassaWeekSuccess, kassaCases, kassaNumberFromLink, kassaStatus, liveStageNames, logisticsFunnel, medianHours, normalizeLead, outcomeAt, overdueStages, reopenGate, replyAudit, responseSummary, restrictDeals, slowReplyCutoff, wazzupReplies,
   overdueTasks, periodBounds, periodCovered, qualOutsideTarget, queueArchiveStart, queueAt, queueHistory, stageAt, zonedParts, zonedTimeToUtc,
@@ -452,3 +452,18 @@ assert.equal(periodCovered("sources", bounds, { complete: true, closedFrom: boun
 }
 
 console.log("check-crm-analytics: ok");
+
+const atMsk = (day,time) => Date.parse(`2026-12-${day}T${time}+03:00`);
+const entered = atMsk("01","12:00:00");
+const leadAt = (stage, at, dateId, value) => stageSla({pipeline_id:SALES,
+  custom_fields_values:dateId ? [{field_id:dateId,values:[{value:value/1000}]}] : []},stage,at);
+assert.equal(leadAt("Новая заявка",atMsk("01","22:59:00")).due,atMsk("01","23:14:00"));
+assert.equal(leadAt("Новая заявка",atMsk("01","23:00:00")).due,atMsk("02","10:15:00"));
+const meet = leadAt("Встреча назначена",entered,3382311,atMsk("08","17:00:00"));
+assert.equal(meet.tasks.find(t=>t.kind==="visit_followup").start,atMsk("09","10:00:00"));
+assert.equal(meet.due,atMsk("11","23:59:59"));
+assert.equal(leadAt("Сертификат оплачен",entered).due,null);
+assert.equal(leadAt("Сертификат оплачен",entered,3169911,atMsk("08","00:00:00")).tasks[0].start,atMsk("08","10:00:00"));
+const openTask = {tasks:[{id:1,createdAt:entered,done:null,due:atMsk("01","23:59:59")}]};
+assert.equal(overdueTasks([openTask],TZ,atMsk("01","23:59:59")).length,0);
+assert.equal(overdueTasks([openTask],TZ,atMsk("02","00:00:00")).length,1);

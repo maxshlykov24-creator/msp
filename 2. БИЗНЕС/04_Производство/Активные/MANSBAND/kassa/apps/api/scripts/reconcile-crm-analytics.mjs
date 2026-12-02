@@ -636,7 +636,7 @@ function build(lead) {
     unsorted: types.get(`${lead.pipeline_id}:${lead.status_id}`) === 1,
     kassaNumber: kassaNumber,
     tasks: (saved.tasks ?? []).map((task) => ({
-      id: task.id, name: task.text || "Задача", createdAt: task.created_at > 0 ? Number(task.created_at) * 1000 : null,
+      id: task.id, name: task.text || "Задача", slaExact: (task.text || "").includes("[MB-SLA:"), createdAt: task.created_at > 0 ? Number(task.created_at) * 1000 : null,
       due: Number(task.complete_till) * 1000,
       done: task.is_completed ? Number(task.updated_at) * 1000 : null,
       responsibleId: task.responsible_user_id, completion: "updated_at",
@@ -711,62 +711,19 @@ const reopenVerified = reopen.verified;
 const reopenNote = reopen.note;
 
 let digest = null;
-const digestTasks = await pages("/tasks", "tasks", { "filter[is_completed]": 0 }, 20);
-if (digestTasks.complete) {
-  const leadIds = [...new Set(digestTasks.rows.filter((task) => task.entity_type === "leads").map((task) => Number(task.entity_id)))];
-  const digestLeads = [];
-  let digestComplete = true;
-  for (let index = 0; index < leadIds.length; index += 40) {
-    const chunk = leadIds.slice(index, index + 40);
-    const query = { with: "contacts" };
-    chunk.forEach((id, position) => { query[`filter[id][${position}]`] = id; });
-    const page = await pages("/leads", "leads", query, 3);
-    if (!page.complete || page.rows.some((lead) => !chunk.includes(lead.id))) {
-      digestComplete = false;
-      break;
-    }
-    digestLeads.push(...page.rows);
+// The operational snapshot covers every open lead, including cards without tasks.
+try {
+  const snapshot = JSON.parse(fs.readFileSync(path.join(dir, "stage-sla-current.json"), "utf8"));
+  const at = Number(snapshot.at);
+  if (Number.isFinite(at) && Math.abs(Date.now()-at) < 600000 &&
+      DIGEST_PIPELINES.every(id => Number.isInteger(snapshot.scope[id]))) {
+    const late = rows => rows.filter(row => Math.floor(row.due/1000) < Math.floor(at/1000)).length;
+    digest = { complete:true, at, tasks:late(snapshot.tasks), stages:late(snapshot.stages),
+      missing:new Set(snapshot.issues.filter(row=>row.date_required).map(row=>row.lead_id)).size,
+      unavailable:snapshot.issues.filter(row=>row.reason==="Карточка открытой задачи недоступна").length };
   }
-  if (digestComplete) {
-    const known = new Map(deals.map((deal) => [deal.id, deal]));
-    const taskByLead = new Map();
-    for (const task of digestTasks.rows) {
-      if (task.entity_type !== "leads") continue;
-      const list = taskByLead.get(Number(task.entity_id)) ?? [];
-      list.push({
-        id: task.id, name: taskTitle(task.text),
-        due: Number(task.complete_till) * 1000, done: task.is_completed ? Number(task.updated_at) * 1000 : null,
-        responsibleId: task.responsible_user_id, leadMissing: false,
-      });
-      taskByLead.set(Number(task.entity_id), list);
-    }
-    const digestDeals = digestLeads.map((lead) => {
-      const existing = known.get(lead.id);
-      const stage = names.get(`${lead.pipeline_id}:${lead.status_id}`) ?? "";
-      const built = existing ?? normalizeLead(lead, users, {
-        history: [], historyComplete: false, touch: "unknown", stage,
-        kassaTest: testLeadIds.has(Number(lead.id)),
-        unsorted: types.get(`${lead.pipeline_id}:${lead.status_id}`) === 1,
-        tasks: taskByLead.get(lead.id) ?? [],
-      });
-      return { ...built, tasks: taskByLead.get(lead.id) ?? built.tasks };
-    });
-    for (const task of digestTasks.rows) {
-      if (task.entity_type === "leads" && !digestLeads.some((lead) => lead.id === Number(task.entity_id))) {
-        digestDeals.push(normalizeLead({ id: 0, pipeline_id: 0, status_id: 0, custom_fields_values: [] }, users, {
-          tasks: [{ id: task.id, due: Number(task.complete_till) * 1000, done: null, leadMissing: true }],
-        }));
-      }
-    }
-    const collected = digestOverdue(digestDeals, now);
-    digest = {
-      complete: true,
-      tasks: collected.tasks.length,
-      stages: collected.stages.length,
-      missing: collected.missingDates.length,
-      unavailable: collected.unavailableTasks.length,
-    };
-  }
+} catch (error) {
+  console.warn("Оперативная сводка сроков недоступна");
 }
 
 const effect = funnel(results.all.filter((deal) => deal.lane === "off"), chain("effect", "off", new Set(stages)));

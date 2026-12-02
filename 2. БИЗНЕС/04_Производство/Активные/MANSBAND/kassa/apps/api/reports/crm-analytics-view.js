@@ -593,7 +593,7 @@ setInterval(() => { if(page === "quality" && !document.hidden) requestSla(reques
 function operationalSla(period) {
   const day = dayKey(period.to-1) < dayKey(Date.now()) ? dayKey(period.to-1) : "";
   requestSla(day);
-  const title = day ? "Открытые обязательства на конец периода" : "Сейчас просрочено";
+  const title = day ? "Открытые обязательства по последнему срезу дня" : "Сейчас просрочено";
   if(!currentSla) return panel(title,day || "", '<p class="note">'+(currentSla === undefined ? "Загрузка среза…" : "Подтверждённый срез за эту дату отсутствует.")+'</p>');
   const s = currentSla;
   const included = r => state.manager === "all" || Number(r.owner) === Number(state.manager);
@@ -615,7 +615,7 @@ function qualityReport() {
   if (!ready()) return `<div class="filterbar">${consultantControl}</div>` + uncovered();
   const { period, picked, filters } = crmSelection(consultantControl);
   if (!state.outcomes.size) return filters + empty("Отметьте хотя бы один исход.");
-  if (!meta.qualityAuthors) return filters + empty("Сведения об авторах ответов ещё не загружены.");
+  if (!meta.qualityAuthors) return filters + operationalSla(period) + empty("Сведения об авторах ответов ещё не загружены.");
   const manager = qualityScope(period.from);
   const group = picked.map(deal => ({
     ...deal,

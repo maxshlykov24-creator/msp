@@ -91,7 +91,7 @@ async function evidence(ids) {
 const issues=[], actions=[], stages=[], tasks=[], scope={};
 function issue(id,stage,reason,date_required=false){issues.push({lead_id:id,stage,reason,date_required,owner:books.get(id)?.responsible_user_id||0});}
 const types={new:3946566,qualify:3946570,promise:3946574,wants_visit:2,wants_order:3946594,hold:3946586,meeting_reminder:2,visit_followup:2,transfer:3946582,reserve:3946582,assembly:3946594,courier:3946594,shipped:3946594,pickup:3946594,not_purchased:3946578,rental:3946590,certificate:1,agreement_control:1,failure:3946602,review_certificate:1};
-const messages={new:"Ответить клиенту и зафиксировать потребность",qualify:"Обработать потребность и согласовать следующий шаг",promise:"Выполнить согласованное обещание",wants_visit:"Назначить точную дату встречи",wants_order:"Согласовать дату и адрес отправки",hold:"Напомнить об отложке и согласовать дату визита",meeting_reminder:"Проверить напоминание и подтвердить дату встречи",visit_followup:"Проверить результат встречи и согласовать следующий шаг",shipped:"Проверить исполнение уведомления об отправке",pickup:"Проверить получение заказа в пункте выдачи",not_purchased:"Обработать причину невыкупа и согласовать повторную отправку",rental:"Проверить возврат аренды",certificate:"Проверить остаток сертификата в последний день действия",agreement_control:"Проверить действующую договорённость с клиентом",failure:"Зафиксировать причину отказа и обратную связь",review_certificate:"Уточнить по документу выпуска срок действия сертификата и заполнить дату в карточке"};
+const messages={new:"Ответить клиенту и зафиксировать потребность",qualify:"Обработать потребность и согласовать следующий шаг",promise:"Выполнить согласованное обещание",wants_visit:"Назначить точную дату встречи",wants_order:"Согласовать дату и адрес отправки",hold:"Напомнить об отложке и согласовать дату визита",meeting_reminder:"Проверить напоминание и подтвердить дату встречи",visit_followup:"Проверить результат встречи и согласовать следующий шаг",shipped:"Проверить прибытие отправления и выяснить причину задержки",pickup:"Проверить получение заказа в пункте выдачи",not_purchased:"Обработать причину невыкупа и согласовать повторную отправку",rental:"Проверить возврат аренды",certificate:"Проверить остаток сертификата в последний день действия",agreement_control:"Проверить действующую договорённость с клиентом",failure:"Зафиксировать причину отказа и обратную связь",review_certificate:"Уточнить по документу выпуска срок действия сертификата и заполнить дату в карточке"};
 const shopKinds={transfer:["movement","movement_accept"],reserve:["reserve"],assembly:["assemble_cdek"],courier:["call_courier"],promise:["promise_follow"]};
 const normalized = t => String(t||"").replace(/\[MB-(?:AUTO|SLA):[^\]]+\]/g,"").toLowerCase().replace(/ё/g,"е").replace(/[^а-яa-z0-9]+/g," ").trim();
 const signatures=new Map();
@@ -207,7 +207,9 @@ async function load(){
   }
   const all=await pages("/tasks","tasks",{"filter[is_completed]":0});
   for(const t of all){if(t.entity_type==="leads"&&!t.is_completed)append(tasksByLead,t.entity_id,t);}
-  const outside=[...tasksByLead.keys()].filter(id=>!books.has(id));
+  await loadCash();
+  const cashIds=[...cashTasks.values()].flat().filter(t=>t.status==="pending" && t.lead).map(t=>Number(t.lead));
+  const outside=[...new Set([...tasksByLead.keys(), ...cashIds])].filter(id=>!books.has(id));
   for(const [id,rows] of await members("/leads","leads",outside,{},40))books.set(id,rows[0]);
   for(const id of outside)if(!books.has(id))issue(id,"","Карточка открытой задачи недоступна");
   const ids=[...books.values()].filter(l=>!guard(l)&&SLA_PIPELINES.includes(l.pipeline_id)&&(SLA_STAGES[catalog.get(l.pipeline_id+":"+l.status_id)]||l.status_id===143)).map(l=>l.id);
@@ -215,8 +217,7 @@ async function load(){
   const without=ids.filter(id=>!histories.has(id)||histories.get(id).some(e=>e.value_before?.[0]?.lead_status?.pipeline_id!==e.value_after?.[0]?.lead_status?.pipeline_id));
   for(const [id,ev] of await members("/events","events",without,{"filter[entity]":"lead","filter[type]":"lead_added"}))histories.set(id,[...histories.get(id)||[],...ev]);
   for(const [id,ts] of await members("/tasks","tasks",ids,{"filter[entity_type]":"leads","filter[is_completed]":1},20))completed.set(id,ts);
-  await loadCash();
-  await evidence(ids);
+  await evidence([...books.values()].filter(l=>!guard(l)).map(l=>l.id));
 }
 function calculate(lead) {
   const stage=catalog.get(lead.pipeline_id+":"+lead.status_id)||"";
@@ -257,7 +258,6 @@ function calculate(lead) {
     if(k==="meeting_reminder" && date && now>=slaMidnight(date,1))continue;
     if(k==="meeting_reminder" && date && jobs.some(j=>j.rule==="legacy-meeting_today"&&j.date===ymd(date)&&
         (["delivered","sent"].includes(j.state)||j.state==="ready"&&j.due*1000<=a.due&&j.due*1000>=now)))continue;
-    if(k==="shipped" && jobs.some(j=>j.rule==="legacy-shipped"&&["delivered","sent"].includes(j.state)&&j.source*1000>=entry.at))continue;
     const cash=link?(cashTasks.get(link.number)||[]):[];
     if(link && link.stage!==stage){issue(lead.id,stage,"Этап кассы отличается");continue;}
     if(link && shopKinds[k]) {
@@ -292,7 +292,7 @@ function calculate(lead) {
     }else{
       if(k==="failure")continue;
       if(["transfer","reserve","assembly","courier"].includes(k)){issue(lead.id,stage,"Требуется подтверждение исполнителя магазина");continue;}
-      if(group.some(t=>!kindOf(t)) || (k!=="review_certificate" && open.some(t=>!kindOf(t) && !t.text?.includes("[MB-SLA:")))){issue(lead.id,stage,"Проверить ручную задачу перед постановкой");continue;}
+      if(k!=="review_certificate" && (group.some(t=>!kindOf(t)) || open.some(t=>!kindOf(t) && !t.text?.includes("[MB-SLA:")))){issue(lead.id,stage,"Проверить ручную задачу перед постановкой");continue;}
       const bridgeKind={visit_followup:"visit_followup",pickup:"pickup_control",shipped:"shipping_control",rental:"rental_return",hold:"hold_visit"}[k]||k;
       if((owners.get(lead.id)||[]).some(t=>t.kind===bridgeKind && (t.occurrence==="entry:"+entry.id || t.occurrence.startsWith("date:")) && (lead.pipeline_id!==9601214 || t.id || ["inflight","uncertain","update_uncertain","update_inflight"].includes(t.state)))){issue(lead.id,stage,"Исполнение задачи проверяет мост");continue;}
       if(["pickup","shipped"].includes(k)&&lead.pipeline_id===9601214){
@@ -353,6 +353,10 @@ async function freshProof(a){
   }
   const rows=await sql`select number,stage,coalesce(data->>'isTest','false') as test,data->>'amoEditOutbox' as outbox from deals where amo_lead_id=${a.lead}`;
   if(rows.length>1 || rows.some(r=>r.test==="true"||r.outbox||cashTests.has(r.number)))return false;
+  if(a.kind==="rental" && rows.length){
+    const [r]=await sql`select data->>'rentalStatus' as state,data->>'rentalReturnedAt' as returned from deals where amo_lead_id=${a.lead}`;
+    if(r?.returned || ["returned","closed"].includes(r?.state))return false;
+  }
   const old=bindings.get(a.lead)||[];
   if(rows.length!==old.length || rows.some(r=>!old.some(o=>o.number===r.number&&o.stage===r.stage)))return false;
   return true;

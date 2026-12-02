@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { CatalogPhoto } from "./CatalogPhoto";
 import { ArrowRight, Check, Package, ScanLine, Undo2 } from "lucide-react";
-import { TASK_QUEUES, taskActionLabel, taskKindLabel, type Product } from "@kassa/shared";
+import { TASK_QUEUES, taskDueLabel, taskActionLabel, taskKindLabel, type Product } from "@kassa/shared";
 import { api, USE_MOCK } from "../api/client";
 import { Button, StageBadge } from "./ui";
 import { assigneeLabel, createdByLabel } from "./CreateTaskForm";
@@ -370,7 +370,7 @@ export function TaskDetail({
             {shortDate(task.createdAt)} {timeOf(task.createdAt)}
           </span>
           {typeof task.metadata?.dueDate === "string" && task.metadata.dueDate && (
-            <span>срок {task.metadata.dueDate.split("-").reverse().join(".")}</span>
+            <span>срок {taskDueLabel(task)}</span>
           )}
           {people.map((line) => (
             <span key={line}>{line}</span>

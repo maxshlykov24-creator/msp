@@ -20,6 +20,7 @@ export default defineConfig({
     },
   },
   build: {
+    rollupOptions: { input: { app: "index.html", warehouse: "warehouse.html" } },
     outDir: "dist",
     assetsDir: "assets",
     sourcemap: false,

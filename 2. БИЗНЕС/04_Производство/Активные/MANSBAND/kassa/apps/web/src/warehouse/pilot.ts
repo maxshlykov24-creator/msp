@@ -8,7 +8,7 @@ export function canEmbed() {
   if (window.parent === window) return true;
   const allowed = "https://mansband.amocrm.ru";
   const ancestors = window.location.ancestorOrigins;
-  if (ancestors?.length) return [...Array.from(ancestors)].every(origin => origin === allowed);
+  if (ancestors?.length) return Array.from(ancestors).every(origin => origin === allowed);
   try { return window.parent === window.top && new URL(document.referrer).origin === allowed; }
   catch { return false; }
 }
@@ -22,7 +22,10 @@ function visibleProduct(name: string, id: string, unit: number, sku: string, ass
   const match = /^(.*?)\s*\(([^()]*)\)$/.exec(name);
   const title = match?.[1] || name;
   const parts = (match?.[2] || "").split(",").map(x => x.trim()).filter(Boolean);
-  return { id, title, unit, sku, details:parts.filter(x=>x!==sku).join(" · "),
+  const article = sku || parts.find(part => /[a-zа-я]/i.test(part) && /[0-9]/.test(part)) || "";
+  const size = parts[0] && /^\d{2,3}$/.test(parts[0]) ? parts[0] : "";
+  const details = parts.filter((value, i) => value !== article && !(i === 0 && size));
+  return { id, title, unit, sku:article, details:[...(size ? ["Размер "+size] : []),...details].join(" · "),
     ...(asset ? {thumb:"/catalog-photos/"+asset+"-s.webp",photo:"/catalog-photos/"+asset+"-l.webp"} : {}) };
 }
 
