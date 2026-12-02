@@ -7,7 +7,7 @@
     { "id": "ties", "label": "Галстуки", "priceRub": 1500, "active": true, "match": { "nameEquals": ["Галстуки", "Галстук"] } },
     { "id": "bowties", "label": "Бабочки", "priceRub": 1500, "active": true, "match": { "nameEquals": ["Бабочки", "Бабочка"] } },
     { "id": "bowtie_self", "label": "Бабочка самовяз", "priceRub": 1500, "active": true, "match": { "nameEquals": ["Бабочка самовяз"] } },
-    { "id": "pocket_square", "label": "Платок", "priceRub": 0, "active": true, "match": { "nameEquals": ["Платок"] } },
+    { "id": "pocket_square", "label": "Платок", "priceRub": 700, "active": true, "match": { "nameEquals": ["Платок"] } },
     { "id": "belts", "label": "Ремни фирмы Oskar и Dnka", "priceRub": 3500, "active": true, "match": { "nameEquals": ["Ремни фирмы Oskar и Dnka", "Ремни Oskar и Dnka", "Ремень"] } },
     { "id": "cufflinks", "label": "Запонки", "priceRub": 1800, "active": true, "match": { "nameEquals": ["Запонки"] } },
     { "id": "clips_narrow", "label": "Зажимы узкие", "priceRub": 1200, "active": true, "match": { "nameEquals": ["Зажимы узкие", "Зажим узкий"] } },
