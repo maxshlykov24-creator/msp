@@ -913,6 +913,13 @@ def reconcile(db, c=None):
             log.warning("Review proof check deferred for job=%s: %s", j.id, type(exc).__name__)
 
 
+def cdek_number_in_use(lead):
+    numbers = entries(lead, 3134117)
+    carriers = entries(lead, 3134115)
+    return (len(numbers) == 1 and bool(numbers[0].get("value"))
+            and (not carriers or any(v.get("value") == "СДЭК" for v in carriers)))
+
+
 def cdek_shipping_lead(job, lead):
     """Use the verified CDEK shipment for this specific notice, including the final pre-send check."""
     if job.rule_id != "legacy-shipped":
@@ -921,8 +928,7 @@ def cdek_shipping_lead(job, lead):
     number = str(numbers[0].get("value", "")).strip() if len(numbers) == 1 else ""
     if not job.occurrence.startswith("cdek:"):
         # A verified shipment gets its own occurrence. Preserve unrelated legacy jobs.
-        carrier = entries(lead, 3134115)
-        if number and (not carrier or any(row.get("value") == "СДЭК" for row in carrier)):
+        if cdek_number_in_use(lead):
             raise ValueError("Уведомление обрабатывается по подтверждённой накладной СДЭК")
         return lead
     from app.reservation_reminders import ReminderSettings
@@ -964,6 +970,11 @@ def send(db,j,c,stamp):
     lead=c.get(f"/api/v4/leads/{j.lead_id}", **{"with":"contacts"})
     if migration_blocked(lead): return
     local=stamp.astimezone(MSK);due=aware(j.due_at)
+    if j.rule_id == "legacy-shipped" and not j.occurrence.startswith("cdek:") and cdek_number_in_use(lead):
+        if not db.scalar(select(Attempt.id).where(Attempt.job_id == j.id).limit(1)):
+            j.state, j.reason = "cancelled", "verified_cdek_shipment"
+            db.commit()
+            return
     if j.rule_id == "crm-night-response":
         from app.crm_automation_messages import night_send_allowed
         if not night_send_allowed(db,j,lead,stamp,c):

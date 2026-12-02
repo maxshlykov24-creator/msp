@@ -88,6 +88,23 @@ try{
   assert.equal(tasks.length,1);assert.equal(tasks[0].store,"На Бауманской");assert.equal(tasks[0].assignee_role,"consultant");
   assert.equal(tasks[0].deal_number,null);assert.deepEqual(JSON.parse(tasks[0].metadata).items,[{item:"SKU 1 · K1",quantity:1}]);
   assert.equal(crmLead.status_id,142);
+  // A new shipment in the same lead must detach the former invoice and its links.
+  crmLead.status_id=76655110;
+  crmLead.custom_fields_values.find(f=>f.field_id===field.number).values[0].value="73900002";
+  await enqueue([crmLead.id]);await runSync(true,false);
+  assert.equal(await documentAllowed(crmLead.id,uid),false);
+  assert.ok(!crmLead.custom_fields_values.some(f=>f.field_id===field.invoice));
+  const second=randomUUID();payload=direct("ACCEPTED_AT_PICK_UP_POINT");payload.entity.uuid=second;payload.entity.cdek_number="73900002";
+  await runSync(true,false);assert.equal(crmLead.status_id,76655114);
+  payload.entity.statuses=[status("NOT_DELIVERED","2")];await runSync(true);
+  assert.equal(crmLead.status_id,76655114);
+  payload.entity.statuses=[status("NOT_DELIVERED","23")];await runSync(true);
+  assert.equal(crmLead.status_id,76828890);
+  assert.ok(!crmLead.custom_fields_values.some(f=>f.field_id===field.date));
+  crmLead.status_id=76655110;await runSync(true);assert.equal(crmLead.status_id,76655110);
+  crmLead.custom_fields_values=crmLead.custom_fields_values.filter(f=>f.field_id!==field.number);
+  await enqueue([crmLead.id]);await runSync(true,false);
+  assert.equal(await documentAllowed(crmLead.id,second),false);
   console.log("Проверены запись, повтор, сбой API, ПВЗ, успех и поздняя обратная накладная с одной задачей магазину.");
 } finally {
   await (await import("../src/lib/idempotency.ts")).closeOperationLocks();

@@ -1085,3 +1085,32 @@ def test_review_runs_once_in_sale_and_requires_bound_provider_proof(db, transpor
     assert j.state == {"provider_error": "ready", "foreign_echo": "pending"}.get(case, "delivered")
     m.send(db, j, transport, STAMP)
     assert len(launches) == 1
+
+
+def test_cdek_verified_shipment_uses_one_occurrence_and_current_track(db, monkeypatch):
+    from uuid import uuid4
+    monkeypatch.setenv("TEMPLATES_EXECUTOR", "live")
+    db.connection().connection.driver_connection.create_function("pg_advisory_xact_lock", 1, lambda key: 1)
+    r = rule(statuses=[76655110], trigger={"type":"stage"}, content="{{lead.field.3133923}}")
+    data = r.model_dump()
+    db.add(m.Document(id="legacy-shipped", kind="rule", draft=data, active=data))
+    old = m.Job(rule_id="legacy-shipped",lead_id=17,occurrence="once",due_at=STAMP,state="blocked")
+    db.add(old)
+    db.commit()
+    lead_data = {**lead(), "status_id":76655110, "custom_fields_values":[{"field_id":3134117,"values":[{"value":123456789}]}]}
+    c = SimpleNamespace(get=lambda *_:lead_data)
+    body = m.ShipmentNotice(lead_id=17,uuid=uuid4(),number="123456789",source_at=int(STAMP.timestamp()))
+    assert not m.register_cdek_shipment(body,db,c)["reused"]
+    assert m.register_cdek_shipment(body,db,c)["reused"]
+    assert old.state == "cancelled"
+    notice = db.scalar(select(m.Job).where(m.Job.occurrence=="cdek:"+str(body.uuid)))
+    monkeypatch.setattr(m.httpx,"get",lambda *a,**kw:httpx.Response(200,json={"number":body.number},request=httpx.Request("GET","https://local.invalid")))
+    assert m.render(m.cdek_shipping_lead(notice,lead_data),r)==body.number
+    assert len(lead_data["custom_fields_values"])==1
+    lead_data["custom_fields_values"].append({"field_id":3133923,"values":[{"value":"987654321"}]})
+    with pytest.raises(ValueError,match="не совпадают"):
+        m.cdek_shipping_lead(notice,lead_data)
+    lead_data["custom_fields_values"].pop()
+    monkeypatch.setattr(m.httpx,"get",lambda *a,**kw:httpx.Response(200,json={"number":None},request=httpx.Request("GET","https://local.invalid")))
+    with pytest.raises(ValueError,match="не подтверждена"):
+        m.cdek_shipping_lead(notice,lead_data)
