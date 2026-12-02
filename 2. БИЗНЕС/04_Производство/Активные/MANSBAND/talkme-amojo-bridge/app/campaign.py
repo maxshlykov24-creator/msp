@@ -34,6 +34,7 @@ PERSON_ATTENTION = (
     'interrupted_or_unknown_send', 'network_result_unknown', 'provider_confirmation_missing',
     'provider_bad_contact', 'provider_result_unknown', 'late_text_confirmation', 'contact_phone_changed', 'campaign_stage_changed',
     'no_safe_campaign_chat', 'campaign_chat_binding_changed', 'campaign_text_field_in_use',
+    'campaign_text_layout_mismatch', 'campaign_text_readback_mismatch',
 )
 BUNDLE_STATES = ('prepared', 'pending', 'inflight', 'photo_ready', 'crm_inflight')
 ACCOUNT_ERRORS = {'SPAM', 'MESSAGES_IS_SPAM', 'CHANNEL_BLOCKED', 'CHANNEL_LIMIT_EXCEEDED'}
@@ -432,6 +433,35 @@ def reconcile(db, c=None):
             stop(db, j, 'provider_delivery_error')
         elif p.state != 'error' and now()-aware(p.at)>timedelta(minutes=5): stop(db,j,'provider_confirmation_missing')
 
+def collection_text_fields(body, source, layout):
+    """Match the exact message exported from Salesbot, including literal emoji and spacing."""
+    selector, *text_fields = layout['fields']
+    matches = []
+    for option in layout['options']:
+        if option['source'] != source:
+            continue
+        chunks = re.split(r'({{lead\.cf\.\d+}})', option['message'])
+        macros = chunks[1::2]
+        fields = text_fields[:len(macros)]
+        if not fields or macros != ['{{lead.cf.%d}}' % fid for fid in fields]:
+            raise ValueError('invalid_collection_bot_template')
+        # amoCRM strips supplementary characters in deal fields. Every such character
+        # must come from the bot literal, or the preflight must stop before sending.
+        pattern = r'([^\U00010000-\U0010ffff]+?)'.join(re.escape(s) for s in chunks[::2])
+        result = re.fullmatch(pattern, body)
+        if result:
+            matches.append({selector: {'enum_id': option['enum']},
+                            **{fid: {'value': s} for fid, s in zip(fields, result.groups())}})
+    return matches[0] if len(matches) == 1 else None
+
+
+def collection_field_values(lead, fields, desired):
+    from app.message_templates import entries
+    return {str(fid): [v.get(key) for v in entries(lead, fid)]
+            for fid in fields for key in ['enum_id' if fid == fields[0] else 'value']
+            if fid in desired or entries(lead, fid)}
+
+
 def prepare_campaign_bot(db, j, c, route, position, config):
     from app.message_templates import entries
     from app.reservation_reminders import primary_contact
@@ -461,18 +491,43 @@ def prepare_campaign_bot(db, j, c, route, position, config):
         j.state='prepared'
         db.commit()
         return None,'absent'
-    field = config['field']
     body = j.snapshot['text']
-    values = [v.get('value') for v in entries(lead,field) if v.get('value')]
-    if values and values not in ([body],[j.snapshot.get('prepared_deal_text')]):
-        stop(db,j,'campaign_text_field_in_use')
-        return None,'halt'
-    if values!=[body]:
-        r=c.amo.patch(path,json={'custom_fields_values':[{'field_id':field,'values':[{'value':body}]}]})
+    layout = config.get('message_layout')
+    if layout:
+        fields = layout['fields']
+        source = config['channels'][route['transport']]['source']
+        desired = collection_text_fields(body, source, layout)
+        if desired is None:
+            stop(db,j,'campaign_text_layout_mismatch')
+            return None,'halt'
+        bot = layout['bot']
+        current = collection_field_values(lead, fields, desired)
+        expected = {str(fid): list(value.values()) for fid, value in desired.items()}
+        previous = j.snapshot.get('prepared_deal_fields') or {}
+        if any(values and values not in (expected.get(fid), previous.get(fid)) for fid, values in current.items()):
+            stop(db,j,'campaign_text_field_in_use')
+            return None,'halt'
+        patch = [{'field_id':fid,'values':[value]} for fid,value in desired.items()]
+        patch.extend({'field_id':fid,'values':None} for fid in fields if fid not in desired and current.get(str(fid)))
+    else:
+        field = config['field']
+        values = [v.get('value') for v in entries(lead,field) if v.get('value')]
+        if values and values not in ([body],[j.snapshot.get('prepared_deal_text')]):
+            stop(db,j,'campaign_text_field_in_use')
+            return None,'halt'
+        current, expected = values, [body]
+        patch = [{'field_id':field,'values':[{'value':body}]}]
+    if current != expected:
+        r=c.amo.patch(path,json={'custom_fields_values':patch})
         r.raise_for_status()
     fresh=c.get(path,**{'with':'contacts'})
-    if not valid(fresh) or [v.get('value') for v in entries(fresh,field)]!=[body]:
+    if not valid(fresh):
         stop(db,j,'campaign_chat_binding_changed')
+        return None,'halt'
+    stored = (collection_field_values(fresh, fields, desired) if layout else
+              [v.get('value') for v in entries(fresh, field)])
+    if stored != expected:
+        stop(db,j,'campaign_text_readback_mismatch')
         return None,'halt'
     db.refresh(j)
     if j.state!='prepared' or j.replied_at or db.get(Control,'unsubscribe-'+j.person) or account_halt(db):
@@ -480,6 +535,8 @@ def prepare_campaign_bot(db, j, c, route, position, config):
     routes = [dict(r) for r in j.snapshot['routes']]
     routes[position]['deal_source_id'] = config['channels'][route['transport']]['source']
     j.snapshot = {**j.snapshot,'routes':routes,'prepared_deal_text':body}
+    if layout:
+        j.snapshot = {**j.snapshot, 'prepared_deal_fields': expected}
     return bot,None
 
 def send_part(db,j,c,position,kind,asset):
