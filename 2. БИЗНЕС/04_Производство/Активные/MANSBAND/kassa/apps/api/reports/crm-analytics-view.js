@@ -489,21 +489,7 @@ function generalReport() {
     html += panel("Причины провалов", "", reasons.length ? `<div class="stack">${reasons.map(([reason, group]) => barRow(reason, group.length, groups.fail.length, () => list(reason, group, ""))).join("")}</div>` : empty("Провалов за период нет."));
     if (!addedOpen && state.outcomes.size === 3 && state.reasons.size === 0 && groups.success.length + groups.fail.length !== groups.all.length) html += `<p class="hintline">Ошибка расчёта: успех и провал не дают сумму закрытых сделок.</p>`;
   }
-  return html + qualityLine(groups.all, mode, period);
-}
-function qualityLine(group, mode, period) {
-  const items = [
-    ["Нет источника", group.filter((deal) => deal.source === "Не указан")],
-    ["Конфликт двух источников", group.filter((deal) => deal.sourceConflict)],
-    ["Конфликт чекбокса «Целевой»", checkboxDisagreements(group)],
-    ["Нет типа клиента", group.filter((deal) => deal.pipelineId === 9601214 && deal.lane === "unknown" && !deal.laneConflict)],
-    ["Нет причины провала", group.filter((deal) => dealOutcome(deal, mode, period) === "fail" && failReason(deal) === "Причина не указана")],
-    ["Этап без даты квалификации", group.filter((deal) => deal.historyComplete && deal.qualAt == null && deal.result !== "Успех" && deal.history.some((event) => isReportStage(event) && ["Встреча назначена", "Передан на сборку", "Сертификат оплачен"].includes(event.stage)))],
-    ["Касание не определено", group.filter((deal) => deal.touch === "unknown")],
-    ["Конфликт воронки и типа клиента", group.filter((deal) => deal.laneConflict)],
-  ].filter(([, rows]) => rows.length);
-  if (!items.length) return panel("Качество данных", "Пустых и конфликтных полей нет.", "");
-  return panel("Качество данных", "", `<div class="stack">${items.map(([label, rows]) => barRow(label, rows.length, group.length, () => list(label, rows, ""))).join("")}</div>`);
+  return html;
 }
 function qualityReport() {
   if (!ready()) return uncovered();

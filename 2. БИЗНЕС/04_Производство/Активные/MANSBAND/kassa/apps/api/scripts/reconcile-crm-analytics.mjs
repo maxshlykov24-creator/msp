@@ -4,10 +4,11 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   DIGEST_PIPELINES, REPORT_PIPELINES, TEST_TAG, WON, LOST, acceptance, canonicalStage, catalogProblems,
-  chain, checkboxDisagreements, classifyTouch, digestOverdue, funnel, general, isKassaWeekSuccess,
+  chain, checkboxDisagreements, digestOverdue, funnel, general, isKassaWeekSuccess,
   isQual, isReportStage, isTarget, kassaCases, kassaComparableSale, kassaNumberFromLink, kassaStatus, liveStageNames, normalizeLead, queueArchiveStart,
   overdueStages, overdueTasks, periodBounds, reopenGate,
 } from "../reports/crm-analytics-calc.mjs";
+import { collectTouch } from "./crm-analytics-touch.mjs";
 
 function findEnv(start) {
   let current = start;
@@ -86,11 +87,19 @@ async function amo(pathname, query = {}) {
 
 async function pages(pathname, key, query, cap = 80) {
   const rows = [];
+  const talkIds = new Set();
   for (let page = 1; page <= cap; page += 1) {
     const data = await amo(pathname, { ...query, limit: 250, page });
     const batch = data?._embedded?.[key] ?? [];
+    // The talks endpoint in this account paginates without a next link.
+    if (pathname === "/talks") {
+      for (const talk of batch) {
+        if (!talk.talk_id || talkIds.has(talk.talk_id)) return { rows, complete: false };
+        talkIds.add(talk.talk_id);
+      }
+    }
     rows.push(...batch);
-    if (!data?._links?.next || batch.length === 0) return { rows, complete: true };
+    if (batch.length === 0 || (!data?._links?.next && (pathname !== "/talks" || batch.length < 250))) return { rows, complete: true };
   }
   return { rows, complete: false };
 }
@@ -137,6 +146,19 @@ function writePrivate(file, value) {
   fs.writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
   fs.renameSync(tmp, file);
   fs.chmodSync(file, 0o600);
+}
+
+if (process.argv.includes("--touch-only")) {
+  const snapshot = JSON.parse(fs.readFileSync(snapshotPath, "utf8"));
+  const touch = await collectTouch(snapshot.deals, { amo, pages, testKassaNumbers, testLeadIds });
+  snapshot.meta.touch = touch;
+  const bounds = { from: snapshot.meta.range.from, to: snapshot.meta.range.to, cut: snapshot.meta.range.to };
+  snapshot.meta.range.unknownTouch = general(snapshot.deals, "results", bounds, {}).all.filter(deal => deal.touch === "unknown").length;
+  snapshot.meta.range.unknownOutcome = general(snapshot.deals, "sources", bounds, {}).unknown.length;
+  snapshot.meta.qualityRow.touchUnknown = snapshot.meta.range.unknownTouch;
+  writePrivate(snapshotPath, snapshot);
+  console.log(JSON.stringify({ touch }));
+  process.exit(0);
 }
 
 const account = await amo("/account", { with: "datetime_settings,users_groups" });
@@ -584,14 +606,10 @@ function build(lead) {
     ? (last?.pipelineId === lead.pipeline_id && last?.stage === stage) || (!last && !closedStatus && !!stage)
     : (!closedStatus || terminal));
   if (yearMode && historyComplete && !last) history.push({ stage, at: created, pipelineId: lead.pipeline_id });
-  const createdInTerminal = historyComplete && history.length > 0 && history.every((event) => event.stage === "Успех" || event.stage === "Провал");
   const link = linkField ? (lead.custom_fields_values ?? []).find((field) => field.field_id === linkField.id)?.values?.[0]?.value : null;
   const kassaNumber = kassaNumberFromLink(link, lead.id);
-  const touch = classifyTouch({
-    historyComplete, history, createdInTerminal, kassaCreated: false, priorOpenLead: false, priorLeadKnown: null,
-  });
   return normalizeLead(lead, users, {
-    history, historyComplete, touch: touch.touch, stage,
+    history, historyComplete, stage,
     kassaTest: testLeadIds.has(Number(lead.id)),
     unsorted: types.get(`${lead.pipeline_id}:${lead.status_id}`) === 1,
     kassaNumber: kassaNumber,
@@ -606,6 +624,7 @@ function build(lead) {
 }
 
 const deals = [...byId.values()].map(build);
+const touch = process.env.DATABASE_URL ? await collectTouch(deals, { amo, pages, testKassaNumbers, testLeadIds }) : null;
 const bounds = { from: week.from, to: week.to, cut: week.to };
 const results = general(deals, "results", bounds, {});
 const sources = general(deals, "sources", bounds, {});
@@ -739,6 +758,7 @@ const gate = acceptance({
   partial: false, discrepancies: disagreements.length, checkboxCount: checkbox.length, kassa: kassaState,
 });
 const meta = {
+  touch,
   builtAt: new Date(now).toISOString(),
   timeZone, timezoneConfirmed, weekStartsOn, weekStartConfirmed, fieldProblems, eventsAvailable, tasksAvailable,
   kassa: kassaState, accepted: gate.accepted,

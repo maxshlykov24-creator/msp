@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import {
   DICTIONARY, QUALITY_SOURCES, SALES, OFFLINE, ONLINE, TEST_TAG, acceptance,
-  catalogProblems, chain, classifyTouch, checkboxDisagreements, cohort, digestOverdue,
+  catalogProblems, chain, checkboxDisagreements, cohort, digestOverdue,
   dealOutcome, funnel, general, isKassaWeekSuccess, kassaCases, kassaNumberFromLink, kassaStatus, liveStageNames, medianHours, normalizeLead, outcomeAt, overdueStages, reopenGate, replyAudit, responseSummary, restrictDeals, slowReplyCutoff, wazzupReplies,
   overdueTasks, periodBounds, periodCovered, qualOutsideTarget, queueArchiveStart, queueAt, queueHistory, stageAt, zonedParts, zonedTimeToUtc,
 } from "../reports/crm-analytics-calc.mjs";
+import { collectTouch } from "./crm-analytics-touch.mjs";
 
 const TZ = "Europe/Moscow";
 const users = new Map([[1, "Менеджер"]]);
@@ -100,9 +101,45 @@ const unknownTouch = cohort([deal({ id: 9, status: 142, closed: monday + 1000 },
 const unknownAll = cohort([deal({ id: 9, status: 142, closed: monday + 1000 }, { touch: "unknown", historyComplete: true })], "results", bounds, {});
 assert.equal(unknownTouch.length, 0);
 assert.equal(unknownAll.length, 1);
-assert.equal(classifyTouch({ historyComplete: false, history: [], createdInTerminal: true, kassaCreated: false, priorOpenLead: false, priorLeadKnown: null }).touch, "unknown");
-assert.equal(classifyTouch({ historyComplete: true, history: [{ stage: "Успех", at: 1 }], createdInTerminal: true, kassaCreated: true, priorOpenLead: false, priorLeadKnown: false }).touch, "no");
-assert.equal(classifyTouch({ historyComplete: true, history: [], createdInTerminal: true, kassaCreated: true, priorOpenLead: true, priorLeadKnown: true }).bindingError, true);
+const purchaseAt = Math.floor(monday / 1000) + 60;
+const touchDeals = [31, 32, 33, 34, 35, 36, 37, 38].map(id => ({
+  id, pipelineId: SALES, result: "Успех", created: purchaseAt * 1000, closed: purchaseAt * 1000, history: [],
+}));
+const touchOptions = {
+  testKassaNumbers: new Set(), testLeadIds: new Set(),
+  readCash: async () => touchDeals.filter(({id}) => id !== 37).map(({id}) => ({
+    number: id, amo_lead_id: id, created_lead: id, movement: id === 34,
+    data: { id: String(id), total: 100, funnel: id === 38 ? "online" : "offline", kind: "sale",
+      clientPhone: id === 36 ? "" : `+791000000${id}` },
+  })),
+  amo: async (route) => route === "/leads/91" ? { id: 91, created_at: 1, status_id: 143 } : {
+    id: Number(route.split("/").at(-1)), status_id: 142, pipeline_id: SALES, created_at: purchaseAt, closed_at: purchaseAt,
+    _embedded: { contacts: [{ id: Number(route.split("/").at(-1)) + 100 }] },
+  },
+  pages: async (route, key, query) => {
+    const id = query["filter[entity_id]"];
+    let rows = [];
+    if (key === "events" && query["filter[entity]"] === "lead" && id !== 91) {
+      rows = [{ entity_id: id, entity_type: "lead", type: "lead_added", created_at: purchaseAt }];
+      if (id === 35) rows.push({ entity_id: id, entity_type: "lead", type: "outgoing_chat_message", created_at: purchaseAt + 5 });
+    }
+    if (route === "/contacts") rows = [{ id: Number(query.query.slice(-2)) + 100,
+      custom_fields_values: [{ field_code: "PHONE", values: [{ value: query.query }] }] }];
+    if (route === "/contacts/132/links") rows = [{ to_entity_type: "leads", to_entity_id: 91 }];
+    if (route === "/leads/91/notes") rows = [{ entity_id: 91, note_type: "call_in", created_at: purchaseAt - 3 * 365 * 86400 }];
+    if (key === "events" && query["filter[entity]"] === "contact" && id === 133) {
+      rows = [{ entity_type: "lead", entity_id: 91, type: "incoming_chat_message", created_at: purchaseAt - 60 }];
+    }
+    if (key === "talks" && query["filter[contact_id]"] === 133) rows = [{ contact_id: 133, created_at: purchaseAt - 2 * 365 * 86400 }];
+    return { complete: true, rows };
+  },
+};
+const touchResult = await collectTouch(touchDeals, touchOptions);
+assert.deepEqual(touchDeals.map(row => row.touch), ["no","yes","yes","yes","no","unknown","yes","yes"]);
+assert.equal(touchResult.direct, 2);
+assert.equal(touchResult.prior, 2);
+assert.equal(touchResult.workflow, 1);
+assert.equal(dealOutcome(touchDeals[0], "sources", { cut: purchaseAt * 1000 + 1 }), "success");
 
 const tagged = deal({ id: 11, tags: [{ name: TEST_TAG }] });
 const named = deal({ id: 12, name: "тест клиента" });

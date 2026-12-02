@@ -54,14 +54,6 @@ export const QUALITY_SOURCES = {
   response: { available: false, reason: "Журнал сообщений Wazzup в этот срез не вошёл." },
 };
 
-export function classifyTouch({ historyComplete, history, createdInTerminal, kassaCreated, priorOpenLead, priorLeadKnown }) {
-  if (priorOpenLead) return { touch: "yes", bindingError: true };
-  const hadOpenStage = historyComplete && (history ?? []).some((event) => event.stage !== "Успех" && event.stage !== "Провал");
-  if (hadOpenStage) return { touch: "yes", bindingError: false };
-  if (createdInTerminal && kassaCreated === true && priorLeadKnown === false) return { touch: "no", bindingError: false };
-  return { touch: "unknown", bindingError: false };
-}
-
 export function acceptance(input) {
   const blockers = [];
   if (input.fieldProblems?.length) blockers.push("Имена полей amo не совпали с формулами");
