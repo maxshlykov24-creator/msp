@@ -60,12 +60,12 @@ PAUSE_SEC = 6.0
 RETRY_SEC = 120.0
 MAX_PER_RUN = 12
 
-# Размещённые на VPS клиенты OpenRouter используют 1080, Автотека — прежний выход.
-_old_shared_proxy = "socks5://127.0.0.1:1080"
-REPORT_PROXY = os.environ.get(
-    "AUTOTEKA_PROXY",
-    "socks5://127.0.0.1:1081" if settings.llm_proxy == _old_shared_proxy else settings.llm_proxy,
-)
+# На DIVO и фоновый, и ручной запуск используют установленный туннель Автотеки.
+_tunnel_installed = Path("/etc/systemd/system/divo-autoteka-proxy.service").is_file()
+_report_proxy = settings.llm_proxy
+if _tunnel_installed or _report_proxy == "socks5://127.0.0.1:1080":
+    _report_proxy = "socks5://127.0.0.1:1081"
+REPORT_PROXY = os.environ.get("AUTOTEKA_PROXY", _report_proxy)
 
 # «Не найдено» и «не проверено» в кэш не кладём: модель немедленно превращает
 # это в «по базам чисто», а отсутствие записи в реестре ничего не доказывает.
