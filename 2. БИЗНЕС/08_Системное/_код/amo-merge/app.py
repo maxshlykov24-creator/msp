@@ -10,7 +10,7 @@ import time
 from collections import defaultdict
 from pathlib import Path
 
-from amocrm import AmoCRM, merge_form
+from amocrm import AmoCRM, ApiError, merge_form
 
 ENTITIES = ("contacts", "leads")
 ROOT = Path(__file__).resolve().parent
@@ -27,7 +27,7 @@ def read_config(path):
         if rule["keep"] not in ("oldest", "newest") or type(rule["enabled"]) is not bool:
             raise ValueError(f"Некорректное правило {entity}")
         fields = rule["equal_fields"]
-        if not isinstance(fields, list) or not fields or not all(
+        if not isinstance(fields, list) or (entity == "contacts" and not fields) or not all(
             isinstance(f, str) and re.fullmatch(r"(?:PHONE|EMAIL|name|cf:[1-9][0-9]*)", f)
             for f in fields
         ):
@@ -118,10 +118,14 @@ def verify(crm, entry):
     return bool(crm.merge_events(entity, keep, drop, since) - set(json.loads(previous)))
 
 
+class AwaitingConfirmation(RuntimeError):
+    pass
+
+
 def recover(crm, db):
     for entry in db.execute("SELECT kind,keep_id,drop_id,since,events,links,main_id FROM merges WHERE state='pending'").fetchall():
         if not verify(crm, entry):
-            raise RuntimeError(f"Результат не подтверждён: {entry[0]} {entry[1]} <- {entry[2]}. Повторная отправка остановлена.")
+            raise AwaitingConfirmation(f"Ожидание подтверждения: {entry[0]} {entry[1]} <- {entry[2]}")
         mark_done(db, *entry[:3])
 
 
@@ -175,7 +179,7 @@ def process(crm, db, entity, rule, apply):
                 mark_done(db, entity, keep, drop)
                 break
         else:
-            raise RuntimeError(f"Склейка {entity} {keep} <- {drop} не подтверждена")
+            raise AwaitingConfirmation(f"Склейка {entity} {keep} <- {drop} не подтверждена")
 
 
 @contextlib.contextmanager
@@ -216,10 +220,16 @@ def main():
             cfg = read_config(args.config)
             if cfg["account_id"] != account:
                 raise RuntimeError("Аккаунт изменился во время работы")
-            recover(crm, db)
-            for entity in ENTITIES:
-                if cfg[entity]["enabled"]:
-                    process(crm, db, entity, cfg[entity], True)
+            try:
+                recover(crm, db)
+                for entity in ENTITIES:
+                    if cfg[entity]["enabled"]:
+                        process(crm, db, entity, cfg[entity], True)
+            except (OSError, ApiError, AwaitingConfirmation) as exc:
+                if args.command != "watch" or (isinstance(exc, ApiError) and
+                                               exc.status != 429 and exc.status < 500):
+                    raise
+                print(f"Следующая сверка через {cfg['interval_seconds']} с. {exc}", flush=True)
             if args.command == "run":
                 return
             time.sleep(cfg["interval_seconds"])
