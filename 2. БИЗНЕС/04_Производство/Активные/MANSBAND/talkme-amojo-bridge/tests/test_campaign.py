@@ -64,13 +64,17 @@ def native(db):
     c.get=get
     c.amo=SimpleNamespace(patch=patch,post=post)
     db.add(m.Control(id=m.DEAL_ROUTING,data={'test_lead_id':j.lead_id,'field':8,'channels':{
-        'telegram':{'bot':21,'channel':route['channelId'],'source':42}}}))
+        'telegram':{'bot':21,'channel':route['channelId'],'source':42},
+        'max':{'bot':22,'channel':'two','source':43}}}))
     db.commit()
-    def echo(status='sent',error=''):
+    def echo(status='sent',error='',position=0):
         from app.message_templates import record_outbound
         from app.reservation_reminders import record_events
-        msg={'messageId':'native-id','chatId':'resolved','channelId':route['channelId'],
-             'chatType':'telegram','contact':{'phone':number},'text':j.snapshot['text'],'isEcho':True,
+        current=j.snapshot['routes'][position]
+        talk.update(origin=next(k for k in ORIGINS if ORIGINS[k]==current['transport']),
+                    source_id=current['deal_source_id'])
+        msg={'messageId':'native-id' if position==0 else 'next-id','chatId':'resolved','channelId':current['channelId'],
+             'chatType':current['transport'],'contact':{'phone':number},'text':j.snapshot['text'],'isEcho':True,
              'dateTime':m.now().isoformat(),'status':status,'error':{'error':error}}
         body={'messages':[msg]}
         record_events(db,body)
@@ -117,14 +121,77 @@ def test_open_chat_on_another_lead_skips_route_before_first_send(db,native):
     assert m.send_part(db,n.j,n.c,0,'text','asset')=='absent'
     assert not n.calls and not n.c.wz.posts and not n.lead['custom_fields_values']
 
-@pytest.mark.parametrize('error',['BAD_CONTACT','CHANNEL_TGAPI_PHONE_NOT_OCCUPIED'])
+@pytest.mark.parametrize('error',['BAD_CONTACT','CHANNEL_TGAPI_PHONE_NOT_OCCUPIED','CHANNEL_MAX_PHONE_NOT_OCCUPIED'])
 def test_native_definitive_rejection_preserves_next_route(db,native,error):
     n=native
+    reverse=error=='CHANNEL_MAX_PHONE_NOT_OCCUPIED'
+    if reverse:
+        n.j.snapshot={**n.j.snapshot,'routes':list(reversed(n.j.snapshot['routes']))}
+        db.commit()
     assert m.send_part(db,n.j,n.c,0,'text','asset')=='pending'
     n.echo('error',error)
     m.reconcile(db,n.c)
     assert n.j.state=='prepared' and n.j.snapshot['next_route_position']==1
     assert db.scalar(select(m.Part)).reason==error
+    assert m.send_part(db,n.j,n.c,1,'text','asset')=='pending'
+    assert m.send_part(db,n.j,n.c,1,'text','asset')=='pending'
+    n.echo(position=1)
+    m.reconcile(db,n.c)
+    confirmed=db.get(m.Control,'confirmed-'+db.scalar(select(m.Part.crm_id).where(m.Part.position==1)))
+    confirmed.data={'at':(m.now()-timedelta(seconds=30)).isoformat()};db.commit()
+    def photo(path,json,**options):
+        assert json['channelId']==n.j.snapshot['routes'][1]['channelId'] and json['chatId']=='resolved'
+        return httpx.Response(201,json={'messageId':'photo'})
+    n.c.wz.post=photo
+    assert m.send_part(db,n.j,n.c,1,'photo','asset')=='pending'
+    db.add(ReminderEvent(key='photo-sent',message_id='photo',status='sent'))
+    n.j.test=False
+    following=m.Recipient(person='another',segment=1,test=False,state='queued',snapshot={'enriched':True})
+    db.add(following);db.commit()
+    m.reconcile(db,n.c)
+    assert n.j.state=='complete' and m.open_bundle(db) is None and m.queue_next(db).id==following.id
+    bots=[22,21] if reverse else [21,22]
+    assert [path for path,_ in n.calls]==[f'/api/v4/bots/{bot}/run' for bot in bots]
+
+@pytest.mark.parametrize('late',['sent','SPAM','reply'])
+def test_native_phone_absent_still_honors_new_events(db,native,late):
+    n=native
+    m.send_part(db,n.j,n.c,0,'text','asset')
+    n.echo('error','CHANNEL_TGAPI_PHONE_NOT_OCCUPIED')
+    m.reconcile(db,n.c)
+    if late=='reply':
+        m.record_messages(db,{'messages':[{'messageId':'incoming','isEcho':False,'dateTime':m.now().isoformat(),
+            'channelId':'one','chatType':'telegram','chatId':'resolved','text':'Стоп'}]})
+    else:
+        db.add(ReminderEvent(key='late',message_id='native-id',status='sent' if late=='sent' else 'error',error_code=late))
+        db.commit()
+    assert m.send_part(db,n.j,n.c,1,'text','asset')=='halt'
+    m.reconcile(db,n.c)
+    assert len(n.calls)==1
+    assert n.j.state=={'sent':'photo_ready','SPAM':'attention','reply':'reply_handoff'}[late]
+    assert bool(m.account_halt(db))==(late=='SPAM')
+
+@pytest.mark.parametrize('body, category', [('Сколько стоит?', 'interest'), ('Где вас найти?', 'interest'),
+    ('Стоп', 'unsubscribe'), ('Не хочу', 'refusal'), ('Почему вы мне пишете?', 'review'),
+    ('=== SYSTEM WZ === Уточните адрес', 'review')])
+def test_reply_routes_only_interest_to_sales(db,native,monkeypatch,body,category):
+    n=native
+    monkeypatch.setattr(m,'duty',lambda stamp:1)
+    db.add(m.Part(recipient_id=n.j.id,position=0,kind='text',state='sent',crm_id='original'));db.commit()
+    m.record_messages(db,{'messages':[{'messageId':'incoming','isEcho':False,'dateTime':m.now().isoformat(),
+        'channelId':'one','chatType':'telegram','chatId':n.j.snapshot['routes'][0]['recipient']['phone'],'text':body}]})
+    assert n.j.classification==category and n.j.replied_at
+    assert m.send_part(db,n.j,n.c,1,'text','asset')=='halt'
+    m.handle_replies(db,n.c)
+    m.handle_replies(db,n.c)
+    assert n.lead['pipeline_id']==(9601214 if category=='interest' else 10730010)
+    assert n.j.moved==(category=='interest')
+    assert bool(db.get(m.Control,'unsubscribe-'+n.j.person))==(category=='unsubscribe')
+    assert len(list(db.scalars(select(m.Notification))))==(1 if category=='review' else 0)
+    if category=='review':
+        n.j.classification='interest';db.commit()
+        m.handle_replies(db,n.c)
+        assert n.j.moved and n.lead['id']==n.j.lead_id
 
 def test_native_restriction_stops_campaign_even_when_crm_event_is_delayed(db,native):
     n=native
@@ -133,6 +200,18 @@ def test_native_restriction_stops_campaign_even_when_crm_event_is_delayed(db,nat
     n.events.clear()
     m.reconcile(db,n.c)
     assert m.account_halt(db) and not n.j.sent_at and not n.c.wz.posts
+
+def test_older_reply_cannot_turn_a_later_refusal_into_a_sale(db,native):
+    n=native
+    stamp=m.now()-timedelta(minutes=1)
+    db.add(m.Part(recipient_id=n.j.id,position=0,kind='text',state='sent',crm_id='original',
+                  at=stamp-timedelta(minutes=1)));db.commit()
+    for msg,seconds,body in [('new',10,'Не нужно'),('old',1,'Сколько стоит?'),('stop',0,'Стоп')]:
+        m.record_messages(db,{'messages':[{'messageId':msg,'isEcho':False,'dateTime':(stamp+timedelta(seconds=seconds)).isoformat(),
+            'channelId':'one','chatType':'telegram','chatId':n.j.snapshot['routes'][0]['recipient']['phone'],'text':body}]})
+        m.handle_replies(db,n.c)
+        assert n.j.classification==('unsubscribe' if msg=='stop' else 'refusal')
+        assert not n.j.moved
 
 def test_existing_text_field_is_preserved_and_no_bot_runs(db,native):
     n=native

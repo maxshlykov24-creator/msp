@@ -27,6 +27,7 @@ LOCK = 674001944
 SHEET = 'https://docs.google.com/spreadsheets/d/1l9x4zC_AsiKZXcSRyraqfd36HHvepKZwHyyD8doSXLQ/export?format=csv&gid=0'
 OWNERS = {'Нина':14292162, 'Ангелина':14077886}
 ABSENT = {'CHANNEL_TGAPI_PHONE_NOT_OCCUPIED', 'CHANNEL_MAX_PHONE_NOT_OCCUPIED'}
+ADDRESS_ERRORS = ABSENT | {'BAD_CONTACT'}
 SUCCESS = {'sent','delivered','read'}
 # These records stay visible for review. No new send is authorized for them.
 PERSON_ATTENTION = (
@@ -151,9 +152,11 @@ def init(): Base.metadata.create_all(get_engine(), tables=TABLES)
 
 def classify(value):
     t = re.sub(r'\s+',' ',str(value or '').lower().replace('ё','е')).strip()
-    if any(x in t for x in ('не пишите','не присылайте','удалите мой номер','отпишите','отписаться')) or re.fullmatch(r'стоп[.! ]*',t): return 'unsubscribe'
-    refusal = any(x in t for x in ('не нужно','не актуально','неактуально','не интересно','неинтересно','не планирую','пока не надо','спасибо не надо'))
-    interest = bool(re.search(r'\b(размер\w*|цен[ауые]|стоимость|доставк\w*|наличи\w*|примерк\w*|записаться|подберите|адрес|купить|хочу)\b',t))
+    if any(x in t for x in ('не пишите','не присылайте','удалите мой номер','отпишите','отписаться',
+                            'перестаньте писать','не хочу получать рассыл','не хочу получать сообщен')) or re.fullmatch(r'стоп[.! ]*',t): return 'unsubscribe'
+    if t.startswith('=== system wz ==='): return 'review'
+    refusal = any(x in t for x in ('не нужно','не актуально','неактуально','не интересно','неинтересно','не планирую','пока не надо','спасибо не надо','не хочу'))
+    interest = bool(re.search(r'\b(размер\w*|цен[ауые]|стоимость|доставк\w*|наличи\w*|примерк\w*|записаться|подберите|адрес|купить|хочу|сколько стоит|где (?:вас найти|вы находитесь)|как (?:оформить заказ|заказать))\b',t.replace('не хочу','')))
     if refusal and interest: return 'review'
     if refusal: return 'refusal'
     if interest: return 'interest'
@@ -245,7 +248,7 @@ def record_messages(db,body):
             started=db.scalar(select(Part).where(Part.recipient_id==j.id,Part.kind=='text',or_(
                 Part.state.in_(['pending','sent','unknown']),
                 (Part.state=='inflight') & (Part.reason==NATIVE_TEXT),
-                (Part.state=='absent') & (Part.reason=='BAD_CONTACT'),
+                (Part.state=='absent') & Part.reason.in_(ADDRESS_ERRORS),
             )).order_by(Part.at))
             if not started or stamp<aware(started.at): continue
             for position,route in enumerate(j.snapshot['routes']):
@@ -258,10 +261,16 @@ def record_messages(db,body):
                     matches.append(j);break
         if len(matches)!=1: continue
         j=matches[0]; category=classify(m.get('text'))
+        db.refresh(j,with_for_update=True)
+        if db.get(ResponseEvent,mid):
+            db.commit()
+            continue
+        latest=db.scalar(select(func.max(ResponseEvent.at)).where(ResponseEvent.recipient_id==j.id))
         db.add(ResponseEvent(id=mid,recipient_id=j.id,classification=category,at=stamp))
-        if not j.replied_at: j.replied_at=stamp
+        if not j.replied_at or stamp<aware(j.replied_at): j.replied_at=stamp
         override=db.get(Control,'classification-'+str(j.id))
-        if j.classification!='unsubscribe' and not override: j.classification=category
+        if j.classification!='unsubscribe' and not override and (not latest or stamp>=aware(latest)):
+            j.classification=category
         if category=='unsubscribe':
             j.classification='unsubscribe'
             row=db.get(Control,'unsubscribe-'+j.person)
@@ -593,9 +602,11 @@ def send_part(db,j,c,position,kind,asset):
         from app.reservation_reminders import ReminderEvent
         revised = db.scalar(select(Part).join(ReminderEvent, ReminderEvent.message_id==Part.message_id).where(
             Part.recipient_id==j.id, Part.kind=='text', Part.position<position, Part.state=='absent',
-            Part.reason.in_(ABSENT | {'BAD_CONTACT'}), Part.message_id!='', or_(ReminderEvent.status.in_(SUCCESS),
-                (ReminderEvent.status=='error') & (ReminderEvent.error_code!='BAD_CONTACT'))).limit(1))
+            Part.reason.in_(ADDRESS_ERRORS), Part.message_id!='', or_(ReminderEvent.status.in_(SUCCESS),
+                (ReminderEvent.status=='error') & (ReminderEvent.error_code!=Part.reason))).limit(1))
         if revised:
+            if j.snapshot['routes'][revised.position].get('deal_source_id'):
+                revised.reason = NATIVE_TEXT
             revised.state, j.state, j.reason = 'pending', 'pending', ''
             db.commit()
             return 'halt'
@@ -768,15 +779,32 @@ def dispatch(db,j,c,asset):
     finish_routes(db,j)
 
 def handle_replies(db,c):
-    for j in db.scalars(select(Recipient).where(Recipient.replied_at.is_not(None),Recipient.moved==False)):
+    candidates = select(Recipient).where(Recipient.campaign==CAMPAIGN, Recipient.replied_at.is_not(None),
+        Recipient.moved.is_(False), Recipient.classification.in_(('interest','review')))
+    for j in db.scalars(candidates):
+        if db.get(Control,'unsubscribe-'+j.person):
+            continue
+        if j.classification=='review':
+            notice_id = f'review-reply-{j.id}'
+            if not db.get(Notification,notice_id):
+                notice(db,notice_id,'MANSBAND · Ответ на «Новую коллекцию» требует разбора\n'
+                       'Прочитай ответ в сделке и уточни результат в очереди рассылки.\n'
+                       f'https://mansband.amocrm.ru/leads/detail/{j.lead_id}')
+            continue
         lead=c.get(f'/api/v4/leads/{j.lead_id}')
         if lead.get('pipeline_id')==9601214:
             j.moved=True;db.commit();continue
         if lead.get('pipeline_id')!=10730010 or lead.get('status_id')!=89984117:
             notice(db,f'move-{j.id}',f'MANSBAND · Ответ на рассылку\nЭтап уже изменён. Проверь сделку:\nhttps://mansband.amocrm.ru/leads/detail/{j.lead_id}');continue
         owner=duty(now())
+        db.refresh(j,with_for_update=True)
+        if j.moved or j.classification!='interest' or db.get(Control,'unsubscribe-'+j.person):
+            db.commit()
+            continue
         r=c.amo.patch(f'/api/v4/leads/{j.lead_id}',json={'pipeline_id':9601214,'status_id':76654882,'responsible_user_id':owner});r.raise_for_status()
-        j.moved=True;db.commit()
+        actual=c.get(f'/api/v4/leads/{j.lead_id}')
+        j.moved = actual.get('pipeline_id')==9601214
+        db.commit()
 
 def detailed_report(db, tests=False, day=None):
     jobs=list(db.scalars(select(Recipient).where(Recipient.test==tests,Recipient.segment.between(1,6))))
