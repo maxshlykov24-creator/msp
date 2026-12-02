@@ -455,3 +455,22 @@ def test_bad_contact_on_post_retains_attempt_without_fallback(db):
     p=db.scalar(select(m.Part))
     assert p.state=='error' and j.reason=='provider_bad_contact'
     assert m.open_bundle(db) is None and not m.account_halt(db)
+
+
+def test_budget_wait_resumes_existing_deal_and_intended_channel(db,monkeypatch):
+    stamp=datetime(2026,12,2,8,0,tzinfo=timezone.utc)
+    monkeypatch.setattr(m,'now',lambda:stamp)
+    j=job(db);j.test=False;j.state='queued';j.reason='channel_budget_wait'
+    j.snapshot={**j.snapshot,'next_route_position':1,'enriched':True}
+    db.add(m.Control(id='segment-start-1',data={'day':'2026-11-11'}))
+    db.add(m.Control(id='production',data={'enabled':True,'audit_complete':True,'source_sha256':'test','start_day':'2026-11-11'}))
+    db.add(m.Part(recipient_id=j.id,kind='text',position=0,state='absent',crm_id='previous-attempt',at=stamp-timedelta(days=1)))
+    db.commit()
+    assert m.queue_next(db,available_channels={'telegram'}) is None
+    assert m.queue_next(db,available_channels={'max'}).id==j.id
+    monkeypatch.setattr(m,'create_campaign_deal',lambda *args:pytest.fail('would create a duplicate deal'))
+    seen=[]
+    monkeypatch.setattr(m,'dispatch',lambda db,recipient,c,asset:seen.append((recipient.lead_id,recipient.state,recipient.snapshot['next_route_position'])))
+    m.production_tick(db,object(),'asset')
+    assert seen==[(123,'prepared',1)]
+    assert db.scalars(select(m.Part)).one().state=='absent'
