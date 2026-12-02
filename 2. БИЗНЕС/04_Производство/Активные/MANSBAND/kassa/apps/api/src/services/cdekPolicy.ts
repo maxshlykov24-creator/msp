@@ -16,6 +16,8 @@ export function value(lead: AmoLead, id: number): string {
 
 export function eligible(lead: AmoLead): boolean {
   const carrier = value(lead, field.carrier);
+  const kind=value(lead,3831526);
+  if(/аренд|сертификат|возврат|обмен|брак|химчист|перешив|не слив/i.test(kind))return false;
   return !!pipelines[lead.pipeline_id] && (!carrier || carrier.toUpperCase() === "СДЭК")
     && !(lead._embedded?.tags ?? []).some(t => ["MB_MIGRATION_IN_PROGRESS","ТЕСТ НЕ ОТПРАВЛЯТЬ"].includes(t.name.toUpperCase()))
     && !(lead as AmoLead & { is_deleted?: boolean; isTest?: boolean }).is_deleted

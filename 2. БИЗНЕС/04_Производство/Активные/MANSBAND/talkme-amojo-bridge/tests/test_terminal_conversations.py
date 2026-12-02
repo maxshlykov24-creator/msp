@@ -105,3 +105,31 @@ def test_stage_queue_survives_restart_and_waits_for_exact_deadline():
     with Session(engine) as db:
         tc.sweep_events(db, crm, datetime.fromtimestamp(NOW+1, timezone.utc))
     assert crm.posts == [TID]
+
+
+def test_cleanup_preserves_snapshot_and_carries_unexpired_deadlines():
+    from datetime import datetime, timezone
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from app.crm_automation_worker import Event
+    from app.message_templates import Operation
+    from scripts.terminal_talk_cleanup import snapshot
+
+    engine = create_engine("sqlite://")
+    Operation.__table__.create(engine)
+    Event.__table__.create(engine)
+    crm = CRM()
+    at = NOW-3600
+    crm.deals[LID]["closed_at"] = at
+    with Session(engine) as db:
+        tc.record(db, tc.ACTIVATION, "live", {"at":NOW, "counts":{"eligible":6}})
+        db.add(Event(id="before_launch", lead_id=LID, at=at, before={"id":10}, after={"id":142}))
+        db.commit()
+        snapshot(db, crm)
+        snapshot(db, crm)
+        marker = db.get(Operation, tc.ACTIVATION).result
+        assert marker == {"at":NOW-tc.GRACE, "snapshot_at":NOW, "counts":{"eligible":6}}
+        tc.sweep_events(db, crm, datetime.fromtimestamp(at+tc.GRACE-1, timezone.utc))
+        assert not crm.posts
+        tc.sweep_events(db, crm, datetime.fromtimestamp(at+tc.GRACE, timezone.utc))
+        assert crm.posts == [TID]

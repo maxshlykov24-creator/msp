@@ -84,9 +84,9 @@ try{
   const winWrites=writes;await runSync(true);assert.equal(writes,winWrites);
   received.related_entities=[{type:"return_order",uuid:back,cdek_number:"returns-test"}];
   await runSync(true);await runSync(true);
-  const tasks=await sql.unsafe("select assignee_role,store,metadata,deal_number from tasks where created_by='СДЭК'");
+  const tasks=await sql.unsafe("select assignee_role,store,metadata::text as metadata,deal_number from tasks where created_by='СДЭК'");
   assert.equal(tasks.length,1);assert.equal(tasks[0].store,"На Бауманской");assert.equal(tasks[0].assignee_role,"consultant");
-  assert.equal(tasks[0].deal_number,null);assert.deepEqual(tasks[0].metadata.items,[{item:"SKU 1 · K1",quantity:1}]);
+  assert.equal(tasks[0].deal_number,null);assert.deepEqual(JSON.parse(tasks[0].metadata).items,[{item:"SKU 1 · K1",quantity:1}]);
   assert.equal(crmLead.status_id,142);
   console.log("Проверены запись, повтор, сбой API, ПВЗ, успех и поздняя обратная накладная с одной задачей магазину.");
 } finally {

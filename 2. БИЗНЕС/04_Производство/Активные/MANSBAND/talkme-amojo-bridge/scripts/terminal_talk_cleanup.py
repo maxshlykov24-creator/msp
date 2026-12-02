@@ -38,7 +38,14 @@ class CleanupClient:
 
 
 def snapshot(db, client):
-    if db.get(Operation, tc.ACTIVATION):
+    activation = db.get(Operation, tc.ACTIVATION)
+    if activation:
+        # Keep the frozen cleanup boundary and carry over unexpired stage deadlines.
+        if "snapshot_at" not in activation.result:
+            at = activation.result["at"]
+            tc.record(db, tc.ACTIVATION, activation.state, {
+                **activation.result, "snapshot_at": at, "at": at - tc.GRACE})
+            db.commit()
         return
     at = int(time.time())
     head = client.get("/api/v4/talks", limit=250).get("_embedded", {}).get("talks", [])
@@ -59,7 +66,8 @@ def snapshot(db, client):
                          digest="snapshot", result={"tid":tid, "cid":talk["contact_id"],
                          "owner":talk["entity_id"], "initial":state, "read":talk.get("is_read"),
                          "closed_at":closed_at}))
-    tc.record(db, tc.ACTIVATION, "live", {"at": at, "max_talk_id": last, "counts": dict(counts)})
+    tc.record(db, tc.ACTIVATION, "live", {"at": at - tc.GRACE, "snapshot_at": at,
+                                          "max_talk_id": last, "counts": dict(counts)})
     db.commit()
 
 
@@ -74,7 +82,7 @@ def apply(db, client):
     activation = db.get(Operation, tc.ACTIVATION)
     if activation is None:
         raise ValueError("Take a snapshot first")
-    cutover = activation.result["at"]
+    cutover = activation.result.get("snapshot_at", activation.result["at"])
     while True:
         now = int(time.time())
         rows = list(db.scalars(select(Operation).where(

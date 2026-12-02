@@ -21,14 +21,15 @@ interface State { number:string; uuid?:string; stage?:number; held?:boolean; own
 interface Remainder {leadId:number; number:string; uuid:string; store?:Store; rows:Parcel["missing"]; handled:string[]; done?: boolean}
 type KV<T> = { key:string; value:T };
 async function rows<T>(prefix:string) {
-  return sql<KV<T>[]> `select key,value from app_settings where starts_with(key, ${prefix})`;
+  const records = await sql<KV<string>[]>`select key,value::text as value from app_settings where starts_with(key, ${prefix})`;
+  return records.map(r=>({key:r.key,value:JSON.parse(r.value) as T}));
 }
 async function read<T>(key:string) {
-  const [record]=await sql<KV<T>[]> `select key,value from app_settings where key=${key}`;
-  return record?.value;
+  const [rec] = await sql<KV<string>[]>`select key,value::text as value from app_settings where key=${key}`;
+  return rec ? JSON.parse(rec.value) as T : undefined;
 }
 async function save(key:string,data:object) {
-  await sql `insert into app_settings(key,value,updated_by,updated_at) values (${key}, ${sql.json(JSON.parse(JSON.stringify(data)))}, 'CDEK', now())
+  await sql `insert into app_settings(key,value,updated_by,updated_at) values (${key}, ${JSON.stringify(data)}::jsonb, 'CDEK', now())
     on conflict(key) do update set value=excluded.value,updated_at=now(),updated_by=excluded.updated_by`;
 }
 function cleanError(err:unknown) {
@@ -87,7 +88,15 @@ async function patchLead(l:AmoLead, changes:Owned, stage:number|undefined) {
   if(!Object.keys(body).length)return false;
   const fresh=await getLead(l.id);
   if(!fresh || stable(l)!==stable(fresh))throw new Error("crm_changed_before_write");
-  await crm.patch("/leads/"+l.id,body);
+  // A PATCH with an unknown result must be reconciled before any retry.
+  let response:Response|undefined;
+  try {
+    response=await fetch(env.AMOCRM_API_BASE.replace(/\/$/,"")+"/leads/"+l.id,{
+      method:"PATCH",redirect:"error",signal:AbortSignal.timeout(18000),
+      headers:{Authorization:"Bearer "+env.AMOCRM_LONG_LIVED_TOKEN,"Content-Type":"application/json"},body:JSON.stringify(body)});
+  } catch { /* The readback below determines whether the CRM committed it. */ }
+  if(response && !response.ok && response.status<500)throw new Error("amo_write_"+response.status);
+
   const check=await getLead(l.id);
   if(!check || value(check,field.number)!==value(l,field.number) || (stage && check.status_id!==stage)
     || Object.entries(changes).some(([k,v])=>!equal(Number(k),value(check,Number(k)),v)))throw new Error("crm_write_unconfirmed");
@@ -121,6 +130,8 @@ async function processRemainder(key:string,r:Remainder) {
     const reverseItems=(reverse.packages??[]).flatMap(box=>box.items??[]).filter(it=>Number(it.amount)>0)
       .map(it=>({item:[it.name,it.ware_key].filter(Boolean).join(" · "),quantity:Number(it.amount)}));
     const items=reverseItems.length?reverseItems:p.returns.length===1?p.missing:[];
+    if(p.missing.length && items.some(i=>!p.missing.some(m=>m.item===i.item && m.quantity>=i.quantity)))
+      throw new Error("return_positions_need_review");
     if(!items.length)throw new Error("return_items_missing");
     for(const i of items)accounted.set(i.item,(accounted.get(i.item)??0)+i.quantity);
     if(r.handled.includes(rel.uuid))continue;
