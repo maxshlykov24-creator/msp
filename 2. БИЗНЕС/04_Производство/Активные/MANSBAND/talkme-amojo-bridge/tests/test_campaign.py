@@ -375,3 +375,73 @@ def test_provider_error_keeps_original_scope_across_ticks(db,status,reason,block
     assert m.send_part(db,j,c,0,'text','asset')=='halt'
     m.reconcile(db)
     assert j.reason==reason and (m.open_bundle(db)==j.id)==blocks
+
+
+@pytest.mark.parametrize('day', range(7, 14))
+def test_full_week_has_70_spaced_slots_with_evening_capacity(day, monkeypatch):
+    stamp = datetime(2026, 12, day, tzinfo=m.MSK)
+    monkeypatch.setattr(m.secrets, 'randbelow', lambda n: n - 1)
+    first, *rest = m.campaign_windows(stamp.date())
+    start = stamp + timedelta(hours=first[0])
+    times = []
+    while start.date() == stamp.date():
+        times.append(start)
+        upcoming = m.next_campaign_start(start, 70)
+        assert upcoming - start >= timedelta(minutes=5)
+        start = upcoming
+    assert len(times) == 70
+    assert all(m.in_campaign_window(t, starting=True) for t in times)
+    assert any(t.hour >= rest[-1][0] for t in times)
+    late = stamp + timedelta(hours=first[1]-1, minutes=59)
+    assert m.next_campaign_start(late, 70).hour == rest[0][0]
+
+
+def test_volume_recovers_from_real_sends_with_segment_ramp_and_no_rollover(db):
+    stamp = datetime(2026, 12, 3, 10, tzinfo=m.MSK)
+    db.add(m.Control(id='segment-start-1',data={'day':'2026-11-11'}))
+    for n in range(60):
+        db.add(m.Recipient(person=str(n),segment=1,test=False,state='complete',snapshot={},sent_at=stamp-timedelta(days=1)))
+    db.commit()
+    assert m.day_budget(db, 1, stamp) == 70
+    assert m.day_budget(db, 1, stamp+timedelta(days=1)) == 35
+    assert m.day_budget(db, 2, stamp) == 15
+
+
+def test_working_channel_growth_includes_staff_and_has_a_ceiling(db):
+    stamp = datetime(2026,12,2,12,tzinfo=m.MSK)
+    for n in range(120):
+        db.add(m.ChannelUsage(id=str(n),channel='one',transport='telegram',at=stamp-timedelta(days=1)))
+    db.commit()
+    assert m.channel_budgets(db,stamp)=={'telegram':50,'max':20,'whatsapp':40}
+    assert m.channel_budgets(db,stamp+timedelta(days=1))['telegram']==40
+
+
+@pytest.mark.parametrize('errors,hold', [(['BAD_CONTACT'],False), (['BAD_CONTACT','SPAM'],True), (['BAD_CONTACT','UNKNOWN'],True)])
+def test_bad_contact_only_exempts_one_definitive_recipient_error(db,errors,hold):
+    j=job(db);j.test=False;j.state='pending'
+    db.add(m.Part(recipient_id=j.id,position=0,kind='text',state='pending',message_id='bad',crm_id='bad'))
+    for code in errors:
+        db.add(ReminderEvent(key=code,message_id='bad',status='error',error_code=code))
+    db.commit()
+    m.reconcile(db)
+    assert j.state=='attention' and not j.sent_at
+    assert (m.open_bundle(db) is not None)==hold
+    assert bool(m.account_halt(db))==('SPAM' in errors)
+
+
+def test_full_preferred_channel_leaves_person_for_later(db):
+    j=job(db);j.test=False;j.state='queued';j.snapshot={**j.snapshot,'enriched':True}
+    other=m.Recipient(person='other',segment=1,test=False,state='queued',snapshot={'enriched':True,'routes':[{'transport':'max'}]})
+    db.add(other);db.commit()
+    assert m.queue_next(db,available_channels={'max'}).id==other.id
+    assert j.state=='queued'
+
+
+def test_configured_channel_block_stops_before_post(db,monkeypatch):
+    from app import reservation_reminders as reminders
+    from types import SimpleNamespace
+    monkeypatch.setattr(reminders,'ReminderSettings',lambda:SimpleNamespace(telegram_channel='one'))
+    j=job(db);c=Client((201,))
+    c.wz.get=lambda _:httpx.Response(200,json=[{'channelId':'one','state':'blocked'}],request=httpx.Request('GET','https://example.test'))
+    assert m.send_part(db,j,c,0,'text','asset')=='halt'
+    assert m.account_halt(db).data['reason']=='CHANNEL_BLOCKED' and not c.wz.posts

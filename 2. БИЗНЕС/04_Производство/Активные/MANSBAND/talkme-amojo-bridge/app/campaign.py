@@ -32,9 +32,12 @@ SUCCESS = {'sent','delivered','read'}
 PERSON_ATTENTION = (
     'ambiguous_crm_contacts', 'channel_not_active', 'photo_delay_exceeded', 'photo_next_day_forbidden',
     'interrupted_or_unknown_send', 'network_result_unknown', 'provider_confirmation_missing',
-    'provider_result_unknown', 'late_text_confirmation', 'contact_phone_changed', 'campaign_stage_changed',
+    'provider_bad_contact', 'provider_result_unknown', 'late_text_confirmation', 'contact_phone_changed', 'campaign_stage_changed',
 )
 BUNDLE_STATES = ('prepared', 'pending', 'inflight', 'photo_ready', 'crm_inflight')
+ACCOUNT_ERRORS = {'SPAM', 'MESSAGES_IS_SPAM', 'CHANNEL_BLOCKED', 'CHANNEL_LIMIT_EXCEEDED'}
+PLAN_START = date(2026, 12, 2)
+DAILY_RECIPIENT_TARGET = 70
 PHOTO_TIMEOUT = httpx.Timeout(25, read=90)
 
 def account_halt(db):
@@ -259,6 +262,9 @@ def reconcile(db):
             stop(db, j, p.reason or 'interrupted_or_unknown_send')
             continue
         events=list(db.scalars(select(ReminderEvent).where(ReminderEvent.message_id==p.message_id)))
+        errors = {e.error_code for e in events if e.status == 'error'}
+        if errors & ACCOUNT_ERRORS and not db.get(Control, 'campaign-halt'):
+            db.add(Control(id='campaign-halt', data={'reason':'asynchronous_provider_restriction','at':now().isoformat()}))
         if any(e.status in SUCCESS for e in events):
             p.state='sent'
             if p.kind=='text':
@@ -273,10 +279,10 @@ def reconcile(db):
             else:
                 j.state, j.reason = 'complete', ''
             db.commit()
-        elif any(e.status=='error' for e in events):
-            if any(e.error_code in {'MESSAGES_IS_SPAM','CHANNEL_BLOCKED','CHANNEL_LIMIT_EXCEEDED'} for e in events):
-                if not db.get(Control,'campaign-halt'):db.add(Control(id='campaign-halt',data={'reason':'asynchronous_provider_restriction','at':now().isoformat()}))
-            p.state='error';db.commit();stop(db,j,'provider_delivery_error')
+        elif errors:
+            p.state = 'error'
+            reason = 'provider_bad_contact' if errors == {'BAD_CONTACT'} else 'provider_delivery_error'
+            stop(db, j, reason)
         elif now()-aware(p.at)>timedelta(minutes=5): stop(db,j,'provider_confirmation_missing')
 
 def send_part(db,j,c,position,kind,asset):
@@ -291,14 +297,24 @@ def send_part(db,j,c,position,kind,asset):
         sent=db.scalar(select(Part).where(Part.recipient_id==j.id,Part.position==position,Part.kind=='text',Part.state=='sent'))
         confirmation=db.get(Control,'confirmed-'+sent.crm_id) if sent else None
         if not confirmation or now()-datetime.fromisoformat(confirmation.data['at'])<timedelta(seconds=15):return 'halt'
-    if not channel_room(db,j,position,kind):return 'budget'
     route=j.snapshot['routes'][position]
     prior=db.scalar(select(Part).where(Part.recipient_id==j.id,Part.position==position,Part.kind==kind))
     if prior: return prior.state
+    if not channel_room(db,j,position,kind):return 'budget'
     channels=c.wz.get('/channels');channels.raise_for_status()
     channel=next((x for x in channels.json() if x['channelId']==route['channelId']),{})
     if channel.get('state')!='active':
-        # One channel or one photo is this recipient only. Account-wide stops stay on the provider response below.
+        if channel.get('state') == 'blocked':
+            from app.reservation_reminders import ReminderSettings
+            configured = getattr(ReminderSettings(), route['transport'] + '_channel', '')
+            if configured == route['channelId']:
+                if not account_halt(db):
+                    row = db.get(Control, 'campaign-halt') or Control(id='campaign-halt')
+                    row.data = {'reason':'CHANNEL_BLOCKED', 'at':now().isoformat()}
+                    db.add(row)
+                stop(db, j, 'CHANNEL_BLOCKED')
+                return 'halt'
+        # An unavailable historical route can be skipped before any provider request.
         if kind=='text':
             state=channel.get('state') or 'missing'
             db.add(Part(recipient_id=j.id,position=position,kind=kind,state='absent',crm_id=f'{CAMPAIGN}-{j.id}-{position}-{kind}',reason=('preflight_'+state)[:100]))
@@ -328,7 +344,7 @@ def send_part(db,j,c,position,kind,asset):
             p.state='pending';p.message_id=str(data['messageId']);j.state='pending';db.commit();return 'pending'
         if 400<=r.status_code<500 and code in ABSENT and kind=='text':
             p.state='absent';p.reason=code;j.state='prepared';db.commit();return 'absent'
-        if code in {'MESSAGES_IS_SPAM','CHANNEL_BLOCKED','CHANNEL_LIMIT_EXCEEDED'} or r.status_code in (401,403,429):
+        if code in ACCOUNT_ERRORS or r.status_code in (401,403,429):
             if not db.get(Control,'campaign-halt'):db.add(Control(id='campaign-halt',data={'reason':code or str(r.status_code),'at':now().isoformat()}))
         p.state='unknown';p.reason=f'http_{r.status_code}'
         if 500 <= r.status_code < 600:
@@ -382,16 +398,26 @@ def dispatch(db,j,c,asset):
     if not pace:pace=Control(id='pace' if j.test else 'production-pace',data={});db.add(pace)
     cap=day_budget(db,j.segment,now()) if not j.test else 50
     override=db.get(Control,'daily-plan-'+now().astimezone(MSK).date().isoformat()) if not j.test else None
-    minimum=int(override.data['minimum_gap_seconds']) if override and override.data.get('minimum_gap_seconds') else max(300,14400//cap)
-    pace.data={'next':(now()+timedelta(seconds=minimum+secrets.randbelow(int(minimum*.4)+1))).isoformat()};db.commit()
+    if not j.test and local.date() >= PLAN_START:
+        floor = max(300, int(override.data.get('minimum_gap_seconds', 0))) if override else 300
+        next_start = next_campaign_start(now(), cap, floor)
+    else:
+        minimum=int(override.data['minimum_gap_seconds']) if override and override.data.get('minimum_gap_seconds') else max(300,14400//cap)
+        next_start = now()+timedelta(seconds=minimum+secrets.randbelow(int(minimum*.4)+1))
+    pace.data={'next':next_start.isoformat()};db.commit()
     if not j.test:
         if not db.get(Control,f'segment-start-{j.segment}'):
             db.add(Control(id=f'segment-start-{j.segment}',data={'day':local.date().isoformat()}));db.commit()
         snapshot=dict(j.snapshot)
         snapshot['text']=render(snapshot['template'],snapshot.get('name',''),j.segment,now(),neutral=j.id%3==0)
         j.snapshot=snapshot;db.commit()
-    for pos,route in enumerate(j.snapshot['routes']):
+    for pos in range(j.snapshot.get('next_route_position', 0), len(j.snapshot['routes'])):
         outcome=send_part(db,j,c,pos,'text',asset)
+        if outcome == 'budget' and not j.test:
+            # Stay with the intended channel. Keep the existing deal and attempted routes.
+            j.state, j.reason = 'queued', 'channel_budget_wait'
+            j.snapshot = {**j.snapshot, 'next_route_position':pos}
+            db.commit()
         if outcome!='absent':return
     j.state,j.reason='unreachable','all_recipients_absent';db.commit()
 
@@ -609,13 +635,59 @@ def active_segment(db):
         Recipient.state.notin_(TERMINAL), eligible).order_by(Recipient.segment).limit(1))
 
 def day_budget(db,segment,stamp):
-    override=db.get(Control,'daily-plan-'+stamp.astimezone(MSK).date().isoformat())
-    if override:return int(override.data['recipients'])
-    row=db.get(Control,f'segment-start-{segment}')
-    if not row:return 5 if segment==1 else 15
-    elapsed=max(0,(stamp.astimezone(MSK).date()-date.fromisoformat(row.data['day'])).days)
-    ramp=[5,10,15,25,25,25] if segment==1 else [15,15,15,25,25,25]
-    return ramp[elapsed] if elapsed<len(ramp) else 50
+    day = stamp.astimezone(MSK).date()
+    override = db.get(Control, 'daily-plan-' + day.isoformat())
+    if override and day < PLAN_START:
+        return int(override.data['recipients'])
+    row = db.get(Control, f'segment-start-{segment}')
+    elapsed = max(0, (day - date.fromisoformat(row.data['day'])).days) if row else 0
+    ramp = [5,10,15,25,25,25] if segment == 1 else [15,15,15,25,25,25]
+    if day < PLAN_START:
+        return ramp[elapsed] if elapsed < len(ramp) else 50
+    midnight = datetime.combine(day, datetime.min.time(), MSK).astimezone(timezone.utc)
+    yesterday = db.scalar(campaign_queue().with_only_columns(func.count(Recipient.id)).where(
+        Recipient.sent_at >= midnight - timedelta(days=1), Recipient.sent_at < midnight))
+    cap = min(DAILY_RECIPIENT_TARGET, max(35, yesterday + 10))
+    if elapsed < len(ramp):
+        cap = min(cap, ramp[elapsed])
+    return min(cap, int(override.data['recipients'])) if override else cap
+
+def next_campaign_start(stamp, cap, minimum_gap=300):
+    local = stamp.astimezone(MSK)
+    midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
+    windows = campaign_windows(local.date())
+    total_hours = sum(end - start for start, end in windows)
+    hours_before = 0
+    for start, end in windows:
+        # Assign each window its share. Missed slots expire, including after restarts.
+        slots = round(cap * (hours_before + end - start) / total_hours) - round(cap * hours_before / total_hours)
+        hours_before += end - start
+        for index in range(slots):
+            spacing = (end - start) * 3600 / slots
+            slot = midnight + timedelta(hours=start, seconds=index * spacing)
+            if slot <= local:
+                continue
+            spread = int(min(spacing / 10, max(0, (spacing - minimum_gap) / 2)))
+            candidate = max(slot + timedelta(seconds=secrets.randbelow(spread+1)),
+                            local + timedelta(seconds=minimum_gap))
+            if candidate < midnight + timedelta(hours=end, minutes=-1):
+                return candidate
+    tomorrow = midnight + timedelta(days=1)
+    return max(tomorrow + timedelta(hours=campaign_windows(tomorrow.date())[0][0]),
+               local + timedelta(seconds=minimum_gap))
+
+def channel_budgets(db, stamp):
+    day = stamp.astimezone(MSK).date()
+    if day < PLAN_START:
+        return dict(CHANNEL_BUDGETS)
+    start = datetime.combine(day, datetime.min.time(), MSK).astimezone(timezone.utc)
+    totals = dict(db.execute(select(ChannelUsage.transport, func.count()).where(
+        ChannelUsage.at >= start-timedelta(days=1), ChannelUsage.at < start,
+        ChannelUsage.transport.in_(CHANNEL_BUDGETS)).group_by(ChannelUsage.transport)).all())
+    ceilings = {'telegram':110, 'max':50, 'whatsapp':80}
+    increase = 10 * ((day - PLAN_START).days + 1)
+    return {name:min(ceilings[name], base + increase, max(base, totals.get(name, 0) + 10))
+            for name, base in CHANNEL_BUDGETS.items()}
 
 def production_enabled(db):
     row=db.get(Control,'production')
@@ -707,15 +779,17 @@ def channel_room(db,j,pos,kind):
     _,usage=daily_usage(db,now())
     channel=j.snapshot['routes'][pos]['transport']
     # The pending photo already owns its slot; text must reserve two slots.
-    return usage[channel]+(2 if kind=='text' else 0)<=CHANNEL_BUDGETS[channel]
+    return usage[channel]+(2 if kind=='text' else 0)<=channel_budgets(db,now())[channel]
 
-def queue_next(db,existing_only=False):
+def queue_next(db,existing_only=False,available_channels=None):
     segment=active_segment(db)
     if not segment:return None
     jobs=list(db.scalars(campaign_queue().where(Recipient.segment==segment,Recipient.state=='queued')))
     # Do not send until the entire active segment's history/identities are checked.
     if any(not j.snapshot.get('enriched') for j in jobs):return None
     if existing_only:jobs=[j for j in jobs if j.snapshot.get('chat_history')=='existing']
+    if available_channels is not None:
+        jobs = [j for j in jobs if j.snapshot['routes'][j.snapshot.get('next_route_position', 0)]['transport'] in available_channels]
     return next(iter(sorted(jobs,key=lambda j:(-int(j.snapshot.get('last_incoming',0)),-int(j.snapshot.get('last_purchase',0)),j.id))),None)
 
 def enrich_one(db,c):
@@ -804,11 +878,13 @@ def production_tick(db,c,asset):
     if pending or provider_retry_at(db, local):return
     first=db.get(Control,'segment-start-1')
     pilot_day=active_segment(db)==1 and (not first or first.data['day']==local.date().isoformat())
-    j=queue_next(db,existing_only=pilot_day)
+    used, channels = daily_usage(db,local)
+    limits = channel_budgets(db,local)
+    available = {name for name, limit in limits.items() if channels[name] + 2 <= limit}
+    j=queue_next(db,existing_only=pilot_day,available_channels=available)
     if not j:return
     ctl=db.get(Control,'production')
     if local.date()<date.fromisoformat(ctl.data['start_day']):return
-    used,_=daily_usage(db,now())
     cap=day_budget(db,j.segment,now())
     if used>=cap:return
     pace=db.get(Control,'production-pace')
@@ -816,8 +892,11 @@ def production_tick(db,c,asset):
     # First customer pilot is existing conversations only.
     if j.segment==1 and (not db.get(Control,'segment-start-1') or db.get(Control,'segment-start-1').data['day']==local.date().isoformat()) and j.snapshot['chat_history']!='existing':
         notice(db,'no-warm-pilot','MANSBAND · Клиентский пилот на паузе\nВ первом сегменте не найден подтверждённый входящий диалог. Нужна проверка.');return
-    if not any(channel_room(db,j,pos,'text') for pos in range(len(j.snapshot['routes']))):return
-    create_campaign_deal(db,j,c)
+    if j.reason == 'channel_budget_wait' and j.lead_id:
+        j.state,j.reason='prepared',''
+        db.commit()
+    else:
+        create_campaign_deal(db,j,c)
     dispatch(db,j,c,asset)
 
 class PromoPaymentIssue(BaseModel):
@@ -980,7 +1059,7 @@ def queue_status(state: str='', page: int=1, segment: int=0, search: str=''):
         return {'mode':queue_mode,'status':status,'segment':current,'day_budget':day_budget(db,current,datetime.combine(day,datetime.min.time(),MSK)) if current else 0,'today_started':used,
             'server_time':now().isoformat(),'start_day':start,'next_window':next_window,'offer_expired':local.date()>date(2026,12,31),
             'halt_reason':halt_reason,'segments':segments,'total':total,'page_size':50,
-            'channel_usage':channels,'channel_budgets':CHANNEL_BUDGETS,'purchase_sync_fresh':purchase_sync_fresh(db),
+            'channel_usage':channels,'channel_budgets':channel_budgets(db,local),'purchase_sync_fresh':purchase_sync_fresh(db),
             'purchase_coverage':'Касса: оплаченные проведённые документы МойСклад. Продажи вне кассы требуют сверки.',
             'items':[{'id':j.id,'name':j.snapshot.get('name') or '',
                 'phone_tail':str(j.snapshot.get('phone') or '')[-4:],
@@ -1042,7 +1121,8 @@ def refresh_history_day(db):
     identity=f'history-day-{segment}'
     ctl=db.get(Control,identity);today=now().astimezone(MSK).date().isoformat()
     if ctl and ctl.data.get('day')==today:return
-    for j in db.scalars(campaign_queue().where(Recipient.segment==segment,Recipient.state=='queued',Recipient.contact_id>0)):
+    for j in db.scalars(campaign_queue().where(Recipient.segment==segment,Recipient.state=='queued',Recipient.contact_id>0,
+                                              Recipient.reason!='channel_budget_wait')):
         stamp=j.snapshot.get('checked_at')
         checked=datetime.fromisoformat(stamp).astimezone(MSK).date().isoformat() if stamp else None
         if checked!=today:j.snapshot={**j.snapshot,'enriched':False}
