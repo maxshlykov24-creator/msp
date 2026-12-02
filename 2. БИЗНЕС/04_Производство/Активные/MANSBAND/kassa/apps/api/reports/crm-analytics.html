@@ -304,14 +304,6 @@ function detail(d,cut=NOW,back=null){
  `<h3 class="sectiontitle">История этапов</h3><ol class="timeline">${hist.map(e=>`<li>${esc(e.s)}<small>${stamp(e.t)}</small></li>`).join('')}</ol>`+
  (tasks.length?`<h3>Задачи</h3>${tasks.map(e=>`<div class="dlgrow"><span>${esc(e.name)}<small class="caption"> · ${esc(e.basis)}</small></span><strong>${e.opened>cut?'Появится '+stamp(e.opened):'Срок '+stamp(e.due)}<br><small class="tiny">${e.done&&e.done<=cut?'Выполнена '+stamp(e.done):e.opened>cut?'Запланирована':e.due<cut?'Просрочена':'В сроке'}</small></strong></div>`).join('')}`:''));
 }
-function methodology(){
- dialogActions.clear();show('Как читать статистику','Правила расчёта',`<div class="stack">
- <section><h3>За период</h3><p class="note">CRM и логистика включают сделки, завершённые в выбранные даты. В отчёте качества считаются ответы, задачи и звонки этих сделок за их историю. Если считать обращения в день события, получится другой отчёт.</p></section>
- <section><h3>Источники</h3><p class="note">В общей статистике режим «Источники» группирует заявки по дате создания. Учитываем результат только до конца выбранного периода. Открытая заявка остаётся в общем количестве.</p></section>
- <section><h3>Целевые и квалы</h3><p class="note">В демо используем отметки целевой заявки и квалификации. Успех автоматически даёт обе. Провал сам по себе их не даёт. Без интернет-касания считаем созданную консультантом сразу при исходе заявку, которой раньше не было в CRM.</p></section>
- <section><h3>Путь к цели</h3><p class="note">Каждая сделка учитывается один раз для каждого посещённого этапа. Цель должна быть достигнута на этом этапе или позднее. Повторные переходы видны в карточке.</p></section>
- <section><h3>Демонстрационные данные</h3><p class="note">События с 1 сентября по 19 ноября 2026, 18:00 МСК. Ежедневные срезы очереди показаны по завершённым дням. Тайминги, ответственные и причины приведены для проверки интерфейса. Сроки по каждому этапу требуют сверки перед подключением к кассе и amoCRM.</p></section></div>`);
-}
 function spark(values){const max=Math.max(1,...values),w=100/values.length;return `<svg aria-hidden="true" class="spark" viewBox="0 0 100 32" preserveAspectRatio="none">${values.map((v,i)=>`<rect x="${i*w}" y="${32-30*v/max}" width="${Math.max(.8,w-1.7)}" height="${30*v/max}" rx="1" opacity="${.5+.5*(i+1)/values.length}" fill="currentColor"/>`).join('')}</svg>`}
 const openButton=(p,cls,body)=>`<button class="${cls}" data-page="${p}">${body}</button>`;
 const badge=k=>`<span class="badgeicon">${ic(k)}</span>`,chev=`<span class="round">${ic('right')}</span>`;
@@ -424,7 +416,7 @@ function render(){
  const content=({home,crm,quality:qualityReport,general,effect:()=>funnel(false),log:()=>funnel(true),queue,review})[page];
  app.innerHTML=crumbs+`<header class="intro"><h1>${titles[page]}</h1><p>${intro[page]}</p></header>`+
  (inCRM?`<nav class="subnav" aria-label="Отчёты CRM">${[['quality','Качество'],['general','Общая статистика'],['effect','Эффективность']].map(([k,n])=>`<button data-page="${k}" ${page===k?'aria-current="page"':''}>${n}</button>`).join('')}</nav>`:'')+
- (report?toolbar():'')+content()+`<footer class="footer"><span>Демоданные · 19 ноября 2026, 18:00 МСК</span><div class="flex"><button class="link" data-page="review">Что проверить в прототипе</button><button class="link" ${reg(methodology)}>Как читать статистику</button></div></footer>`;
+ (report?toolbar():'')+content()+`<footer class="footer"><span>Демоданные · 19 ноября 2026, 18:00 МСК</span></footer>`;
  document.title=titles[page]+' · MANSBAND';
 }
 render();

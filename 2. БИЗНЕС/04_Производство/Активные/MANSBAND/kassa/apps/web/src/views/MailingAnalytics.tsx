@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react";
-import { ChevronRight, ExternalLink, RefreshCw } from "lucide-react";
+import { ChevronRight, RefreshCw } from "lucide-react";
 import { api } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
 import { DatePicker } from "../components/DatePicker";
 import { Button, Select } from "../components/ui";
 
-import { FridayReport, MailingPerson, MailingSales, type FridaySnapshot, type PersonResult } from "./FridayReport";
+import { FridayReport, MailingRecipients, type FridaySnapshot, type PersonResult } from "./FridayReport";
 
 type Campaign = { key: string; name: string; created: string | null; finished: string | null; status: string };
 type Recipient = PersonResult & {
@@ -31,7 +31,7 @@ type Report = Partial<FridaySnapshot> & {
 
 const labels = {
   all: "Все получатели", sent: "Отправлено", reply: "Ответили",
-  buyer: "Купили после", review: "Ответы на разбор", refusal: "Отказались",
+  buyer: "Купили после сообщения", review: "Ответы на разбор", refusal: "Отказались",
   unsubscribe: "Отписались", moved: "Перешли в продажи",
 };
 const metrics = ["sent", "reply", "buyer"] as const;
@@ -41,22 +41,14 @@ type Tab = "overview" | "recipients" | "attention";
 const tabs: { id: Tab; title: string }[] = [
   { id: "overview", title: "Обзор" }, { id: "recipients", title: "Получатели" }, { id: "attention", title: "Требуют внимания" },
 ];
-const states: Record<string, string> = {
-  queued: "В очереди", sales: "В продажах", ready: "Готово к отправке", prepared: "Подготовлен",
-  inflight: "Передаётся", pending: "Ждём подтверждения", failed: "Ошибка отправки", blocked: "Заблокировано",
-  attention: "Нужна проверка", complete: "Отправлены текст и фото", delivered: "Доставлено", sent: "Отправлено",
-  expired: "Истёк срок", duplicate: "Дубликат", unreachable: "Адресат недоступен", excluded: "Исключён",
-  photo_ready: "Ожидает фото", reply_handoff: "Передано менеджеру", uncertain: "Исход неизвестен",
-};
-const reasons: Record<string, string> = {
-  all_channels_exhausted: "Каналы недоступны", channel_not_active: "Канал недоступен",
-  provider_confirmation_timeout: "Нет подтверждения провайдера", ambiguous_crm_contacts: "Несколько контактов в amoCRM",
-  photo_delay_exceeded: "Истекло время отправки фото",
-};
-const categories: Record<string, string> = {
-  review: "Ответ на разбор", refusal: "Отказ", unsubscribe: "Отписка",
-  unclassified: "Ответ на разбор",
-};
+function campaignStatus(campaign: Campaign) {
+  if (campaign.finished || ["Завершена", "Очередь обработана", "Срок предложения завершён"].includes(campaign.status)) return "Завершена";
+  if (campaign.status === "Статус не указан") return campaign.status;
+  if (campaign.status === "На паузе" || campaign.status.startsWith("Пауза связи")) return "На паузе";
+  if (/^(Остановлена|Нет связи|Остались записи)/.test(campaign.status)) return "Требует внимания";
+  return "Идёт";
+}
+const campaignName = (campaign: Campaign) => campaign.name.replace(/\s+по вебхуку(?: amoCRM)?$/i, "");
 const endpoint = "/message-templates/mailing-analytics";
 const moscow = "Europe/Moscow";
 const count = new Intl.NumberFormat("ru-RU");
@@ -124,16 +116,6 @@ function CampaignOverview({ report, openList }: { report: Report; openList: (res
       </button>)}
     </section>}
 
-    <details className="mail-note">
-      <summary>Как считаются показатели</summary>
-      <div>
-        <p>Доля ответов и покупок считается от числа получателей с подтверждённой отправкой.</p>
-        {report.item.key === "audience/collection-2026-11-10" && <p>Ответом считается входящее сообщение клиента после отправки рассылки. Каждый ответивший учитывается один раз.</p>}
-        {report.reply_partial && <p>Показаны зарегистрированные ответы.</p>}
-        <p>{report.purchase_rule}</p>
-        {report.purchase_at && <p>Сверка покупок {formatted(report.purchase_at, times)} МСК</p>}
-      </div>
-    </details>
   </div>;
 }
 
@@ -233,7 +215,7 @@ export function MailingAnalytics() {
             <aside className="mail-sidebar">
               <div className="mail-picker">
                 {campaign && <Select value={campaign.key} ariaLabel="Выбор рассылки" options={
-                  campaigns.map(item => ({ value: item.key, label: item.name }))
+                  campaigns.map(item => ({ value: item.key, label: campaignName(item) }))
                 } onChange={chooseCampaign} />}
               </div>
               <details className="mail-date-filter">
@@ -259,7 +241,7 @@ export function MailingAnalytics() {
               </details>
               <nav className="mail-campaigns" aria-label="Выбор рассылки">
                 {campaigns.map(item => <button key={item.key} aria-pressed={item.key === campaign?.key} onClick={() => chooseCampaign(item.key)}>
-                  <strong>{item.name}</strong><small>{item.status}</small>
+                  <strong>{campaignName(item)}</strong><small title={item.status}>{campaignStatus(item)}</small>
                 </button>)}
               </nav>
             </aside>
@@ -268,8 +250,8 @@ export function MailingAnalytics() {
               <article className="mail-campaign">
                 <div className="mail-campaign-head">
                   <div className="mail-campaign-title">
-                    <h2>{campaign.name}</h2>
-                    <span className="mail-status">{campaign.status}</span>
+                    <h2>{campaignName(campaign)}</h2>
+                    <span className="mail-status" title={campaign.status}>{campaignStatus(campaign)}</span>
                   </div>
                   <div className="mail-campaign-dates">
                     {campaign.created && <span>Создана <time dateTime={campaign.created}>{formatted(campaign.created)}</time></span>}
@@ -309,33 +291,13 @@ export function MailingAnalytics() {
                       </form>
                     </div>
                     {list.pending && !result && <p className="mail-feedback" role="status">Загрузка списка…</p>}
-                    {result && <section className="mail-panel mail-recipients">
-                      <h3>{showAttention ? "Требуют внимания" : "Найдено"} <span>{count.format(result.total)}</span></h3>
-                      {result.items.map(row => <div key={row.id} className="mail-recipient">
-                        <div>
-                          <MailingPerson row={row} />
-                          {row.lead_id > 0 ?
-                            <a href={`https://mansband.amocrm.ru/leads/detail/${row.lead_id}`} target="_blank" rel="noreferrer">
-                              Сделка №{row.lead_id} <ExternalLink size={13} aria-hidden="true" />
-                            </a> : <strong>Получатель №{row.id}</strong>}
-                          <span>{states[row.state] ?? row.state}</span>
-                        </div>
-                        <ul>
-                          {row.sent_at && <li>Отправлено {formatted(row.sent_at, times)}</li>}
-                          {row.reply && <li>Ответ {formatted(row.reply, times)}</li>}
-                          {row.category && categories[row.category] && <li>{categories[row.category]}</li>}
-                          {row.buyer && !row.sales?.length && <li>Купил после сообщения</li>}
-                          {row.needs_review && reasons[row.reason] && <li>{reasons[row.reason]}</li>}
-                        </ul>
-                        <MailingSales row={row} />
-                      </div>)}
-                      {!result.items.length && <p className="mail-feedback">По выбранным условиям получателей нет.</p>}
+                    {result && <MailingRecipients rows={result.items} total={result.total} attention={showAttention}>
                       {result.total > result.size && <div className="mail-pages">
                         <Button variant="outline" disabled={page === 1} onClick={() => setPage(p => p - 1)}>Назад</Button>
                         <span>{page} из {Math.ceil(result.total / result.size)}</span>
                         <Button variant="outline" disabled={page * result.size >= result.total} onClick={() => setPage(p => p + 1)}>Далее</Button>
                       </div>}
-                    </section>}
+                    </MailingRecipients>}
                   </div>)}
                 {report && <p className="mail-updated">Данные на {formatted(peopleReport?.source_at || report.source_at || report.at, times)} МСК</p>}
                 </>}

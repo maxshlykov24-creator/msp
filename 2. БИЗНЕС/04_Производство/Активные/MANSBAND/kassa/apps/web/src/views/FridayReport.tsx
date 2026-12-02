@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { ExternalLink } from "lucide-react";
 import { Button, Select } from "../components/ui";
 
@@ -8,31 +8,58 @@ type PaymentIssue = {
 };
 type Sale = { source: "crm" | "kassa" | "demand" | "retaildemand"; at: string; lead?: number; number?: number; document?: string; net?: number; match?: "lead" | "contact" | "phone" };
 export type PersonResult = { name?: string; contact_id?: number; sales?: Sale[]; person_sales?: Sale[]; person_reply?: string };
-type Row = PersonResult & {
-  id: number; state: string; outcome?: string; pipeline?: string; created?: string;
-  sent_at: string | null; reply: string | null; category?: string; flags: string[];
-  related: number[]; issues: PaymentIssue[]; reason: string; copies?: number;
+type MailingRow = PersonResult & {
+  id: number;
+  lead_id?: number;
+  state: string;
+  sent_at: string | null;
+  reply: string | null;
+  reason: string;
+  category?: string | null;
+  buyer?: boolean | null;
+  needs_review?: boolean;
+  confirmations?: number;
+  created?: string;
+  outcome?: string;
+  pipeline?: string;
+  flags?: string[];
+  related?: number[];
+  issues?: PaymentIssue[];
+  copies?: number;
 };
+type Row = MailingRow & { flags: string[] };
 export type FridaySnapshot = {
   friday_rows: Row[]; pipelines: { view: string; name: string; count: number }[];
   stats: Record<string, number | null>; source_at: string; purchase_at: string;
   purchase_rule: string; stale: boolean;
 };
 
-const labels: Record<string, string> = {
-  all: "Рабочие заявки", won: "Успех в CRM", received: "Доставлено или прочитано",
-  sent: "Отправлено", sent_only: "Только отправлено", failed: "Отправка не подтверждена",
+const mailingStates: Record<string, string> = {
+  queued: "В очереди", sales: "В продажах", ready: "Готово к отправке", prepared: "Готово к отправке",
+  inflight: "Отправляется", pending: "В обработке", failed: "Отправка не подтверждена", blocked: "Заблокировано",
+  attention: "Нужна проверка", complete: "Отправлено", delivered: "Доставлено", received: "Доставлено или прочитано",
+  sent: "Отправлено", sent_only: "Отправлено, доставка не подтверждена",
+  expired: "Истёк срок", duplicate: "Дубликат", unreachable: "Адресат недоступен", excluded: "Исключён",
+  photo_ready: "Ожидает фото", reply_handoff: "Передано менеджеру", uncertain: "Исход отправки неизвестен",
   before_launch: "До запуска отправки", after_end: "После окончания акции", missing: "Нет задания",
-  pending: "В обработке", open: "В работе", lost: "Провал", buyer: "Купили после сообщения",
-  reply: "Ответили",
-  delivery_issue: "Проблемы отправки", duplicate: "Повторные отправки",
-  repeat_request: "Повторные заявки", payment_issue: "Расхождения оплаты", tests: "Тестовые заявки",
-  history: "Отправки вне списка формы", outside_form: "Вне списка действующих заявок формы",
-  attention: "Все случаи для проверки", deleted: "Сделка удалена из amoCRM", uncertain: "Исход отправки неизвестен",
+  cancelled: "Отменено", deleted: "Сделка удалена из amoCRM", outside_form: "Вне списка действующих заявок формы",
 };
-const reasons: Record<string,string> = {
-  all_channels_exhausted: "Исчерпаны доступные каналы", provider_confirmation_timeout: "Нет подтверждения провайдера",
-  ambiguous_crm_contacts: "Несколько контактов в amoCRM", promotion_ended: "Акция завершена",
+const labels: Record<string, string> = {
+  ...mailingStates,
+  all: "Рабочие заявки", won: "Успех в CRM", open: "В работе", lost: "Провал",
+  buyer: "Купили после сообщения", reply: "Ответили", delivery_issue: "Проблемы отправки",
+  duplicate: "Повторные отправки", repeat_request: "Повторные заявки", payment_issue: "Расхождения оплаты",
+  tests: "Тестовые заявки", history: "Отправки вне списка формы", attention: "Все случаи для проверки",
+};
+const reasons: Record<string, string> = {
+  all_channels_exhausted: "Исчерпаны доступные каналы", channel_not_active: "Канал недоступен",
+  provider_confirmation_timeout: "Нет подтверждения провайдера", ambiguous_crm_contacts: "Несколько контактов в amoCRM",
+  photo_delay_exceeded: "Истекло время отправки фото", promotion_ended: "Акция завершена",
+  provider_bad_contact: "Провайдер отклонил контакт", interrupted_or_unknown_send: "Отправка прервана или её исход неизвестен",
+  network_result_unknown: "Исход отправки неизвестен",
+};
+const categories: Record<string, string> = {
+  review: "Ответ на разбор", unclassified: "Ответ на разбор", refusal: "Отказ", unsubscribe: "Отписка", interest: "Интерес",
 };
 const issueNames: Record<string,string> = {
   missing_order: "Отгрузка без связанного заказа", missing_shipment: "Нет связанной отгрузки",
@@ -47,14 +74,14 @@ const percent = (a: number, b: number) => b ? (a / b).toLocaleString("ru-RU", { 
 const dealUrl = (id: number) => "https://mansband.amocrm.ru/leads/detail/" + id;
 const size = 50;
 
-export function MailingPerson({ row }: { row: PersonResult }) {
+function MailingPerson({ row }: { row: PersonResult }) {
   const name = row.name?.trim();
   if (row.contact_id) return <a href={"https://mansband.amocrm.ru/contacts/detail/" + row.contact_id} target="_blank" rel="noreferrer">
     {name || "Контакт №" + row.contact_id} <ExternalLink size={13} aria-hidden="true" /></a>;
   return name ? <strong>{name}</strong> : null;
 }
 
-export function MailingSales({ row }: { row: PersonResult }) {
+function MailingSales({ row }: { row: PersonResult }) {
   const sales = row.sales?.length ? row.sales : row.person_sales;
   if (!sales?.length) return null;
   return <ul>{sales.map(s => {
@@ -69,6 +96,88 @@ export function MailingSales({ row }: { row: PersonResult }) {
       {s.match && " · " + ({lead: "по заявке", contact: "по контакту", phone: "по телефону получателя"}[s.match])}
     </li>;
   })}</ul>;
+}
+
+function reviewReasons(row: MailingRow) {
+  const values: string[] = [];
+  if (row.flags?.includes("delivery_issue")) values.push(reasons[row.reason] ?? mailingStates[row.state] ?? "Проблема отправки");
+  if (row.flags?.includes("duplicate") || (row.confirmations ?? 0) > 1) {
+    values.push((row.copies ?? 0) > 1 ? `Повторная отправка · ${row.copies} сообщения` : "Повторная отправка");
+  }
+  if (row.flags?.includes("payment_issue")) values.push("Расхождение оплаты");
+  if (row.needs_review && !row.flags) {
+    const reason = reasons[row.reason];
+    if (reason) values.push(reason);
+    else if (!row.sent_at && ["sent", "delivered"].includes(row.state)) values.push("В журнале нет подтверждения отправки");
+    if (row.category === "review" || row.category === "unclassified") values.push("Ответ на разбор");
+  }
+  return values.length ? values : row.needs_review ? ["Нужна проверка"] : [];
+}
+
+function PaymentDetails({ issues }: { issues: PaymentIssue[] }) {
+  return <details className="mail-payment"><summary>Сверка оплаты</summary>
+    {issues.map((issue, i) => <ul key={i}>
+      <li>Касса №{issue.number} · {issueNames[issue.reason] ?? "Расхождение оплаты"}</li>
+      <li>В заявке {money(issue.cash_kopecks)}</li>
+      <li>{issue.ledger_entries ? "В журнале оплат " + money(issue.ledger_kopecks) : "В журнале оплат нет записи"}</li>
+      {issue.order_paid_kopecks != null && <li>По заказу МойСклад {money(issue.order_paid_kopecks)}</li>}
+    </ul>)}
+  </details>;
+}
+
+const recipientColumns = [
+  ["person", "Получатель"], ["deal", "Сделка"], ["status", "Статус отправки"], ["sent", "Отправлено"],
+  ["reply", "Ответ"], ["review", "Причина проверки"], ["purchase", "Покупка"], ["related", "Связанные сделки"],
+] as const;
+type RecipientColumn = (typeof recipientColumns)[number][0];
+
+export function MailingRecipients({ rows, total, attention, friday = false, children }: {
+  rows: MailingRow[]; total: number; attention: boolean; friday?: boolean; children?: ReactNode;
+}) {
+  const columns = friday ? recipientColumns : recipientColumns.filter(([key]) => key !== "related");
+  return <section className="mail-panel mail-recipients">
+    <h3>{attention ? "Требуют внимания" : "Получатели"} <span>{total.toLocaleString("ru-RU")}</span></h3>
+    {rows.length ? <table className="mail-table" role="table">
+      <thead role="rowgroup"><tr role="row">{columns.map(([key, title]) =>
+        <th key={key} scope="col" role="columnheader" className={`mail-col-${key}`}>{title}</th>
+      )}</tr></thead>
+      <tbody role="rowgroup">{rows.map(row => {
+        const leadId = row.lead_id ?? (friday ? row.id : 0);
+        const reply = row.reply ?? row.person_reply;
+        const review = reviewReasons(row);
+        const sales = row.sales?.length || row.person_sales?.length;
+        const cells: Record<RecipientColumn, ReactNode> = {
+          person: row.name?.trim() || row.contact_id ? <MailingPerson row={row} /> : leadId ? null : `№${row.id}`,
+          deal: leadId > 0 ? <>
+            <a href={dealUrl(leadId)} target="_blank" rel="noreferrer" aria-label={`Сделка №${leadId}`}>№{leadId}<ExternalLink size={12} aria-hidden="true" /></a>
+            {row.pipeline && <small>{row.pipeline}{row.outcome && " · " + (row.outcome === "won" ? "Успех" : labels[row.outcome])}</small>}
+            {row.created && <small>Создана <time dateTime={row.created}>{date(row.created)}</time></small>}
+          </> : null,
+          status: mailingStates[row.state] ?? "Статус неизвестен",
+          sent: row.sent_at && <time dateTime={row.sent_at}>{date(row.sent_at)}</time>,
+          reply: reply ? <><time dateTime={reply}>{date(reply)}</time>
+            {!row.reply && row.person_reply && <small>В другой заявке</small>}
+            {row.category && categories[row.category] && <small>{categories[row.category]}</small>}
+          </> : null,
+          review: review.length || row.issues?.length ? <>
+            {review.length > 0 && <ul>{review.map(reason => <li key={reason}>{reason}</li>)}</ul>}
+            {!!row.issues?.length && <PaymentDetails issues={row.issues} />}
+          </> : null,
+          purchase: sales ? <MailingSales row={row} /> : row.buyer ? "Купил после сообщения" : null,
+          related: row.related?.length ? <div className="mail-related">{row.related.map(id =>
+            <a key={id} href={dealUrl(id)} target="_blank" rel="noreferrer">№{id}<ExternalLink size={12} aria-hidden="true" /></a>
+          )}</div> : null,
+        };
+        return <tr key={row.id} role="row" className="mail-recipient">{columns.map(([key, title]) =>
+          <td key={key} role="cell" className={`mail-col-${key}`} data-empty={cells[key] == null || undefined}>
+            <span className="mail-cell-label" aria-hidden="true">{title}</span>
+            <div className="mail-cell">{cells[key] ?? "—"}</div>
+          </td>
+        )}</tr>;
+      })}</tbody>
+    </table> : <p className="mail-feedback">По выбранным условиям записей нет.</p>}
+    {children}
+  </section>;
 }
 
 export function FridayReport({ report: latest }: { report: FridaySnapshot }) {
@@ -95,7 +204,7 @@ export function FridayReport({ report: latest }: { report: FridaySnapshot }) {
   return <>
     <nav className="mail-tabs" aria-label="Отчёт по рассылке">
       <button aria-current={tab === "overview" ? "page" : undefined} onClick={() => go("all", "overview")}>Обзор</button>
-      <button aria-current={tab === "list" ? "page" : undefined} onClick={() => go("all")}>Заявки</button>
+      <button aria-current={tab === "list" ? "page" : undefined} onClick={() => go("all")}>Получатели</button>
       <button aria-current={tab === "attention" ? "page" : undefined} onClick={() => go("attention", "attention")}>Требуют внимания <span>{count("attention")}</span></button>
     </nav>
     {report.stale && <p className="mail-feedback" role="status">Обновление задержано. Показан проверенный срез за {date(report.source_at)} МСК.</p>}
@@ -112,11 +221,6 @@ export function FridayReport({ report: latest }: { report: FridaySnapshot }) {
         {report.pipelines.length ? group(report.pipelines.map(p => p.view)) : <p>Успешных сделок пока нет.</p>}</section>
       <section className="mail-panel"><h3>Доставка промокода</h3>{group(["received", "sent_only", "failed", "uncertain", "missing", "pending", "before_launch", "after_end"].filter(k => count(k) > 0))}</section>
       <section className="mail-panel"><h3>Требуют внимания</h3>{group(attention.slice(1), "attention")}</section>
-      <details className="mail-note"><summary>Как считаются показатели</summary><div>
-        <p>Одна заявка формы — одна сделка. Успех считается от всех рабочих заявок по текущему этапу в любой воронке.</p>
-        <p>Ответом считается входящее сообщение клиента после отправки рассылки. Каждый ответивший учитывается один раз.</p>
-        <p>{report.purchase_rule}</p>
-      </div></details>
     </div> : <div className="mail-content">
       <div className="mail-list-filters"><label>{tab === "attention" ? "Причина проверки" : "Показатель"}
         <Select ariaLabel={tab === "attention" ? "Причина проверки" : "Показатель"} value={view}
@@ -125,27 +229,11 @@ export function FridayReport({ report: latest }: { report: FridaySnapshot }) {
         <label>Номер сделки<input className="input" inputMode="numeric" value={search} onChange={e => {
           setSearch(e.target.value.replace(/\D/g, "")); setPage(1);
         }} /></label></div>
-      <section className="mail-panel mail-recipients"><h3>{titles[view]} <span>{filtered.length}</span></h3>
-        {filtered.slice((current - 1) * size, current * size).map(row => <div className="mail-recipient" key={row.id}>
-          <div><MailingPerson row={row} /><a href={dealUrl(row.id)} target="_blank" rel="noreferrer">Заявка №{row.id}<ExternalLink size={13} /></a>
-            {row.pipeline && <span>{row.pipeline} · {row.outcome === "won" ? "Успех" : titles[row.outcome ?? ""]}</span>}</div>
-          <ul><li>{titles[row.state] ?? row.state}</li>{row.created && <li>Заявка {date(row.created)}</li>}
-            {row.sent_at && <li>Отправлено {date(row.sent_at)}</li>}{row.reply && <li>Ответ {date(row.reply)}</li>}
-            {!row.reply && row.person_reply && <li>Ответ в другой заявке {date(row.person_reply)}</li>}
-            {reasons[row.reason] && <li>{reasons[row.reason]}</li>}
-            {(row.copies ?? 0) > 1 && <li>Подтверждённых сообщений в сделке: {row.copies}</li>}
-          </ul>
-          <MailingSales row={row} />
-          {!!row.related.length && <div><span>Заявки того же контакта</span>{row.related.map(id =>
-            <a key={id} href={dealUrl(id)} target="_blank" rel="noreferrer">№{id}<ExternalLink size={12} /></a>)}</div>}
-          {row.issues.map((issue, i) => <ul key={i}><li>Касса №{issue.number} · {issueNames[issue.reason]}</li>
-            <li>В заявке {money(issue.cash_kopecks)}</li><li>{issue.ledger_entries ? "В журнале оплат " + money(issue.ledger_kopecks) : "В журнале оплат нет записи"}</li>
-            {issue.order_paid_kopecks != null && <li>По заказу МойСклад {money(issue.order_paid_kopecks)}</li>}</ul>)}
-        </div>)}
-        {!filtered.length && <p className="mail-feedback">По выбранным условиям заявок нет.</p>}
+      <MailingRecipients rows={filtered.slice((current - 1) * size, current * size)}
+        total={filtered.length} attention={tab === "attention"} friday>
         {numPages > 1 && <div className="mail-pages"><Button variant="outline" disabled={current === 1} onClick={() => setPage(current - 1)}>Назад</Button>
           <span>{current} из {numPages}</span><Button variant="outline" disabled={current === numPages} onClick={() => setPage(current + 1)}>Далее</Button></div>}
-      </section></div>}
+      </MailingRecipients></div>}
     <p className="mail-updated">Срез {date(report.source_at)} МСК · Сверка покупок {date(report.purchase_at)} МСК</p>
   </>;
 }
