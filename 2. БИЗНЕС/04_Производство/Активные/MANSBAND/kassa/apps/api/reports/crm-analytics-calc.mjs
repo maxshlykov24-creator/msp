@@ -41,6 +41,91 @@ export const STAGE_DATE_FIELDS = {
   "Сертификат оплачен": 3169911,
 };
 
+// SLA MANSBAND. Все времена — миллисекунды Unix. Календарные границы — Москва.
+export const SLA_PIPELINES = [SALES, OFFLINE, ONLINE, 11482381, 11482385];
+const SLA_DAY = 86400000;
+export const SLA_STAGES = {
+  "Новая заявка": "new", "Взято в работу": "qualify", "Дано обещание": "promise",
+  "Хочет прийти": "wants_visit", "Хочет заказать": "wants_order", "Встреча назначена": "meeting",
+  "Ждет товар": "transfer", "Товар в магазине": "reserve", "Товар отложен": "hold",
+  "Передан на сборку": "assembly", "Собран": "courier", "Отправлен": "shipped",
+  "Доставлен": "pickup", "Не выкуплен": "not_purchased", "В аренде": "rental", "Сертификат оплачен": "certificate",
+};
+
+export function slaMidnight(ms, offset = 0) {
+  const d = zonedParts(ms, "Europe/Moscow");
+  return Date.UTC(d.y, d.m - 1, d.d + offset, -3);
+}
+
+// A date field is usable only with one real value; old placeholders predate 2020.
+export function slaDate(lead, id) {
+  const values = lead.custom_fields_values?.find(f => f.field_id === id)?.values;
+  if (values?.length !== 1) return null;
+  const ms = unixDate(values[0].value);
+  return ms >= Date.UTC(2020, 0, 1) ? slaMidnight(ms) : null;
+}
+
+export function stageSla(lead, stage, entered, options = {}) {
+  const dayEnd = (ms, more = 0) => slaMidnight(ms, more + 1) - 1000;
+  const key = SLA_PIPELINES.includes(lead.pipeline_id) ? SLA_STAGES[stage] : null;
+  const date = id => slaDate(lead, id);
+  const out = { key: key || null, due: null, tasks: [], missing: [] };
+  const action = (kind, due, start = entered) => {
+    if (Number.isFinite(due) && Number.isFinite(start)) out.tasks.push({kind, due, start});
+  };
+  if (!key) {
+    const field = STAGE_DATE_FIELDS[stage] || 3279145;
+    const value = date(field);
+    if (value) out.due = dayEnd(value);
+    else if (field !== 3279145) out.missing.push(FIELD_NAMES[field]);
+    return out;
+  }
+  if (!Number.isFinite(entered)) { out.missing.push("Время входа на этап"); return out; }
+  const inDays = days => entered + days * SLA_DAY;
+  const dated = field => {
+    const value = date(field);
+    if (value == null) out.missing.push(FIELD_NAMES[field]);
+    return value;
+  };
+  const dateLimit = (field, days) => {
+    const value = dated(field);
+    out.due = inDays(days);
+    action(key, value ? Math.min(out.due, dayEnd(value)) : out.due);
+  };
+  if (key === "new") {
+    const h = zonedParts(entered, "Europe/Moscow").hh;
+    const start = h < 10 || h >= 23 ? slaMidnight(entered, h >= 23 ? 1 : 0) + 10 * 3600000 : entered;
+    out.due = start + 15 * 60000; action(key, out.due);
+  } else if (key === "wants_visit" || key === "wants_order") {
+    dateLimit(3185681, key === "wants_visit" ? 30 : 14);
+  } else if (key === "promise" || key === "hold") {
+    const value = dated(key === "hold" ? 3810739 : 3815335);
+    const holdType = fieldValue(lead, 3810737);
+    const paid = options.holdType ?? holdType;
+    if (key === "hold" && !["Платная", "Бесплатная"].includes(paid)) out.missing.push("Вид отложки");
+    const cap = key === "hold" && paid === "Бесплатная" ? dayEnd(entered, 1) : dayEnd(entered, 7);
+    out.due = value ? dayEnd(value) : key === "promise" || ["Платная", "Бесплатная"].includes(paid) ? cap : null;
+    action(key, out.due);
+    if (value && out.due > cap) action("agreement_control", cap);
+  } else if (key === "meeting") {
+    const value = dated(3382311);
+    out.due = value ? dayEnd(value, 3) : inDays(14);
+    action("meeting_reminder", value ? Math.min(dayEnd(value), inDays(14)) : inDays(14));
+    if (value) action("visit_followup", out.due, slaMidnight(value, 1) + 10 * 3600000);
+  } else if (key === "rental" || key === "certificate") {
+    const value = dated(key === "rental" ? 3322895 : 3169911) ?? options.verifiedDate;
+    if (Number.isFinite(value)) {
+      out.due = dayEnd(value);
+      action(key, out.due, slaMidnight(value) + 10 * 3600000);
+    }
+  } else {
+    const days = {qualify: 2, transfer: 4, assembly: 1, shipped: 7, pickup: 7, not_purchased: 7};
+    out.due = key === "reserve" || key === "courier" ? dayEnd(entered, key === "courier" ? 1 : 0) : inDays(days[key]);
+    action(key, out.due);
+  }
+  return out;
+}
+
 const EFFECT = {
   off: ["Взято в работу", "Дано обещание", "Хочет прийти", "Ждет товар", "Товар в магазине", "Товар отложен", "Встреча назначена"],
   on: ["Взято в работу", "Дано обещание", "Хочет заказать", "Ждет товар", "Товар в магазине", "Товар отложен", "Передан на сборку"],
@@ -478,17 +563,18 @@ export function workingDue(ms, timeZone = "Europe/Moscow") {
   return zonedTimeToUtc(next.y, next.m, next.d, 10, 0, 0, timeZone);
 }
 
-function taskOverdue(task, closed, timeZone = "Europe/Moscow") {
+function taskOverdue(task, closed, timeZone, asOf) {
+  if (Number.isFinite(asOf) && task.createdAt > asOf) return false;
   const done = task.done;
-  const limit = done ?? closed;
+  const limit = Number.isFinite(asOf) ? Math.min(done ?? asOf, asOf) : done ?? closed;
   if (limit == null || !Number.isFinite(task.due)) return false;
-  return workingDue(task.due, timeZone) < limit;
+  return (task.slaExact || Number.isFinite(asOf) && (task.done == null || task.done > asOf) ? task.due : workingDue(task.due, timeZone)) < limit;
 }
 
-export function overdueTasks(rows, timeZone = "Europe/Moscow") {
+export function overdueTasks(rows, timeZone = "Europe/Moscow", asOf) {
   const records = [];
   for (const deal of rows) {
-    for (const task of deal.tasks) records.push({ deal, task, overdue: taskOverdue(task, deal.closed, timeZone) });
+    for (const task of deal.tasks) records.push({ deal, task, overdue: taskOverdue(task, deal.closed, timeZone, asOf) });
   }
   return records.filter((record) => record.overdue);
 }
@@ -507,10 +593,10 @@ export function overdueStages(rows, nowMs) {
     }
     for (let index = 0; index < deal.history.length; index += 1) {
       const event = deal.history[index];
-      if (!isReportStage(event) || event.stage === "Успех" || event.stage === "Провал") continue;
-      const until = deal.history[index + 1]?.at ?? deal.closed ?? nowMs;
+      if (event.at > nowMs || !isReportStage(event) || event.stage === "Успех" || event.stage === "Провал") continue;
+      const until = Math.min(deal.history[index + 1]?.at ?? deal.closed ?? nowMs, nowMs);
       const due = deal.stageDues?.[event.stage] ?? null;
-      if (!due || due.fieldId === 3279145) {
+      if (!due || due.fieldId === 3279145 || deal.history.some((other, pos) => pos !== index && other.stage === event.stage)) {
         missing.push({ deal, stage: event.stage });
         continue;
       }
@@ -528,13 +614,13 @@ export function digestOverdue(deals, nowMs) {
   const missingDates = [];
   const unavailableTasks = [];
   for (const deal of deals) {
-    if (deal.test || !DIGEST_PIPELINES.includes(deal.pipelineId) || deal.result != null) continue;
+    if (deal.test || !DIGEST_PIPELINES.includes(deal.pipelineId)) continue;
     for (const task of deal.tasks) {
       if (task.done != null) continue;
       if (task.leadMissing) unavailableTasks.push(task.id);
       else if (task.due < nowMs) tasks.push({ deal, task });
     }
-    if (!deal.stage || deal.unsorted || deal.stage === "Неразобранное") continue;
+    if (deal.result != null || !deal.stage || deal.unsorted || deal.stage === "Неразобранное") continue;
     const fieldId = STAGE_DATE_FIELDS[deal.stage] ?? 3279145;
     const due = fieldId === deal.stageDue?.fieldId ? deal.stageDue.due : (fieldId === 3279145 ? deal.fallbackDue ?? null : null);
     if (due == null || calendarDay(due, "Europe/Moscow") < 20200101) {

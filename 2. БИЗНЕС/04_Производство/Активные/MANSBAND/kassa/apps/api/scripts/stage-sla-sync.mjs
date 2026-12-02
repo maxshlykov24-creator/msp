@@ -1,0 +1,287 @@
+import fs from "node:fs";
+import path from "node:path";
+import { createHash } from "node:crypto";
+import postgres from "postgres";
+import { DIGEST_PIPELINES, SLA_PIPELINES, SLA_STAGES, stageSla, slaDate, slaMidnight } from "../reports/crm-analytics-calc.mjs";
+
+const day = 86400000;
+const dir = process.env.CRM_ANALYTICS_DIR || "/root/.config/mansband";
+const now = Date.now();
+const args = new Set(process.argv.slice(2));
+const apply = args.has("--apply");
+const save = args.has("--publish");
+const batch = Number([...args].find(x => x.startsWith("--batch="))?.slice(8) ?? 100);
+if (!Number.isInteger(batch) || batch < 1 || batch > 250) throw Error("invalid batch");
+const sql = postgres(process.env.DATABASE_URL, { max: 2 });
+const base = process.env.AMOCRM_API_BASE?.replace(/\/$/, "");
+const token = process.env.AMOCRM_LONG_LIVED_TOKEN;
+if (!base || !token) throw Error("amo unavailable");
+const sleep = n => new Promise(resolve => setTimeout(resolve, n));
+const hash = value => createHash("sha256").update(String(value)).digest("hex").slice(0,24);
+const stored = (name, fallback) => fs.existsSync(path.join(dir,name)) ? JSON.parse(fs.readFileSync(path.join(dir,name),"utf8")) : fallback;
+function write(name, value) {
+  const target = path.join(dir,name), tmp = target + "." + process.pid + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 }); fs.renameSync(tmp,target);
+}
+const journal = stored("stage-sla-journal.json", {});
+const excluded = stored("analytics-test-exclusions.json", {});
+const knownTests = new Set(excluded.amoLeadIds || []);
+const cashTests = new Set(excluded.kassaNumbers || []);
+const closed = lead => [142,143].includes(lead.status_id);
+const field = (l,id) => l.custom_fields_values?.find(f=>f.field_id===id)?.values?.[0]?.value;
+const guard = l => !l || !DIGEST_PIPELINES.includes(l.pipeline_id) || l.is_deleted || knownTests.has(l.id) ||
+  l._embedded?.tags?.some(t=>["ТЕСТ НЕ ОТПРАВЛЯТЬ","MB_MIGRATION_IN_PROGRESS"].includes(t.name?.trim().toUpperCase()));
+async function amo(route, params={}, method="GET", body) {
+  const u = new URL(base+route);
+  for (const [k,v] of Object.entries(params)) for (const one of Array.isArray(v)?v:[v]) u.searchParams.append(k,String(one));
+  for (let attempt=0;attempt<5;attempt++) {
+    await sleep(220);
+    const res = await fetch(u, { method, headers:{Authorization:"Bearer "+token, "Content-Type":"application/json"}, body:body?JSON.stringify(body):undefined,signal:AbortSignal.timeout(30000) });
+    if (method==="GET" && (res.status===429 || res.status>=500)) {await sleep(Math.max(1000*(attempt+1),Number(res.headers.get("retry-after")||0)*1000));continue;}
+    if (!res.ok) throw Error(method+" "+route.split("/").slice(0,2).join("/")+" HTTP "+res.status);
+    return res.status===204?{}:res.json();
+  }
+  throw Error("amo read incomplete");
+}
+async function pages(route,key,params={}) {
+  const result=[], seen=new Set(), limit=key==="events"?100:250;
+  for(let page=1;page<=600;page++) {
+    const data=await amo(route,{...params,limit,page});
+    const rows=data._embedded?.[key]||[];
+    for(const row of rows){if(seen.has(row.id))throw Error("duplicate pagination "+key);seen.add(row.id);result.push(row);}
+    if(!data._links?.next && rows.length<limit)return result;
+  }
+  throw Error("incomplete pagination "+key);
+}
+function append(map,id,item){if(!map.has(id))map.set(id,[]);map.get(id).push(item);}
+function ymd(ms){return new Date(ms+3*3600000).toISOString().slice(0,10);}
+async function members(route,key,ids,extra,groupSize=10) {
+  const result=new Map();
+  for(let i=0;i<ids.length;i+=groupSize){
+    const part=ids.slice(i,i+groupSize), allowed=new Set(part);
+    const filter=route==="/leads"?"filter[id]":"filter[entity_id]";
+    const params={...extra,[part.length===1?filter:filter+"[]"]:part.length===1?part[0]:part};
+    const rows=await pages(route,key,params);
+    for(const row of rows){const id=route==="/leads"?row.id:row.entity_id;if(!allowed.has(id))throw Error("ignored member filter "+key);append(result,id,row);}
+  }
+  return result;
+}
+const books = new Map(), catalog = new Map();
+const tasksByLead = new Map(), histories = new Map(), completed = new Map();
+const bindings = new Map(), cashTasks = new Map(), certs = new Map();
+
+const issues=[], actions=[], stages=[], tasks=[], scope={}, skipped={};
+function issue(id,stage,reason){issues.push({lead_id:id,stage,reason});}
+const types={new:3946566,qualify:3946570,promise:3946574,wants_visit:2,wants_order:3946594,hold:3946586,meeting_reminder:2,visit_followup:2,transfer:3946582,reserve:3946582,assembly:3946594,courier:3946594,shipped:3946594,pickup:3946594,not_purchased:3946578,rental:3946590,certificate:1,agreement_control:1,failure:3946602};
+const messages={new:"Ответить клиенту и зафиксировать потребность",qualify:"Обработать потребность и согласовать следующий шаг",promise:"Выполнить согласованное обещание",wants_visit:"Назначить точную дату встречи",wants_order:"Согласовать дату и адрес отправки",hold:"Напомнить об отложке и согласовать дату визита",meeting_reminder:"Проверить напоминание и подтвердить дату встречи",visit_followup:"Проверить результат встречи и согласовать следующий шаг",shipped:"Проверить исполнение уведомления об отправке",pickup:"Проверить получение заказа в пункте выдачи",not_purchased:"Обработать причину невыкупа и согласовать повторную отправку",rental:"Проверить возврат аренды",certificate:"Проверить остаток сертификата в последний день действия",agreement_control:"Проверить действующую договорённость с клиентом",failure:"Зафиксировать причину отказа и обратную связь"};
+const shopKinds={transfer:["movement","movement_accept"],reserve:["reserve"],assembly:["assemble_cdek"],courier:["call_courier"],promise:["promise_follow"]};
+const normalized = t => String(t||"").replace(/\[MB-(?:AUTO|SLA):[^\]]+\]/g,"").toLowerCase().replace(/ё/g,"е").replace(/[^а-яa-z0-9]+/g," ").trim();
+const signatures=new Map();
+function addSignature(kind, text){if(text)signatures.set(normalized(text),kind);}
+for(const [k,v] of Object.entries(messages))addSignature(k,v);
+const native = {
+  "new": [
+    "1. Ответить клиенту 2. Зафиксировать тип клиента и потребность 3. Поменять этап на Взято в работу"
+  ],
+  "qualify": [
+    "1. Уточнить потребность клиента.\n2. Согласовать следующий шаг: встречу или доставку.\n3. Перевести сделку на этап, соответствующий договорённости.",
+    "1. Обработать потребность 2. Согласовать встречу или доставку 3. Поменять этап на Встреча назначена"
+  ],
+  "promise": [
+    "1. Выполнить обещание в согласованный с клиентом срок.\n2. Зафиксировать результат и согласовать следующий шаг.\n3. Перевести сделку на соответствующий этап, если договорённость изменилась.",
+    "1. Выполнить обещание 2. Согласовать встречу или доставку 3. Поменять этап на Согласована встреча"
+  ],
+  "wants_visit": [
+    "1. Назначить примерную дату встречи 2. Поменять этап"
+  ],
+  "wants_order": [
+    "1. Согласовать дату и адрес отправки 2. Оформить накладную 3. Передать на сборку"
+  ],
+  "transfer": [
+    "Просрочено перемещение. Выяснить причину в кассе, согласовать срок поступления и проконтролировать исполнителя.",
+    "1. Переместить товар в магазин 2. Поменять этап на Товар в магазине"
+  ],
+  "reserve": [
+    "Товар поступил, но отложка не завершена. Проверить исполнение задачи консультантом в кассе.",
+    "1. Отложить товар 2. Поменять этап на Товар отложен"
+  ],
+  "hold": [
+    "1. Напомнить о сроках отложки 2. Согласовать дату визита 3. Перевести на этап Встреча назначена",
+    "1. Напоминанить клиенту о сроках отложки 2. Согласовать дату визита 3. Перевести на этап Встреча назначена"
+  ],
+  "visit_followup": [
+    "1. Выяснить, приехал ли клиент 2. Назначить дату встречи повторно, если не приехал",
+    "1. Выяснить: приехал ли клиент на встречу 2. Назначить дату встречи повторно, если не приехал"
+  ],
+  "rental": [
+    "1. Проверить возврат аренды 2. Связаться при задержке 3. Отметить подтверждённый возврат в кассе",
+    "1. Напомнить клиенту о возврате в день окнчения аренды (авт шаблон) 2. Отметить возврат аренды"
+  ],
+  "assembly": [
+    "Сборка просрочена. Проверить задачу консультанта в кассе и устранить причину задержки.",
+    "1. Собрать заказ 2. Поменять этап на Собран"
+  ],
+  "courier": [
+    "1. Вызвать курьера и согласовать передачу заказа в СДЭК.\n2. Закрыть задачу после вызова курьера.\n3. После фактической передачи консультант отмечает отправку в кассе. Если заказ ведётся только в amoCRM, перевести сделку на этап «Отправлен» после передачи.",
+    "1. Вызвать курьера 3. Поменять этап на Вызван курьер"
+  ],
+  "shipped": [
+    "1. Выяснить, почему заказ ещё не прибыл 2. Взять доставку на контроль",
+    "1. Выяснить: почему заказ еще не прибыл 2. Взять на контроль через задачу"
+  ],
+  "pickup": [
+    "1. Выяснить, почему клиент ещё не забрал заказ 2. Взять получение на контроль",
+    "1. Выяснить: почему клиент еще не забрал заказ 2. Взять на контроль через задачу"
+  ],
+  "not_purchased": [
+    "1. Выяснить причину невыкупа 2. Согласовать дальнейшие действия",
+    "1. Выяснить: почему клиент не выкупил 2. Согласовать новую доставку"
+  ],
+  "failure": [
+    "Выяснить причину отказа и зафиксировать обратную связь"
+  ]
+};
+for(const [k,variants] of Object.entries(native))for(const text of variants)addSignature(k,text);
+function kindOf(task){return signatures.get(normalized(task.text));}
+function lastEntry(lead,events) {
+  const history=events.filter(e=>e.type==="lead_status_changed").sort((a,b)=>a.created_at-b.created_at);
+  const recent=history.at(-1), created=events.find(e=>e.type==="lead_added" && e.created_at===lead.created_at);
+  if(!recent) return created?{at:lead.created_at*1000,id:created.id}:null;
+  const after=recent.value_after?.[0]?.lead_status;
+  if(after?.id!==lead.status_id||after?.pipeline_id!==lead.pipeline_id)return null;
+  let index=history.length-1, entry=recent;
+  for(;index>=0;index--){
+    const e=history[index], before=e.value_before?.[0]?.lead_status, to=e.value_after?.[0]?.lead_status;
+    if(index && history[index-1].created_at===e.created_at)return null;
+    if(!before||!to)return null;
+    if(before.pipeline_id===to.pipeline_id || !SLA_PIPELINES.includes(before.pipeline_id) || !SLA_PIPELINES.includes(to.pipeline_id) || catalog.get(before.pipeline_id+":"+before.id)!==catalog.get(to.pipeline_id+":"+to.id))return {at:e.created_at*1000,id:e.id};
+    const previous=history[index-1]?.value_after?.[0]?.lead_status;
+    if(previous && (previous.id!==before.id||previous.pipeline_id!==before.pipeline_id))return null;
+    entry=e;
+  }
+  return created && entry.created_at>=created.created_at?{at:created.created_at*1000,id:created.id}:null;
+}
+function chooseCert(lead,links) {
+  const number=String(field(lead,3135463)||"");
+  const matches=[...new Map([...certs.get("lead:"+lead.id)||[],...certs.get("number:"+number)||[],...links.flatMap(l=>certs.get("cash:"+l.number)||[])].map(c=>[c.number,c])).values()];
+  return matches.length===1?matches[0]:null;
+}
+async function loadCash(){
+  const rows=await sql`select number,amo_lead_id as id,stage,data->>'kind' as kind,data->>'isTest' as test, data->>'amoEditOutbox' as outbox from deals where amo_lead_id is not null`;
+  for(const row of rows)append(bindings,Number(row.id),row);
+  for(const row of await sql`select t.id,t.kind,t.status,t.deal_number as number,t.assignee_role,t.metadata->>'dueDate' as due_date,t.metadata->>'dueAt' as due_at,t.created_at,t.completed_at,d.amo_lead_id as lead,d.stage,d.data->>'isTest' as test from tasks t join deals d on d.number=t.deal_number where t.kind in ('reserve','movement','movement_accept','assemble_cdek','call_courier','promise_follow')`)append(cashTasks,Number(row.number),row);
+  for(const c of await sql`select c.number,c.valid_until,c.balance,c.status,c.buyer_deal_number,n.source_key from certificates c left join certificate_numbers n on c.number=n.number`){
+    if(c.source_key?.startsWith("amo:32417154:"))append(certs,"lead:"+c.source_key.split(":").at(-1),c);
+    append(certs,"number:"+c.number,c);if(c.buyer_deal_number)append(certs,"cash:"+c.buyer_deal_number,c);
+  }
+}
+function blockedBinding(lead){const b=bindings.get(lead.id)||[];return b.some(l=>l.test==="true" || cashTests.has(l.number))?"Тест кассы":b.length>1?"Несколько связей с кассой":b.some(l=>l.outbox)?"Касса сохраняет правки":null;}
+async function load(){
+  const pipelines=await pages("/leads/pipelines","pipelines");
+  for(const pid of DIGEST_PIPELINES){
+    const pipe=pipelines.find(x=>x.id===pid);if(!pipe)throw Error("missing pipeline "+pid);
+    const statuses=pipe._embedded.statuses.filter(s=>s.type!==1);
+    for(const s of statuses)catalog.set(pid+":"+s.id,s.name.replace("Счёт","Счет"));
+    const params={};statuses.filter(s=>![142,143].includes(s.id)).forEach((s,i)=>{params["filter[statuses]["+i+"][pipeline_id]"]=pid;params["filter[statuses]["+i+"][status_id]"]=s.id;});
+    const rows=await pages("/leads","leads",params);scope[pid]=rows.length;
+    for(const l of rows){if(l.pipeline_id!==pid||closed(l)||books.has(l.id))throw Error("invalid open scope");books.set(l.id,l);}
+  }
+  const all=await pages("/tasks","tasks",{"filter[is_completed]":0});
+  for(const t of all){if(t.entity_type==="leads"&&!t.is_completed)append(tasksByLead,t.entity_id,t);}
+  const outside=[...tasksByLead.keys()].filter(id=>!books.has(id));
+  for(const [id,rows] of await members("/leads","leads",outside,{},40))books.set(id,rows[0]);
+  for(const id of outside)if(!books.has(id))issue(id,"","Карточка открытой задачи недоступна");
+  const ids=[...books.values()].filter(l=>!guard(l)&&SLA_PIPELINES.includes(l.pipeline_id)&&(SLA_STAGES[catalog.get(l.pipeline_id+":"+l.status_id)]||l.status_id===143)).map(l=>l.id);
+  for(const [id,ev] of await members("/events","events",ids,{"filter[entity]":"lead","filter[type]":"lead_status_changed"}))histories.set(id,ev);
+  const without=ids.filter(id=>!histories.has(id)||histories.get(id).some(e=>e.value_before?.[0]?.lead_status?.pipeline_id!==e.value_after?.[0]?.lead_status?.pipeline_id));
+  for(const [id,ev] of await members("/events","events",without,{"filter[entity]":"lead","filter[type]":"lead_added"}))histories.set(id,[...histories.get(id)||[],...ev]);
+  for(const [id,ts] of await members("/tasks","tasks",ids,{"filter[entity_type]":"leads","filter[is_completed]":1},20))completed.set(id,ts);
+  await loadCash();
+}
+function calculate(lead) {
+  const stage=catalog.get(lead.pipeline_id+":"+lead.status_id)||"";
+  if(guard(lead))return;
+  const links=bindings.get(lead.id)||[], block=blockedBinding(lead);
+  if(block==="Тест кассы")return;
+  const open=tasksByLead.get(lead.id)||[], done=completed.get(lead.id)||[];
+  for(const t of open)tasks.push({id:t.id,lead_id:lead.id,pipeline_id:lead.pipeline_id,stage,owner:t.responsible_user_id,due:t.complete_till*1000,source:"amo",closed:closed(lead)});
+  if(block){issue(lead.id,stage,block);return;}
+  if(closed(lead)&&!(lead.status_id===143 && open.length))return;
+  const entry=lastEntry(lead,histories.get(lead.id)||[]);
+  const policy=stageSla(lead,stage,entry?.at);
+  const cert=policy.key==="certificate"?chooseCert(lead,links):null;
+  if(cert && !slaDate(lead,3169911) && /^\d{4}-\d{2}-\d{2}$/.test(cert.valid_until)){
+    const ms=Date.parse(cert.valid_until+"T00:00:00+03:00");
+    if(Number.isFinite(ms)&&entry)Object.assign(policy,stageSla(lead,stage,entry.at,{verifiedDate:ms}));
+  }
+  if(cert?.status==="used" || cert?.status==="cancelled" || (cert && Number(cert.balance)===0)){
+    issue(lead.id,stage,"Сверить этап с погашением или отменой сертификата");return;
+  }
+  if(!closed(lead)&&policy.due)stages.push({lead_id:lead.id,pipeline_id:lead.pipeline_id,stage,owner:lead.responsible_user_id,entry:entry?.at||null,due:policy.due});
+  for(const name of policy.missing)issue(lead.id,stage,name);
+  if(!entry)return;
+  if(lead.status_id===143 && SLA_PIPELINES.includes(lead.pipeline_id))policy.tasks=[{kind:"failure",due:entry.at+day,start:entry.at}];
+  for(const a of policy.tasks){
+    if(a.start>now)continue;
+    const k=a.kind;
+    if(k==="certificate" && !cert){issue(lead.id,stage,"Подтвердить остаток и статус сертификата");continue;}
+    const link=links[0];
+    const cash=link?(cashTasks.get(link.number)||[]):[];
+    if(link && link.stage!==stage){issue(lead.id,stage,"Этап кассы отличается");continue;}
+    if(link && shopKinds[k]) {
+      const match=cash.filter(t=>shopKinds[k].includes(t.kind) && t.status!=="cancelled" && (t.status==="pending" || new Date(t.completed_at).getTime()>=entry.at));
+      for(const t of match.filter(t=>t.status==="pending")){
+        const expected=ymd(a.due);
+        if(t.due_date && t.due_date!==expected && !t.due_at){issue(lead.id,stage,"Проверить установленный срок кассовой задачи");continue;}
+        if(!t.due_at || Date.parse(t.due_at)!==a.due)actions.push({op:"cash",kind:k,lead:lead.id,number:link.number,stage,id:t.id,old:t.due_date,oldAt:t.due_at,due:a.due,owner:t.assignee_role,entry:entry.id});
+      }
+      if(!match.length)issue(lead.id,stage,"Проверить исполнение задачи в кассе");
+      continue;
+    }
+    const group=[...open,...done].filter(t=>t.created_at*1000>=entry.at && t.task_type_id===types[k]);
+    const key=hash([lead.id,entry.id,k].join(":"));
+    const marker="[MB-SLA:"+key+"]";
+    const own=group.filter(t=>t.text?.includes(marker));
+    const native=group.filter(t=>kindOf(t)===k);
+    const matching=own.length?own:native;
+    if(matching.some(t=>t.is_completed))continue;
+    if(matching.length>1){issue(lead.id,stage,"Несколько задач для одного действия");continue;}
+    const t=matching[0];
+    const common={kind:k,stage,lead:lead.id,pipeline:lead.pipeline_id,status:lead.status_id,owner:lead.responsible_user_id,due:a.due,entry:entry.id,key,marker,version:lead.updated_at};
+    if(t){
+      if(t.complete_till===Math.floor(a.due/1000))continue;
+      if(t.text?.includes("[MB-AUTO:")){issue(lead.id,stage,"Срок обслуживает серверный исполнитель");continue;}
+      if((!own.length && t.created_by!==0) || (t.updated_by && t.updated_at!==t.created_at)){issue(lead.id,stage,"Сохранена ручная правка задачи");continue;}
+      actions.push({...common,op:"update",id:t.id,old:t.complete_till,actor:t.responsible_user_id,stamp:t.updated_at,textHash:hash(t.text)});
+    }else{
+      if(k==="failure")continue;
+      if(["transfer","reserve","assembly","courier"].includes(k)){issue(lead.id,stage,"Требуется подтверждение исполнителя магазина");continue;}
+      if(group.some(t=>!kindOf(t)) || open.some(t=>!kindOf(t) && !t.text?.includes("[MB-SLA:"))){issue(lead.id,stage,"Проверить ручную задачу перед постановкой");continue;}
+      if(["shipped","meeting_reminder","pickup","rental"].includes(k)){issue(lead.id,stage,"Сверить исполнение календарного действия");continue;}
+      if(k==="promise" && !slaDate(lead,3815335)){issue(lead.id,stage,"Требуется согласованный срок обещания");continue;}
+      if(k==="hold" && !slaDate(lead,3810739))continue;
+      if(now-entry.at<90000)continue;
+      actions.push({...common,op:"create"});
+    }
+  }
+}
+
+async function run(){
+  const lock=await sql.reserve();
+  try{
+    const [row]=await lock`select pg_try_advisory_lock(193817424) as acquired`;
+    if(!row.acquired)throw Error("SLA scan in progress");
+    await load();
+    for(const lead of books.values())calculate(lead);
+    const snapshot={at:now,scope,stages,tasks,issues};
+    const counts=Object.groupBy?Object.groupBy(actions,a=>a.op):null;
+    const countBy = (items,key)=>items.reduce((acc,row)=>{const k=row[key];acc[k]=(acc[k]||0)+1;return acc;},{});
+    console.log(JSON.stringify({at:new Date(now),scope,stages:stages.filter(s=>s.due<now).length,overdueTasks:tasks.filter(t=>t.due<now).length,issues:countBy(issues,"reason"),actions:countBy(actions,"op"),kinds:countBy(actions,"kind")}));
+    const audit={at:now,scope,stages,tasks,issues,actions};
+    if(args.has("--record")||apply)write("stage-sla-audit-"+now+".json",audit);
+    if(save){write("stage-sla-current.json",snapshot);write("stage-sla-day-"+ymd(now)+".json",snapshot);}
+    if(apply)await applyChanges(actions.slice(0,batch));
+  }finally{await lock`select pg_advisory_unlock(193817424)`;lock.release();}
+}
+try{await run();}catch(e){console.error("stage-sla:",String(e.message).slice(0,200));process.exitCode=1;}finally{await sql.end();}
+
