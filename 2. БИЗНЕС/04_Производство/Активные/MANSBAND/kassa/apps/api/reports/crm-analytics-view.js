@@ -43,6 +43,11 @@ let actions = new Map();
 let dialogActions = new Map();
 let serial = 0;
 const qualityManagers = [[14292162, "Нина"], [14077886, "Ангелина"]];
+const qualityOptions = [...qualityManagers, ["all", "Общее"]];
+function qualityScope(from) {
+  const ids = new Set(state.manager === "all" ? qualityManagers.map(([id]) => id) : [state.manager]);
+  return { ids, from };
+}
 const state = { manager: qualityManagers[0][0], kind: "week", date: meta.week.from + 3600000, range: null, dateDraft: null, mode: "results", source: "*", touch: "*", lane: "off", explain: false, outcomes: new Set(["success", "fail", "open"]), reasons: new Set(), reasonMode: "include", filterMenu: null, reasonQuery: "", reasonFocus: false, reasonCaret: 0 };
 function reg(fn, dialog = false) { const key = String(++serial); (dialog ? dialogActions : actions).set(key, fn); return `data-act="${key}"`; }
 function nav(next, notifyParent = true) {
@@ -125,7 +130,8 @@ function replyListMeta(row, cutoff) {
 }
 const closeLabel = { reply: "ответ", no_reply: "не требует ответа", closed: "беседа закрыта" };
 function replyRows(deal, cutoff = 60) {
-  const manager = page === "quality" ? { id: state.manager, from: bounds().from, ownsDeal: deal.ownerId === state.manager } : null;
+  const scope = page === "quality" ? qualityScope(bounds().from) : null;
+  const manager = scope && { ...scope, ownsDeal: scope.ids.has(deal.ownerId) };
   const stat = wazzupReplies(deal.messages, tz, manager);
   if (!stat.series.length && !stat.pending) return "";
   const rows = stat.series.map((item) => {
@@ -170,7 +176,7 @@ function detail(deal, back, replyCutoff) {
   if (deal.kassaNumber) props.push(["Заявка кассы", String(deal.kassaNumber)]);
   const history = (deal.history ?? []).map((event) => `<li>${esc(event.stage)}<small>${stamp(event.at)}</small></li>`).join("");
   const tasks = (deal.tasks ?? []).map((task) => `<div class="dlgrow"><span class="taskname">${esc(task.name)}</span><strong>Срок ${stamp(task.due)}<br><small class="tiny">${task.done ? "Обновлена " + stamp(task.done) : "Ещё открыта"}</small></strong></div>`).join("");
-  const audit = replyAudit([deal], tz, page === "quality" ? { id: state.manager, from: bounds().from } : null);
+  const audit = replyAudit([deal], tz, page === "quality" ? qualityScope(bounds().from) : null);
   const backButton = typeof back === "function" ? `<p class="actions"><button class="back" ${reg(() => back(), true)}>К списку</button></p>` : "";
   show("Заявка " + deal.id, deal.result ?? "В работе", backButton + `<p><a class="link" href="https://mansband.amocrm.ru/leads/detail/${deal.id}" target="_blank" rel="noreferrer">Открыть в amoCRM</a>${deal.kassaNumber ? ` · <a class="link" href="https://mansband-kassa.ru/#board/all/all/${deal.kassaNumber}" target="_blank" rel="noreferrer">Заявка кассы ${deal.kassaNumber}</a>` : ""}</p>` + props.map(([key, value]) => `<div class="dlgrow"><span>${esc(key)}</span><strong>${esc(value)}</strong></div>`).join("") + replyRows(deal, replyCutoff ?? audit.cutoff) + `<h3 class="sectiontitle">История этапов</h3>${history ? `<ol class="timeline">${history}</ol>` : empty(deal.historyComplete ? "Смен этапа нет." : "История этапа неполная.")}` + (tasks ? `<h3>Задачи</h3>${tasks}` : ""), 0, typeof back === "function" ? back : null);
 }
@@ -382,7 +388,7 @@ function placeFilterMenu() {
   if (up) { menu.style.top = "auto"; menu.style.bottom = `${window.innerHeight - rect.top + gap}px`; }
   else { menu.style.bottom = "auto"; menu.style.top = `${rect.bottom + gap}px`; }
 }
-function outcomeBar(rows, mode, period, leading = "") {
+function outcomeBar(rows, mode, period, leading = "", trailing = "") {
   const names = failReasonNames(rows, mode, period);
   for (const name of state.reasons) {
     if (!names.some(([option]) => option === name)) names.push([name, 0]);
@@ -410,16 +416,17 @@ function outcomeBar(rows, mode, period, leading = "") {
     render();
     document.querySelector("#options-reasons .reason-item")?.focus();
   })}>Сбросить</button>` : "";
-  return `<div class="filterbar">${leading}<fieldset class="checks"><span class="checks-kicker">Исход</span>${checks}</fieldset>${filterDropdown("reasons", "Причина провала", summary, picked.length === 0, items + empty, modeSwitch + search, reset)}</div>`;
+  return `<div class="filterbar">${leading}<fieldset class="checks"><span class="checks-kicker">Исход</span>${checks}</fieldset>${filterDropdown("reasons", "Причина провала", summary, picked.length === 0, items + empty, modeSwitch + search, reset)}${trailing}</div>`;
 }
-function crmSelection() {
+function crmSelection(consultantControl = "") {
   const mode = modeOf();
   const period = bounds();
   const rows = cohort(deals, mode, period, { touch: state.touch });
+  const source = consultantControl ? "*" : state.source;
   const sources = [...new Set(rows.map(deal => deal.source))];
-  if (state.source !== "*" && !sources.includes(state.source)) sources.push(state.source);
+  if (source !== "*" && !sources.includes(source)) sources.push(source);
   sources.sort((a, b) => a.localeCompare(b, "ru"));
-  const narrowed = mode === "sources" && state.source !== "*" ? rows.filter(deal => deal.source === state.source) : rows;
+  const narrowed = mode === "sources" && source !== "*" ? rows.filter(deal => deal.source === source) : rows;
   let openRows = [];
   if (mode === "results" && state.outcomes.has("open")) {
     const at = period.cut - 1;
@@ -428,7 +435,7 @@ function crmSelection() {
   }
   const candidates = restrictDeals(narrowed, openRows, mode, period, { outcomes: state.outcomes });
   const picked = restrictDeals(candidates, [], mode, period, { outcomes: state.outcomes, reasons: state.reasons, reasonMode: state.reasonMode });
-  const filters = outcomeBar(candidates, mode, period, generalFilters(sources));
+  const filters = outcomeBar(candidates, mode, period, generalFilters(consultantControl ? null : sources), consultantControl);
   return { mode, period, picked, filters };
 }
 function metric(name, value, sub, fn, tone = "") { return `<button class="metric" ${reg(fn)}><span>${name}</span><strong class="${tone}">${value}</strong><small>${sub}</small></button>`; }
@@ -470,7 +477,7 @@ function openSourceTableDialog(records, period) {
   show("Результаты по источникам", "", breakdownTableHtml(records, period));
 }
 function generalFilters(sources) {
-  return `${segment("mode", [["results", "Результаты"], ["created", "Источники"]])}${selectFilter("touch", "Касание", [["*", "Все заявки"], ["yes", "С касанием"], ["no", "Без касания"]])}${state.mode === "created" ? selectFilter("source", "Источник", [["*", "Все источники"], ...sources.map((source) => [source, source])]) : ""}`;
+  return `${segment("mode", [["results", "Результаты"], ["created", "Источники"]])}${selectFilter("touch", "Касание", [["*", "Все заявки"], ["yes", "С касанием"], ["no", "Без касания"]])}${state.mode === "created" && sources ? selectFilter("source", "Источник", [["*", "Все источники"], ...sources.map((source) => [source, source])]) : ""}`;
 }
 function generalReport() {
   if (!ready()) return uncovered();
@@ -498,20 +505,19 @@ function generalReport() {
   return html;
 }
 function qualityReport() {
-  const managerControl = `<div class="filterbar" role="group" aria-label="Менеджер"><span class="checks-kicker">Менеджер</span>${segment("manager", qualityManagers)}</div>`;
-  if (!ready()) return managerControl + uncovered();
-  const { period, picked, filters } = crmSelection();
-  const controls = filters + managerControl;
-  if (!state.outcomes.size) return controls + empty("Отметьте хотя бы один исход.");
-  if (!meta.qualityAuthors) return controls + empty("Сведения об авторах ответов ещё не загружены.");
-  const manager = { id: state.manager, from: period.from };
+  const consultantControl = `<div class="consultant-filter" role="group" aria-label="Консультант"><span class="checks-kicker">Консультант</span>${segment("manager", qualityOptions)}</div>`;
+  if (!ready()) return `<div class="filterbar">${consultantControl}</div>` + uncovered();
+  const { period, picked, filters } = crmSelection(consultantControl);
+  if (!state.outcomes.size) return filters + empty("Отметьте хотя бы один исход.");
+  if (!meta.qualityAuthors) return filters + empty("Сведения об авторах ответов ещё не загружены.");
+  const manager = qualityScope(period.from);
   const group = picked.map(deal => ({
     ...deal,
-    tasks: deal.tasks.filter(task => task.responsibleId === manager.id),
+    tasks: deal.tasks.filter(task => manager.ids.has(task.responsibleId)),
     messages: deal.messages?.filter(message => message.at < period.cut) ?? null,
   }));
   const tasks = overdueTasks(group, tz);
-  const stages = overdueStages(group.filter(deal => deal.ownerId === manager.id), builtAt);
+  const stages = overdueStages(group.filter(deal => manager.ids.has(deal.ownerId)), builtAt);
   const replies = responseSummary(group, tz, manager);
   const audit = replyAudit(group, tz, manager);
   const tasksReady = meta.tasksAvailable !== false && group.every(deal => deal.tasksComplete !== false);
@@ -534,7 +540,7 @@ function qualityReport() {
   const quiet = [];
   if (stages.missing.length) quiet.push(`без сохранённого срока ${fmt(stages.missing.length)}`);
   if (chatReady && replies.pending) quiet.push(`серий без ответа ${fmt(replies.pending)}`);
-  return `${controls}<p class="note">Серия входящих считается одним ответом того, кто ответил первым. Учитываются ответы за период с указанным автором. Задачи — по исполнителю, этапы и ожидание ответа — по ответственному за сделку.</p><div class="metrics">${cards.join("")}</div><div class="double">${groupPanel("Просрочки по задачам", byName, tasks.length, "taskname")}${groupPanel("Просрочки по этапам", byStage, stages.overdue.length)}</div>${quiet.length ? `<p class="note aside">${quiet.join(", ")}</p>` : ""}`;
+  return `${filters}<div class="metrics">${cards.join("")}</div><div class="double">${groupPanel("Просрочки по задачам", byName, tasks.length, "taskname")}${groupPanel("Просрочки по этапам", byStage, stages.overdue.length)}</div>${quiet.length ? `<p class="note aside">${quiet.join(", ")}</p>` : ""}`;
 }
 function dealCount(rows) {
   const n = new Set(rows.map(deal => deal.id)).size;

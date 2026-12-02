@@ -692,6 +692,10 @@ export function workingMinutes(fromMs, toMs, timeZone = "Europe/Moscow") {
   return total;
 }
 
+function matchesManager(manager, id) {
+  return manager.ids ? manager.ids.has(id) : manager.id === id;
+}
+
 /** Минуты до ответа Wazzup внутри рабочего окна. Повторные входящие в той же серии таймер не сбрасывают. Исходящее без вопроса не считается. Отметка «не требует ответа» и закрытие беседы заканчивают серию в этот момент. */
 export function wazzupReplies(messages, timeZone = "Europe/Moscow", manager = null) {
   const usable = [...(messages ?? [])].filter((item) => item && (item.dir === "in" || item.dir === "out" || item.dir === "dismiss") && Number.isFinite(item.at));
@@ -723,7 +727,7 @@ export function wazzupReplies(messages, timeZone = "Europe/Moscow", manager = nu
       } else if (open != null) {
         const close = message.dir === "out" ? "reply" : (message.reason === "closed" ? "closed" : "no_reply");
         // Close the incoming series even when someone else answered it.
-        if (!manager || (close === "reply" && authors.get(message.at) === manager.id && message.at >= manager.from)) {
+        if (!manager || (close === "reply" && matchesManager(manager, authors.get(message.at)) && message.at >= manager.from)) {
           series.push({ from: open, to: message.at, minutes: workingMinutes(open, message.at, timeZone), close });
         }
         open = null;
@@ -742,7 +746,7 @@ export function responseSummary(deals, timeZone = "Europe/Moscow", manager = nul
   let pending = 0;
   for (const deal of deals) {
     if (!Array.isArray(deal.messages)) continue;
-    const stat = wazzupReplies(deal.messages, timeZone, manager && { ...manager, ownsDeal: deal.ownerId === manager.id });
+    const stat = wazzupReplies(deal.messages, timeZone, manager && { ...manager, ownsDeal: matchesManager(manager, deal.ownerId) });
     pending += stat.pending;
     if (!stat.minutes.length) continue;
     minutes.push(...stat.minutes);
@@ -769,7 +773,7 @@ export function replyAudit(deals, timeZone = "Europe/Moscow", manager = null) {
   const rows = [];
   for (const deal of deals) {
     if (!Array.isArray(deal.messages)) continue;
-    const stat = wazzupReplies(deal.messages, timeZone, manager && { ...manager, ownsDeal: deal.ownerId === manager.id });
+    const stat = wazzupReplies(deal.messages, timeZone, manager && { ...manager, ownsDeal: matchesManager(manager, deal.ownerId) });
     if (!stat.series.length && !stat.pending) continue;
     const minutes = stat.series.map((item) => item.minutes);
     const max = minutes.length ? Math.max(...minutes) : null;
