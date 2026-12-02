@@ -449,7 +449,7 @@ def test_configured_channel_block_stops_before_post(db,monkeypatch):
 
 @pytest.mark.parametrize('callback', [False, True])
 def test_dispatch_switches_channel_once_then_sends_photo_on_confirmed_route(db,monkeypatch,callback):
-    stamp = datetime(2026,12,2,11,tzinfo=m.MSK)
+    stamp = datetime(2026,12,2,8,tzinfo=timezone.utc)
     monkeypatch.setattr(m,'now',lambda:stamp)
     monkeypatch.setattr(m,'duty',lambda _:1)
     j=job(db)
@@ -477,6 +477,7 @@ def test_dispatch_switches_channel_once_then_sends_photo_on_confirmed_route(db,m
     first=db.scalars(select(m.Part).where(m.Part.position==0)).one()
     assert (first.state,first.reason,first.message_id)==('absent','BAD_CONTACT','1' if callback else '')
     assert c.wz.posts==[('one','text'),('two','text')] and j.lead_id==123
+    db.scalars(select(m.Part).where(m.Part.position==1)).one().at=stamp
     db.add(ReminderEvent(key='ok',message_id='2',status='sent'))
     db.commit()
     m.reconcile(db)

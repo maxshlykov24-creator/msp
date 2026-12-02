@@ -375,6 +375,14 @@ def send_part(db,j,c,position,kind,asset):
     # remains eligible. A failed CRM read also prevents the provider request.
     lead=c.get(f'/api/v4/leads/{j.lead_id}')
     if migration_blocked(lead):return 'migration_guard'
+    if kind == 'text' and position > 0:
+        db.refresh(j)
+        if j.replied_at or db.get(Control,'unsubscribe-'+j.person):
+            j.state, j.reason = 'reply_handoff', ''
+            db.commit()
+            return 'halt'
+        if j.state!='prepared' or account_halt(db):
+            return 'halt'
     p=Part(recipient_id=j.id,position=position,kind=kind,state='inflight',crm_id=f'{CAMPAIGN}-{j.id}-{position}-{kind}')
     db.add(p);j.state='inflight';db.commit()
     payload={'channelId':route['channelId'],'chatType':route['transport'],**route['recipient'],'clearUnanswered':False,'crmMessageId':p.crm_id}

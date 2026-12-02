@@ -36,7 +36,7 @@ services:
     command: uvicorn app.main:app --host 0.0.0.0 --port 8080
 
   reminders:
-    image: talkme-amojo-bridge-reminders:campaign-status-20261202
+    image: talkme-amojo-bridge-reminders:campaign-fallback-status-20261202
     extra_hosts:
       - "api.telegram.org:149.154.167.220"
     build: .
@@ -55,7 +55,7 @@ services:
 
   campaign:
     build: .
-    image: talkme-amojo-bridge-reminders:campaign-queue-20261202
+    image: talkme-amojo-bridge-reminders:campaign-fallback-queue-20261202
     restart: unless-stopped
     env_file:
       - .env
