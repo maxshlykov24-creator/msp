@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {
   DICTIONARY, QUALITY_SOURCES, SALES, OFFLINE, ONLINE, TEST_TAG, acceptance,
-  catalogProblems, chain, checkboxDisagreements, cohort, digestOverdue,
+  catalogProblems, chain, checkboxDisagreements, cohort, dailyQueueHistory, digestOverdue,
   dealOutcome, funnel, general, isKassaWeekSuccess, kassaCases, kassaNumberFromLink, kassaStatus, liveStageNames, logisticsFunnel, medianHours, normalizeLead, outcomeAt, overdueStages, reopenGate, replyAudit, responseSummary, restrictDeals, slowReplyCutoff, wazzupReplies,
   overdueTasks, periodBounds, periodCovered, qualOutsideTarget, queueArchiveStart, queueAt, queueHistory, stageAt, zonedParts, zonedTimeToUtc,
 } from "../reports/crm-analytics-calc.mjs";
@@ -379,6 +379,19 @@ assert.equal(points.length, 14);
 assert.equal(points[0].at >= archive, true);
 assert.equal(points[0].ids.includes(40) && points[0].ids.includes(41), true);
 assert.equal(points.filter((point) => point.at > archive + 3 * 86400_000).every((point) => point.ids.includes(40) && !point.ids.includes(41)), true);
+const asOf = monday + 86400_000 + 7 * 3600_000;
+const openedDuringDay = deal({ id: 401, created: asOf - 1000 }, { historyComplete: false });
+const stagesAtCut = [deal({ id: 400, created: monday - 1000 }, {
+  historyComplete: true, stage: "Новая заявка", history: [{ stage: "Новая заявка", at: monday - 1000, pipelineId: SALES }],
+}), openedDuringDay];
+assert.deepEqual(dailyQueueHistory(stagesAtCut, { from: monday, cut: asOf }, TZ, asOf), [
+  { at: monday + 86400_000 - 1, ids: [400], uncertain: 0 },
+  { at: asOf, ids: [400, 401], partial: true },
+]);
+assert.equal(dailyQueueHistory([], { from: monday, cut: monday + 32 * 86400_000 }, TZ).length, 32);
+assert.deepEqual(dailyQueueHistory([], { from: monday, cut: monday + 86400_000 }, TZ, monday + 86400_000), [
+  { at: monday + 86400_000 - 1, ids: [], uncertain: 0 },
+]);
 const gate = acceptance({ fieldProblems: [], eventsAvailable: true, tasksAvailable: true, timezoneConfirmed: true, weekStartConfirmed: false, reopenVerified: true, partial: false, discrepancies: 0, checkboxCount: 0, kassa: "checked" });
 assert.equal(gate.accepted, false);
 const clearWeek = { fieldProblems: [], eventsAvailable: true, tasksAvailable: true, timezoneConfirmed: true, weekStartConfirmed: true, reopenVerified: true, partial: false, discrepancies: 0, checkboxCount: 0, kassa: "checked" };

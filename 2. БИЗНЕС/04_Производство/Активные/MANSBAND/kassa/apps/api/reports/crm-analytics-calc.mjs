@@ -630,28 +630,23 @@ export function historicalQueueAt(deals, at) {
   return { rows, uncertain };
 }
 
-export function monthlyQueueHistory(deals, bounds, timeZone) {
+export function dailyQueueHistory(deals, bounds, timeZone, snapshotAt = null) {
   const start = zonedParts(bounds.from, timeZone);
   const points = [];
-  for (let offset = 1; offset <= 12; offset += 1) {
-    const month = new Date(Date.UTC(start.y, start.m - 1 + offset, 1));
-    const at = zonedTimeToUtc(month.getUTCFullYear(), month.getUTCMonth() + 1, 1, 0, 0, 0, timeZone) - 1;
-    if (at >= bounds.cut) break;
-    const { rows, uncertain } = historicalQueueAt(deals, at);
-    points.push({ at, ids: rows.map(deal => deal.id), uncertain });
-  }
-  return points;
-}
-
-export function dailyQueueHistory(deals, bounds, timeZone) {
-  const start = zonedParts(bounds.from, timeZone);
-  const points = [];
-  for (let offset = 1; offset <= 31; offset += 1) {
+  let dayStart = bounds.from;
+  for (let offset = 1; dayStart < bounds.cut; offset += 1) {
     const day = addDays(start.y, start.m, start.d, offset);
-    const at = zonedTimeToUtc(day.y, day.m, day.d, 0, 0, 0, timeZone) - 1;
-    if (at >= bounds.cut) break;
+    const next = zonedTimeToUtc(day.y, day.m, day.d, 0, 0, 0, timeZone);
+    const at = next - 1;
+    if (at >= bounds.cut) {
+      if (snapshotAt === bounds.cut) {
+        points.push({ at: snapshotAt, ids: queueAt(deals, snapshotAt).map(deal => deal.id), partial: true });
+      }
+      break;
+    }
     const { rows, uncertain } = historicalQueueAt(deals, at);
     points.push({ at, ids: rows.map(deal => deal.id), uncertain });
+    dayStart = next;
   }
   return points;
 }
