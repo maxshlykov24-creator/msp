@@ -19,17 +19,32 @@ export function readStageSla(date?: string) {
 }
 
 let running = false;
+let lastScan = 0;
+let lastMorning = "";
+
 export function refreshStageSla() {
+  const now = new Date();
+  const day = now.toISOString().slice(0,10);
+  // 07:00 UTC is 10:00 in Moscow. Read the cards ahead of the boundary, then
+  // recheck each obligation at its actual activation time in the reconciler.
+  const morning = Date.parse(day+"T07:00:00Z");
+  const untilMorning = morning-now.getTime();
+  const prepareMorning = untilMorning>0 && untilMorning<=60000 && lastMorning!==day;
   if (running || !existsSync(path.join(analyticsDir(),"stage-sla-enabled"))) return;
-  running = true;
-  const script = path.resolve("scripts/stage-sla-sync.mjs");
-  const opts = {timeout:8*60000, maxBuffer:512000};
-  execFile(process.execPath,[script,"--apply"],opts,(error)=>{
-    if (error) {running=false; console.warn("Не удалось обновить задачи по срокам CRM"); return;}
-    execFile(process.execPath,[script,"--publish"],opts,(readError)=>{
-      if(readError) console.warn("Не удалось подтвердить срез сроков CRM");
+  if (!prepareMorning && (now.getTime()-lastScan<180000 || untilMorning>60000 && untilMorning<180000)) return;
+  if (prepareMorning) lastMorning=day;
+  lastScan=now.getTime();
+  running=true;
+  const script=path.resolve("scripts/stage-sla-sync.mjs");
+  const args=[script,"--apply","--publish"];
+  if(prepareMorning)args.push("--morning");
+  const options={timeout:8*60000,maxBuffer:512000};
+  execFile(process.execPath,args,options,(error,output)=>{
+    if(error){running=false;console.warn("Не удалось обновить задачи по срокам CRM");return;}
+    if(output.includes("SLA_SNAPSHOT_PUBLISHED")){running=false;return;}
+    execFile(process.execPath,[script,"--publish"],options,readError=>{
+      if(readError)console.warn("Не удалось подтвердить срез сроков CRM");
       running=false;
     });
   });
 }
-

@@ -596,9 +596,24 @@ function operationalSla(period) {
   const title = day ? "Открытые обязательства по последнему срезу дня" : "Сейчас просрочено";
   if(!currentSla) return panel(title,day || "", '<p class="note">'+(currentSla === undefined ? "Загрузка среза…" : "Подтверждённый срез за эту дату отсутствует.")+'</p>');
   const s = currentSla;
-  const included = r => state.manager === "all" || Number(r.owner) === Number(state.manager);
+  const included = r => {
+    if(state.manager !== "all" && Number(r.owner)!==Number(state.manager))return false;
+    const card=s.cards?.[r.lead_id];
+    const outcome=card?.outcome ?? (r.stage==="Провал"?"fail":r.stage==="Успех"?"success":"open");
+    if(!state.outcomes.has(outcome))return false;
+    if(!state.reasons.size)return true;
+    const matches=state.reasons.has(card?.reason ?? "Причина не указана");
+    return state.reasonMode==="exclude"?!matches:matches;
+  };
   const late = rows => rows.filter(r => included(r) && Math.floor(r.due/1000) < Math.floor(s.at/1000));
-  const categories = [["Этапы",late(s.stages)],["Задачи",late(s.tasks)],["Требуют уточнения",s.issues.filter(included)]];
+  const disputed=new Map();
+  for(const item of s.issues.filter(included)){
+    const key=item.lead_id || item.number || item.reason;
+    const existing=disputed.get(key);
+    if(existing)existing.reason+=" · "+item.reason;
+    else disputed.set(key,{...item});
+  }
+  const categories = [["Этапы",late(s.stages)],["Задачи",late(s.tasks)],["Карточки на уточнение",[...disputed.values()]]];
   function rowsView(name,rows) {
     const sorted = [...rows].sort((a,b) => (a.due??0)-(b.due??0) || Number(a.lead_id)-Number(b.lead_id));
     const details = sorted.map(r => {
@@ -608,11 +623,11 @@ function operationalSla(period) {
     }).join("");
     show(name,stamp(s.at),details || empty("По выбранному ответственному записей нет."));
   }
-  return panel(title,stamp(s.at)+(s.stale?" · обновление задержано":""),'<div class="metrics">'+categories.map(([name,rows])=>metric(name,fmt(rows.length),"",()=>rowsView(name,rows))).join("")+"</div>");
+  return panel(title,stamp(s.at)+" · 7 воронок"+(state.manager==="all"?" · все ответственные":"")+(s.stale?" · обновление задержано":""),'<div class="metrics">'+categories.map(([name,rows])=>metric(name,fmt(rows.length),"",()=>rowsView(name,rows))).join("")+"</div>");
 }
 function qualityReport() {
   const consultantControl = selectFilter("manager", "Консультант", qualityOptions);
-  if (!ready()) return `<div class="filterbar">${consultantControl}</div>` + uncovered();
+  if (!ready()) return `<div class="filterbar">${consultantControl}</div>` + operationalSla(bounds()) + uncovered();
   const { period, picked, filters } = crmSelection(consultantControl);
   if (!state.outcomes.size) return filters + empty("Отметьте хотя бы один исход.");
   if (!meta.qualityAuthors) return filters + operationalSla(period) + empty("Сведения об авторах ответов ещё не загружены.");

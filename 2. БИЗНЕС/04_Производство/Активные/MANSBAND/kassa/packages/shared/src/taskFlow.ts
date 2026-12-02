@@ -57,11 +57,14 @@ export function isTaskOverdue(task: {kind:string; status:string; metadata?:Recor
 
 export function newAgreementError(deal: Pick<Deal, "stage" | "kind" | "paid" | "actualUntil" | "reservedUntil" | "deferredUntil">, prior?: Pick<Deal, "stage" | "actualUntil" | "reservedUntil" | "deferredUntil">): string | null {
   const promise = deal.stage === "Дано обещание";
-  if (!promise && (deal.stage !== "Товар отложен" || !isPaidHold(deal.paid ?? 0))) return null;
+  if (!promise && deal.stage !== "Товар отложен") return null;
   const until = promise ? deal.actualUntil : deal.reservedUntil || deal.deferredUntil;
   const saved = promise ? prior?.actualUntil : prior?.reservedUntil || prior?.deferredUntil;
   if (!until || (prior?.stage === deal.stage && until === saved)) return null;
-  return until.slice(0, 10) > defaultPromiseUntil() ? "Срок новой договорённости — до семи дней" : null;
+  const paid = promise || isPaidHold(deal.paid ?? 0);
+  const limit = paid ? defaultPromiseUntil() : defaultHoldUntil(0);
+  if (until.slice(0, 10) <= limit) return null;
+  return paid ? "Срок новой договорённости — до семи дней" : "Бесплатная отложка действует до конца следующего дня";
 }
 
 export function holdPaymentError(paid: number): string | null {
