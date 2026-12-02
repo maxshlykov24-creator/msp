@@ -467,3 +467,5 @@ assert.equal(leadAt("Сертификат оплачен",entered,3169911,atMsk(
 const openTask = {tasks:[{id:1,createdAt:entered,done:null,due:atMsk("01","23:59:59")}]};
 assert.equal(overdueTasks([openTask],TZ,atMsk("01","23:59:59")).length,0);
 assert.equal(overdueTasks([openTask],TZ,atMsk("02","00:00:00")).length,1);
+
+assert.equal(overdueTasks([openTask],TZ,atMsk("01","23:59:59")+999).length,0);

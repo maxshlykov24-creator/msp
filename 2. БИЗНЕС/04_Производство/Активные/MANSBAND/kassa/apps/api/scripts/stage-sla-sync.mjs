@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import postgres from "postgres";
+import {taskDeadline} from "@kassa/shared";
 import { DIGEST_PIPELINES, SLA_PIPELINES, SLA_STAGES, stageSla, slaDate, slaMidnight } from "../reports/crm-analytics-calc.mjs";
 
 const day = 86400000;
@@ -121,7 +122,8 @@ const native = {
   ],
   "qualify": [
     "1. Уточнить потребность клиента.\n2. Согласовать следующий шаг: встречу или доставку.\n3. Перевести сделку на этап, соответствующий договорённости.",
-    "1. Обработать потребность 2. Согласовать встречу или доставку 3. Поменять этап на Встреча назначена"
+    "1. Обработать потребность 2. Согласовать встречу или доставку 3. Поменять этап на Встреча назначена",
+    "1. Обработать потребность 2. Согласовать встречу или доставку 3. Поменять этап на Согласована встреча"
   ],
   "promise": [
     "1. Выполнить обещание в согласованный с клиентом срок.\n2. Зафиксировать результат и согласовать следующий шаг.\n3. Перевести сделку на соответствующий этап, если договорённость изменилась.",
@@ -205,7 +207,7 @@ function chooseCert(lead,links) {
 async function loadCash(){
   const rows=await sql`select number,amo_lead_id as id,stage,data->>'kind' as kind,data->>'rentalStatus' as rental_status,data->>'isTest' as test, data->>'amoEditOutbox' as outbox from deals where amo_lead_id is not null`;
   for(const row of rows)append(bindings,Number(row.id),row);
-  for(const row of await sql`select t.id,t.kind,t.status,t.deal_number as number,t.assignee_role,split_part(t.idempotency_key,':',1) as origin,d.created_at as deal_created,d.data->>'rentalReturnedAt' as returned,d.data->>'rentalStatus' as rental_status,t.metadata->>'dueDate' as due_date,t.metadata->>'dueAt' as due_at,t.created_at,t.completed_at,d.amo_lead_id as lead,d.stage,d.data->>'isTest' as test from tasks t join deals d on d.number=t.deal_number where t.kind in ('reserve','movement','movement_accept','assemble_cdek','call_courier','promise_follow')`)append(cashTasks,Number(row.number),row);
+  for(const row of await sql`select t.id,t.kind,t.status,t.deal_number as number,t.assignee_role,split_part(t.idempotency_key,':',1) as origin,d.created_at as deal_created,d.data->>'rentalReturnedAt' as returned,d.data->>'rentalStatus' as rental_status,t.metadata->>'dueDate' as due_date,t.metadata->>'dueAt' as due_at,t.metadata->>'reservedUntil' as reserved_until,t.created_at,t.completed_at,d.amo_lead_id as lead,d.stage,d.data->>'isTest' as test from tasks t join deals d on d.number=t.deal_number where t.kind in ('reserve','movement','movement_accept','assemble_cdek','call_courier','promise_follow') or (t.status='pending' and (t.metadata ? 'dueDate' or t.metadata ? 'dueAt' or t.kind in ('unreserve','reserve_call')))`)append(cashTasks,Number(row.number),row);
   for(const c of await sql`select c.number,c.valid_until,c.balance,c.status,c.buyer_deal_number,n.source_key from certificates c left join certificate_numbers n on c.number=n.number`){
     if(c.source_key?.startsWith("amo:32417154:"))append(certs,"lead:"+c.source_key.split(":").at(-1),c);
     append(certs,"number:"+c.number,c);if(c.buyer_deal_number)append(certs,"cash:"+c.buyer_deal_number,c);
@@ -254,6 +256,8 @@ function calculate(lead) {
   if(closed(lead)&&!(lead.status_id===143 && open.length))return;
   const entry=lastEntry(lead,histories.get(lead.id)||[]);
   const policy=stageSla(lead,stage,entry?.at,{since:durablePolicy.since});
+  if(lead.pipeline_id===9601246 && !closed(lead) && !policy.due && !policy.missing.length)
+    issue(lead.id,stage,"В жалобе не указан отдельный срок этапа",true);
   const cert=policy.key==="certificate"?chooseCert(lead,links):null;
   if(cert && !slaDate(lead,3169911) && /^\d{4}-\d{2}-\d{2}$/.test(cert.valid_until)){
     const ms=Date.parse(cert.valid_until+"T00:00:00+03:00");
@@ -266,7 +270,7 @@ function calculate(lead) {
     issue(lead.id,stage,"Возврат аренды уже отмечен в кассе");return;
   }
   if(policy.key && policy.due && entry && !closed(lead) && now-entry.at>=90000 &&
-     links.every(link=>link.stage===stage) &&
+     (links.every(link=>link.stage===stage) || (policy.key==="certificate" && slaDate(lead,3169911)!==null)) &&
      !(["promise","hold"].includes(policy.key) && policy.missing.length) &&
      slaDate(lead,TECH_DUE)!==slaMidnight(policy.due)){
     const old=field(lead,TECH_DUE)??null;
@@ -325,7 +329,12 @@ function calculate(lead) {
       if(t.text?.includes("[MB-AUTO:")){issue(lead.id,stage,"Срок обслуживает серверный исполнитель");continue;}
       const recorded=Object.values(journal).find(j=>j.id===t.id && j.op==="create" && j.state==="verified" && t.text?.includes(j.marker));
       const manualTime=t.updated_by && t.updated_at!==t.created_at && t.complete_till!==(recorded?.due??-1);
-      if((!own.length && !recorded && t.created_by!==0) || manualTime){issue(lead.id,stage,"Сохранена ручная правка задачи");continue;}
+      if((!own.length && !recorded && t.created_by!==0) || manualTime){
+        const earlier=["new","qualify","wants_visit","wants_order","not_purchased","transfer","assembly"].includes(k) &&
+          t.complete_till*1000>=entry.at && t.complete_till*1000<=a.due;
+        if(!earlier)issue(lead.id,stage,"Ручной срок задачи выходит за норматив этапа");
+        continue;
+      }
       actions.push({...common,op:"update",id:t.id,old:t.complete_till,actor:t.responsible_user_id,stamp:t.updated_at,textHash:hash(t.text)});
     }else{
       if(a.start>activationAt || k==="failure")continue;
@@ -347,7 +356,8 @@ function cashObligations(){
     if(t.status!=="pending" || t.test==="true" || cashTests.has(t.number))continue;
     const lead=Number(t.lead)||null, current=lead?books.get(lead):null;
     if(lead && (knownTests.has(lead)||held.has(lead)||current&&guard(current)))continue;
-    let due=t.due_at?Date.parse(t.due_at):t.due_date?Date.parse(t.due_date+"T23:59:59+03:00"):null;
+    const day=taskDeadline({kind:t.kind,metadata:{dueDate:t.due_date,reservedUntil:t.reserved_until}});
+    const due=t.due_at?Date.parse(t.due_at):day?Date.parse(day+"T23:59:59+03:00"):null;
     let a=actions.find(a=>a.op==="cash"&&a.id===t.id);
     // Standalone or out-of-sync cash-desk tasks still belong to their real queue.
     // The automatic creation event at the initial stage is an independent anchor.

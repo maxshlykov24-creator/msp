@@ -573,7 +573,9 @@ function taskOverdue(task, closed, timeZone, asOf) {
   const done = task.done;
   const limit = Number.isFinite(asOf) ? Math.min(done ?? asOf, asOf) : done ?? closed;
   if (limit == null || !Number.isFinite(task.due)) return false;
-  return (task.slaExact || Number.isFinite(asOf) && (task.done == null || task.done > asOf) ? task.due : workingDue(task.due, timeZone)) < limit;
+  if(task.slaExact || Number.isFinite(asOf) && (task.done==null || task.done>asOf))
+    return Math.floor(task.due/1000)<Math.floor(limit/1000);
+  return workingDue(task.due,timeZone)<limit;
 }
 
 export function overdueTasks(rows, timeZone = "Europe/Moscow", asOf) {

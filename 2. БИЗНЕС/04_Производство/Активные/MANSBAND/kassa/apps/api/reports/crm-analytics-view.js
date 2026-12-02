@@ -576,26 +576,28 @@ function stageBadge({ name, color }) {
   }
   return `<span class="task-stage"${style}>${esc(name)}</span>`;
 }
-let requestedSlaDay, requestedSlaAt = 0, currentSla;
+const slaRequests=new Map(), slaSnapshots=new Map();
 function requestSla(day) {
-  if (requestedSlaDay === day && Date.now() - requestedSlaAt < 60000) return;
-  if (requestedSlaDay !== day) currentSla = undefined;
-  requestedSlaDay = day;
-  requestedSlaAt = Date.now();
-  if (window.parent !== window) window.parent.postMessage({type:"kassa-report-sla",day},"*");
+  if(Date.now()-(slaRequests.get(day)||0)<60000)return;
+  slaRequests.set(day,Date.now());
+  if(window.parent!==window)window.parent.postMessage({type:"kassa-report-sla",day},"*");
 }
-window.addEventListener("message", event => {
-  if(event.source !== window.parent || event.data?.type !== "kassa-report-sla-data" || event.data.day !== requestedSlaDay) return;
-  currentSla = event.data.snapshot;
-  if(page === "quality" && !drawer.open) render();
+window.addEventListener("message",event=>{
+  if(event.source!==window.parent || event.data?.type!=="kassa-report-sla-data" || !slaRequests.has(event.data.day))return;
+  slaSnapshots.set(event.data.day,event.data.snapshot);
+  if(page==="quality" && !drawer.open)render();
 });
-setInterval(() => { if(page === "quality" && !document.hidden) requestSla(requestedSlaDay || ""); }, 60000);
-function operationalSla(period) {
-  const day = dayKey(period.to-1) < dayKey(Date.now()) ? dayKey(period.to-1) : "";
+setInterval(()=>{if(page==="quality" && !document.hidden)requestSla("");},60000);
+function operationalSla(period){
+  const lastDay=dayKey(period.to-1);
+  return slaPanel("")+(lastDay<dayKey(Date.now())?slaPanel(lastDay):"");
+}
+function slaPanel(day){
   requestSla(day);
-  const title = day ? "Открытые обязательства по последнему срезу дня" : "Сейчас просрочено";
-  if(!currentSla) return panel(title,day || "", '<p class="note">'+(currentSla === undefined ? "Загрузка среза…" : "Подтверждённый срез за эту дату отсутствует.")+'</p>');
-  const s = currentSla;
+  const title=day?"Открытые обязательства по последнему срезу дня":"Сейчас просрочено";
+  const s=slaSnapshots.get(day);
+  if(!s)return panel(title,"",'<p class="note">'+(day?esc(day)+" · ":"")+
+    (s===undefined?"Загрузка среза…":day?"Подтверждённый срез за эту дату отсутствует.":"Свежий срез недоступен.")+'</p>');
   const included = r => {
     if(state.manager !== "all" && Number(r.owner)!==Number(state.manager))return false;
     const card=s.cards?.[r.lead_id];
@@ -619,11 +621,15 @@ function operationalSla(period) {
     const details = sorted.map(r => {
       const id = Number(r.lead_id);
       const ref = id > 0 ? `<a href="https://mansband.amocrm.ru/leads/detail/${id}" target="_blank" rel="noopener">Сделка ${id}</a>` : "";
-      return `<div class="dlgrow"><span>${ref}${r.number?" · Касса №"+esc(r.number):""}${r.id?" · Задача "+esc(r.id):""}<br>${esc(r.stage)}</span><strong>${r.reason?esc(r.reason):stamp(r.due)}</strong></div>`;
+      const cash=r.source==="cash" && r.id && r.role ? `<a href="https://mansband-kassa.ru/#tasks/${encodeURIComponent(r.role)}/pending/${encodeURIComponent(r.id)}" target="_blank" rel="noopener">Касса №${esc(r.number)}</a>` : "";
+      return `<div class="dlgrow"><span>${ref}${cash?" "+cash:r.number?" · Касса №"+esc(r.number):""}${r.id?" · Задача "+esc(r.id):""}<br>${esc(r.stage)}</span><strong>${r.reason?esc(r.reason):stamp(r.due)}</strong></div>`;
     }).join("");
     show(name,stamp(s.at),details || empty("По выбранному ответственному записей нет."));
   }
-  return panel(title,stamp(s.at)+" · 7 воронок"+(state.manager==="all"?" · все ответственные":"")+(s.stale?" · обновление задержано":""),'<div class="metrics">'+categories.map(([name,rows])=>metric(name,fmt(rows.length),"",()=>rowsView(name,rows))).join("")+"</div>");
+  const manager=state.manager==="all"?"все ответственные":qualityManagers.find(([id])=>id===state.manager)?.[1];
+  const info=stamp(s.at)+" · 7 воронок · "+esc(manager||"ответственный")+(s.stale?" · обновление задержано":"");
+  const controls=categories.map(([name,rows])=>metric(name,fmt(rows.length),"",()=>rowsView(name,rows))).join("");
+  return panel(title,"",'<p class="note">'+info+'</p><div class="metrics">'+controls+'</div>');
 }
 function qualityReport() {
   const consultantControl = selectFilter("manager", "Консультант", qualityOptions);

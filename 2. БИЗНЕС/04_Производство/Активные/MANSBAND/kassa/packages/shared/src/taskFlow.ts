@@ -50,7 +50,7 @@ export function taskDueLabel(task: {kind:string; metadata?:Record<string,unknown
 export function isTaskOverdue(task: {kind:string; status:string; metadata?:Record<string,unknown>|null}, today: string, at = Date.now()): boolean {
   if (task.status !== "pending") return false;
   const exact = task.metadata?.dueAt;
-  if (typeof exact === "string" && Number.isFinite(Date.parse(exact))) return at > Date.parse(exact);
+  if (typeof exact === "string" && Number.isFinite(Date.parse(exact))) return Math.floor(at / 1000) > Math.floor(Date.parse(exact) / 1000);
   const due = taskDeadline(task);
   return !!due && due < today;
 }
