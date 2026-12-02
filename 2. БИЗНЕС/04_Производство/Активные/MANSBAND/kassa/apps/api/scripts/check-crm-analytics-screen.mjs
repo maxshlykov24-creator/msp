@@ -63,7 +63,7 @@ assert.equal(review.html.includes("Сайт <script>"), false);
 assert.equal(review.html.includes("medianHours"), true);
 assert.equal(review.html.includes("queueArchiveFrom"), true);
 assert.equal(review.html.includes("stageAt"), true);
-assert.equal(review.html.includes("Пояснения"), true);
+assert.equal(review.html.includes("Пояснения"), false);
 assert.equal(review.html.includes("Пропущенные звонки"), false);
 assert.equal(review.html.includes("responseSummary"), true);
 assert.equal(review.html.includes("sourcename"), true);

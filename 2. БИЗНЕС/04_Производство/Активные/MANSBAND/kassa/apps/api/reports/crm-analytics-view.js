@@ -48,7 +48,7 @@ function qualityScope(from) {
   const ids = new Set(state.manager === "all" ? qualityManagers.map(([id]) => id) : [state.manager]);
   return { ids, from };
 }
-const state = { manager: qualityManagers[0][0], kind: "week", date: meta.week.from + 3600000, range: null, dateDraft: null, mode: "results", source: "*", touch: "*", lane: "off", explain: false, outcomes: new Set(["success", "fail", "open"]), reasons: new Set(), reasonMode: "include", filterMenu: null, reasonQuery: "", reasonFocus: false, reasonCaret: 0 };
+const state = { manager: qualityManagers[0][0], kind: "week", date: meta.week.from + 3600000, range: null, dateDraft: null, mode: "results", source: "*", touch: "*", lane: "off", outcomes: new Set(["success", "fail", "open"]), reasons: new Set(), reasonMode: "include", filterMenu: null, reasonQuery: "", reasonFocus: false, reasonCaret: 0 };
 function reg(fn, dialog = false) { const key = String(++serial); (dialog ? dialogActions : actions).set(key, fn); return `data-act="${key}"`; }
 function nav(next, notifyParent = true) {
   if (!Object.hasOwn(titles, next) || next === page) return;
@@ -340,7 +340,6 @@ function applyQueueDate(field) {
 }
 document.addEventListener("change", (event) => {
   if (page === "queue" && event.target.matches("#report-range input[type=date]")) applyQueueDate(event.target);
-  else if (event.target.id === "explain") { state.explain = event.target.checked; render(); }
   else if (event.target.dataset.outcome) {
     const key = event.target.dataset.outcome;
     if (event.target.checked) state.outcomes.add(key); else state.outcomes.delete(key);
@@ -758,8 +757,6 @@ function queueDayList(label, point, records) {
   open();
 }
 
-const queueClock = new Intl.DateTimeFormat("ru-RU", { timeZone: tz, hour: "2-digit", minute: "2-digit" });
-
 function dailyQueueChart(trail) {
   const model = dailyQueueState;
   const first = trail[0];
@@ -797,9 +794,8 @@ function dailyQueueChart(trail) {
     const pointLabel = point.partial ? stamp(point.at) + " МСК" : dateFmt(point.at);
     const mark = `.qd-bar[data-qd-point="${point.at}"]`;
     return `<button type="button" class="qd-bar" data-qd-point="${point.at}" tabindex="${point === active ? 0 : -1}" aria-pressed="${current}"
-      aria-label="${esc(pointLabel)}, ${fmt(value)} в очереди" title="${esc(pointLabel)} · ${fmt(value)}"
-      ${reg(() => choose(point, mark, true))}><span class="qd-column" style="--size:${100 * value / scale}%">
-      ${current ? `<b aria-hidden="true">${fmt(value)}</b>` : ""}</span></button>`;
+      aria-label="${esc(pointLabel)}, ${fmt(value)} в очереди" style="--size:${100 * value / scale}%"
+      ${reg(() => choose(point, mark, true))}><span class="qd-column"></span><b class="qd-value" aria-hidden="true">${fmt(value)}</b></button>`;
   }).join("");
   const dates = trail.map((point, i) => `<span${extraDateIndexes.has(i) && !dateIndexes.has(i) ? ' class="qd-extra-date"' : ""}>${dateIndexes.has(i) || extraDateIndexes.has(i) ? esc(shortDate(point.at)) : ""}</span>`).join("");
   const summary = trail.length > 1 ? `<div class="qd-summary">
@@ -859,7 +855,6 @@ function queueDayDetail(trail, selected, choose) {
   })}>${model.expanded ? "Свернуть этапы" : "Все этапы · " + stages.length}</button>` : "";
   return `<div class="qd-detail">
     <div class="qd-head"><div aria-live="polite"><h3>${esc(dayTitle)} · ${fmt(records.length)} в очереди</h3>
-      ${selected.partial ? `<p class="note">Срез на ${esc(queueClock.format(selected.at))} МСК</p>` : ""}
       ${prev ? `<p class="note">${queueSigned(records.length - priorRecords.length)} к концу предыдущего дня${compare ? "" : " по восстановленной истории"}</p>` : ""}</div>
       ${trail.length > 1 ? `<div class="qd-steps"><button type="button" class="step" data-qd-prev aria-label="Предыдущий день" ${index === 0 ? "disabled" : ""} ${reg(() => choose(trail[index - 1], "[data-qd-prev]"))}>${ic("left")}</button>
       <button type="button" class="step" data-qd-next aria-label="Следующий день" ${index === trail.length - 1 ? "disabled" : ""} ${reg(() => choose(trail[index + 1], "[data-qd-next]"))}>${ic("right")}</button></div>` : ""}</div>
@@ -901,9 +896,14 @@ const queueDayStyles = `
 .qd-bars button{flex:1;min-width:0;padding:0;position:relative}
 .qd-bars button:focus-visible{outline:2px solid var(--accent);outline-offset:0;z-index:1}
 .qd-column{position:absolute;inset:auto 0 0;height:max(1px,var(--size));border-radius:4px 4px 0 0;background:var(--accent);opacity:.55;pointer-events:none}
-.qd-bar:hover .qd-column{opacity:.8}
 .qd-bar[aria-pressed=true] .qd-column{opacity:1}
-.qd-column b{position:absolute;bottom:calc(100% + 2px);left:50%;transform:translateX(-50%);background:var(--panel);font-size:12px;padding:0 2px;border-radius:3px}
+.qd-value{display:none;pointer-events:none;position:absolute;bottom:calc(max(1px,var(--size)) + 2px);left:50%;transform:translateX(-50%);background:var(--panel);font-size:12px;padding:0 2px;border-radius:3px}
+.qd-bar[aria-pressed=true] .qd-value,.qd-bar:focus-visible .qd-value{display:block}
+@media (hover:hover){
+  .qd-bar:hover{z-index:2}
+  .qd-bar:hover .qd-column{opacity:.8}
+  .qd-bar:hover .qd-value{display:block}
+}
 .qd-dates{margin:2px 0 0 33px;color:var(--mute);font-size:11px}
 .qd-dates span{flex:1;min-width:0;text-align:center;display:flex;justify-content:center;white-space:nowrap}
 .qd-dates span:first-child{justify-content:flex-start}
@@ -978,7 +978,6 @@ function render() {
   actions.clear();
   document.body.classList.toggle("hub", page === "home");
   document.body.classList.toggle("report", page !== "home");
-  document.body.classList.toggle("explain", state.explain);
   const inCrm = ["quality", "general", "effect"].includes(page);
   const report = inCrm || ["log", "queue"].includes(page);
   const crumbs = embedded ? "" : `<nav class="crumbs" aria-label="Путь раздела"><span>Касса</span>${ic("right")}${page === "home" ? "<b>Статистика</b>" : `<button data-page="home">Статистика</button>${ic("right")}<b>${titles[page]}</b>`}</nav>`;
@@ -986,7 +985,7 @@ function render() {
   const lead = intro[page] ? `<p class="aside">${intro[page]}</p>` : "";
   app.innerHTML = crumbs + `<header class="intro"><h1>${titles[page]}</h1>${lead}</header>` +
     (inCrm ? `<nav class="subnav" aria-label="Отчёты CRM">${[["general", "Общая статистика"], ["quality", "Качество"], ["effect", "Эффективность"]].map(([key, label]) => `<button data-page="${key}" ${page === key ? 'aria-current="page"' : ""}>${label}</button>`).join("")}</nav>` : "") +
-    (report ? toolbar() : "") + content() + `<footer class="footer"><span>${meta.accepted ? "Боевой срез" : "Сверка не закрыта"} · ${stamp(builtAt)}</span><div class="flex"><label class="switch"><input type="checkbox" id="explain" ${state.explain ? "checked" : ""}><span>Пояснения</span></label></div></footer>`;
+    (report ? toolbar() : "") + content() + `<footer class="footer"><span>${meta.accepted ? "Боевой срез" : "Сверка не закрыта"} · ${stamp(builtAt)}</span></footer>`;
   if (page === "queue") {
     const chart = app.querySelector(".qd-scroll");
     const selected = chart?.querySelector('.qd-bar[tabindex="0"]');
