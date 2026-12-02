@@ -175,7 +175,7 @@ function detail(deal, back, replyCutoff) {
   if (deal.result === "Провал") props.push(["Причина провала", deal.reason]);
   if (deal.kassaNumber) props.push(["Заявка кассы", String(deal.kassaNumber)]);
   const history = (deal.history ?? []).map((event) => `<li>${esc(event.stage)}<small>${stamp(event.at)}</small></li>`).join("");
-  const tasks = (deal.tasks ?? []).map((task) => `<div class="dlgrow"><span class="taskname">${esc(task.name)}</span><strong>Срок ${stamp(task.due)}<br><small class="tiny">${task.done ? "Обновлена " + stamp(task.done) : "Ещё открыта"}</small></strong></div>`).join("");
+  const tasks = (deal.tasks ?? []).map((task) => `<div class="dlgrow"><span class="taskname">${esc(task.name)}${page === "quality" ? `<br><small>${esc(taskStageLabel(deal, task))}</small>` : ""}</span><strong>Срок ${stamp(task.due)}<br><small class="tiny">${task.done ? "Обновлена " + stamp(task.done) : "Ещё открыта"}</small></strong></div>`).join("");
   const audit = replyAudit([deal], tz, page === "quality" ? qualityScope(bounds().from) : null);
   const backButton = typeof back === "function" ? `<p class="actions"><button class="back" ${reg(() => back(), true)}>К списку</button></p>` : "";
   show("Заявка " + deal.id, deal.result ?? "В работе", backButton + `<p><a class="link" href="https://mansband.amocrm.ru/leads/detail/${deal.id}" target="_blank" rel="noreferrer">Открыть в amoCRM</a>${deal.kassaNumber ? ` · <a class="link" href="https://mansband-kassa.ru/#board/all/all/${deal.kassaNumber}" target="_blank" rel="noreferrer">Заявка кассы ${deal.kassaNumber}</a>` : ""}</p>` + props.map(([key, value]) => `<div class="dlgrow"><span>${esc(key)}</span><strong>${esc(value)}</strong></div>`).join("") + replyRows(deal, replyCutoff ?? audit.cutoff) + `<h3 class="sectiontitle">История этапов</h3>${history ? `<ol class="timeline">${history}</ol>` : empty(deal.historyComplete ? "Смен этапа нет." : "История этапа неполная.")}` + (tasks ? `<h3>Задачи</h3>${tasks}` : ""), 0, typeof back === "function" ? back : null);
@@ -504,6 +504,18 @@ function generalReport() {
   }
   return html;
 }
+function taskStageLabel(deal, task) {
+  if (!Number.isFinite(task.createdAt) || !deal.historyComplete) return "Этап не определён";
+  const stage = stageAt(deal, task.createdAt);
+  if (!stage) return "Этап не определён";
+  const simultaneous = deal.history.filter(event => event.at === task.createdAt);
+  if (new Set(simultaneous.map(event => event.stage)).size > 1) return "Несколько этапов в момент постановки";
+  const previous = simultaneous.length ? stageAt(deal, task.createdAt - 1) : "";
+  if (previous && previous !== stage) {
+    return "При переходе на этап «" + stage + "»";
+  }
+  return "Этап при постановке · " + stage;
+}
 function qualityReport() {
   const consultantControl = selectFilter("manager", "Консультант", qualityOptions);
   if (!ready()) return `<div class="filterbar">${consultantControl}</div>` + uncovered();
@@ -533,14 +545,10 @@ function qualityReport() {
     metric("Просроченные задачи", tasksReady ? fmt(tasks.length) : "—", tasksReady ? dealCount(taskDeals) : "история недоступна", () => tasksReady ? occurrenceList("Просроченные задачи", taskDeals, "задача", "задачи", "задач") : missingSource("Просроченные задачи", "История задач неполная.")),
     metric("Просроченные этапы", fmt(stages.overdue.length), dealCount(stageDeals), () => occurrenceList("Просроченные этапы", stageDeals, "этап", "этапа", "этапов")),
   ];
-  const byName = new Map();
-  for (const row of tasks) { const list = byName.get(row.task.name) ?? []; list.push(row.deal); byName.set(row.task.name, list); }
-  const byStage = new Map();
-  for (const row of stages.overdue) { const list = byStage.get(row.stage) ?? []; list.push(row.deal); byStage.set(row.stage, list); }
   const quiet = [];
   if (stages.missing.length) quiet.push(`без сохранённого срока ${fmt(stages.missing.length)}`);
   if (chatReady && replies.pending) quiet.push(`серий без ответа ${fmt(replies.pending)}`);
-  return `${filters}<div class="metrics">${cards.join("")}</div><div class="double">${groupPanel("Просрочки по задачам", byName, tasks.length, "taskname")}${groupPanel("Просрочки по этапам", byStage, stages.overdue.length)}</div>${quiet.length ? `<p class="note aside">${quiet.join(", ")}</p>` : ""}`;
+  return `${filters}<div class="metrics">${cards.join("")}</div><div class="double">${groupPanel("Просрочки по задачам", tasks, true)}${groupPanel("Просрочки по этапам", stages.overdue)}</div>${quiet.length ? `<p class="note aside">${quiet.join(", ")}</p>` : ""}`;
 }
 function dealCount(rows) {
   const n = new Set(rows.map(deal => deal.id)).size;
@@ -554,9 +562,24 @@ function occurrenceList(title, records, one, few, many) {
     return { html: fmt(count) + " " + plural(count, one, few, many) };
   });
 }
-function groupPanel(title, map, total, rowClass = "") {
-  const entries = [...map.entries()].sort((a, b) => b[1].length - a[1].length);
-  return panel(title, "", entries.length ? `<div class="stack">${entries.map(([label, group]) => barRow(label, group.length, total, () => occurrenceList(label, group, ...(rowClass === "taskname" ? ["задача", "задачи", "задач"] : ["этап", "этапа", "этапов"])), dealCount(group), rowClass)).join("")}</div>` : empty("Таких записей нет."));
+function groupPanel(title, rows, tasks = false) {
+  const groups = new Map();
+  for (const row of rows) {
+    const name = tasks ? row.task.name : row.stage;
+    const stage = tasks ? taskStageLabel(row.deal, row.task) : "";
+    const key = JSON.stringify([name, stage]);
+    if (!groups.has(key)) groups.set(key, { name, stage, deals: [] });
+    groups.get(key).deals.push(row.deal);
+  }
+  const entries = [...groups.values()].sort((a, b) => b.deals.length - a.deals.length);
+  const buttons = entries.map(({ name, stage, deals }) => {
+    const caption = [stage, dealCount(deals)].filter(Boolean).join(" · ");
+    const open = tasks
+      ? () => occurrenceList(name + " · " + stage, deals, "задача", "задачи", "задач")
+      : () => occurrenceList(name, deals, "этап", "этапа", "этапов");
+    return barRow(name, deals.length, rows.length, open, caption, tasks ? "taskname" : "");
+  });
+  return panel(title, "", buttons.length ? `<div class="stack">${buttons.join("")}</div>` : empty("Таких записей нет."));
 }
 function funnelReport(logistics) {
   const period = bounds();

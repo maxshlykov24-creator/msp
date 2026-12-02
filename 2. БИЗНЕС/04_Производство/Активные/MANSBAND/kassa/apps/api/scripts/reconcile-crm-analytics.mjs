@@ -442,7 +442,7 @@ async function readYearCards(ids) {
       ...checkpoint.leads[id],
       tasksComplete: tasksAvailable,
       tasks: [...new Map(tasks.get(id).map(task => [task.id, task])).values()].map(task => ({
-        id: task.id, text: taskTitle(task.text), complete_till: task.complete_till, is_completed: task.is_completed,
+        id: task.id, text: taskTitle(task.text), created_at: task.created_at ?? null, complete_till: task.complete_till, is_completed: task.is_completed,
         updated_at: task.updated_at, responsible_user_id: task.responsible_user_id, entity_id: task.entity_id,
       })),
     };
@@ -458,7 +458,7 @@ async function readYearCards(ids) {
 async function storeCard(id, allowDisable) {
   const savedLead = checkpoint.leads[id];
   const needsEvents = eventsAvailable && !savedLead?.eventsComplete;
-  const needsTasks = tasksAvailable && (!savedLead?.tasksComplete || savedLead.taskText !== "full");
+  const needsTasks = tasksAvailable && (!savedLead?.tasksComplete || savedLead.taskText !== "full" || savedLead.tasks?.some(task => !Object.hasOwn(task, "created_at")));
   if (savedLead && !needsEvents && !needsTasks) return "ready";
   let events = savedLead?.events ?? [];
   let eventsComplete = savedLead?.eventsComplete === true;
@@ -485,7 +485,7 @@ async function storeCard(id, allowDisable) {
     }
     if (openTasks && doneTasks) {
       tasks = [...openTasks.rows, ...doneTasks.rows].map((task) => ({
-        id: task.id, text: taskTitle(task.text), complete_till: task.complete_till, is_completed: task.is_completed,
+        id: task.id, text: taskTitle(task.text), created_at: task.created_at ?? null, complete_till: task.complete_till, is_completed: task.is_completed,
         updated_at: task.updated_at, responsible_user_id: task.responsible_user_id, entity_id: task.entity_id,
       }));
       tasksComplete = openTasks.complete && doneTasks.complete;
@@ -629,7 +629,8 @@ function build(lead) {
     unsorted: types.get(`${lead.pipeline_id}:${lead.status_id}`) === 1,
     kassaNumber: kassaNumber,
     tasks: (saved.tasks ?? []).map((task) => ({
-      id: task.id, name: task.text || "Задача", due: Number(task.complete_till) * 1000,
+      id: task.id, name: task.text || "Задача", createdAt: task.created_at > 0 ? Number(task.created_at) * 1000 : null,
+      due: Number(task.complete_till) * 1000,
       done: task.is_completed ? Number(task.updated_at) * 1000 : null,
       responsibleId: task.responsible_user_id, completion: "updated_at",
     })),
