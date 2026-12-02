@@ -17,6 +17,7 @@ import crmAutomationRoutes from "./routes/crmAutomation.routes.js";
 import certificatesRoutes from "./routes/certificates.routes.js";
 import queueRoutes from "./routes/queue.routes.js";
 import statsRoutes from "./routes/stats.routes.js";
+import cdekRoutes from "./routes/cdek.routes.js";
 import webhooksRoutes from "./routes/webhooks.routes.js";
 import adminRoutes from "./routes/admin.routes.js";
 import contactsRoutes from "./routes/contacts.routes.js";
@@ -74,6 +75,7 @@ export async function buildServer() {
       await api.register(queueRoutes);
       await api.register(statsRoutes);
       await api.register(webhooksRoutes);
+      await api.register(cdekRoutes);
       await api.register(adminRoutes);
       await api.register(contactsRoutes);
       await api.register(auditRoutes);

@@ -93,7 +93,7 @@ async function applyBasket(d,wanted) {
   });
 }
 const closed = l => [142,143].includes(l.status_id);
-const frozen = d => d.msOrderId || d.msDemandId || d.moneyCancellation || d.completedAt ||
+const frozen = d => d.financialSyncRequired || d.msOrderId || d.msDemandId || d.moneyCancellation || d.completedAt ||
   d.paid || d.payments?.length || ["Успех","Провал"].includes(d.stage) ||
   !["sale","company","rental","delivery","deferred","promise"].includes(d.kind);
 function links(id,quantity) {
@@ -112,8 +112,12 @@ async function reconcile(lead){
     if(state.hold!==reason) {await setState(key,{...state,hold:reason}); console.log("hold",lid,reason);}
     counts.held++;
   }
-  if(candidates.length>1) return hold("Несколько заявок кассы");
+  const selected=Number(lead.custom_fields_values?.find(f=>f.field_id===3834468)?.values?.[0]?.value);
   let d=candidates[0];
+  if(candidates.length>1){
+    d=candidates.find(order=>order.number===selected);
+    if(!d) return hold("Укажи номер заказа для вкладки Склад: "+candidates.map(order=>order.number).join(", "));
+  }
   if(!d){
     if(!Object.keys(remote).length || closed(lead) || (await deals.removedAmoIds()).has(lid)) return;
     if(state.pending) return hold("Связанная заявка недоступна");
@@ -132,12 +136,17 @@ async function reconcile(lead){
     if(!d||d.amoLeadId!==lid) throw Error("Изменилась привязка сделки");
     const [activeSave]=await sql`select 1 from deal_save_jobs where deal_number=${d.number} and state='pending' limit 1`;
     if(activeSave||d.syncStatus==="pending"||d.amoEditOutbox) return hold("Касса ещё сохраняет заказ");
+    if(d.items.some(item=>!map[item.productId])) return hold("В заказе есть услуга или позиция без товара в каталоге кассы");
     const cash=basket(d.items), baseline=state.baseline??{};
-    if(state.number && state.number!==d.number) return hold("Изменилась заявка кассы");
+    if(state.number && state.number!==d.number){
+      if(selected!==d.number || state.pending || !equal(remote,baseline)) return hold("Сначала согласуй изменения в предыдущем заказе");
+      state={number:d.number,baseline:remote,pending:{from:remote,target:cash,budget:lead.price}};
+      await setState(key,state);
+    }
     const remember=async(qty)=>setState(key,{number:d.number,baseline:qty});
     // One native tab cannot disambiguate several checks. Existing posted orders also
     // must not acquire a different historical budget when amo computes list totals.
-    const locked=Boolean(frozen(d)||closed(lead));
+    const locked=Boolean(frozen(d)||closed(lead)||d.syncStatus==="failed");
     const setBudget=async(target)=>{
       const actual=await current(lid);
       if(!equal(crmBasket(actual),cash)) throw Error("Состав изменился во время подтверждения");
