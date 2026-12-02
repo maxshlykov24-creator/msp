@@ -379,6 +379,17 @@ export function TaskDetail({
         </div>
       </div>
 
+      {task.kind === "manual_check" && meta?.source === "cdek_partial_return" && (
+        <div className="space-y-2 text-sm text-white">
+          <p>{task.title}</p>
+          {Number.isSafeInteger(meta.amoLeadId) && (
+            <a className="text-gold underline" href={"https://mansband.amocrm.ru/leads/detail/" + meta.amoLeadId}
+               target="_blank" rel="noopener noreferrer">Открыть сделку в amoCRM</a>
+          )}
+          <p className="text-mute">Отметь задачу выполненной после приёмки перечисленных позиций.</p>
+        </div>
+      )}
+
       {isPromise && promiseText && (
         <div className="rounded-xl border border-ink-700 bg-ink-900/50 px-4 py-3 text-[15px] text-white leading-snug whitespace-pre-wrap">
           {promiseText}

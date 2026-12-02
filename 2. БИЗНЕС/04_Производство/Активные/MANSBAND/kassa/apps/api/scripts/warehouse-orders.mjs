@@ -2,13 +2,14 @@
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
 import { isDeepStrictEqual as equal } from "node:util";
-import { recalculateDealTotals, financialDealError, holdStageError, stageDateError } from "@kassa/shared";
+import { recalculateDealTotals, financialDealError, holdStageError, stageDateError, RENTAL_SERVICE_PRICE, countSuitsInLines } from "@kassa/shared";
 const runtime = file => import(pathToFileURL(resolve("dist",file)).href);
 const {sql} = await runtime("db/index.js");
 const {HttpClient} = await runtime("lib/http.js");
 const {withOperationLock,closeOperationLocks} = await runtime("lib/idempotency.js");
 const deals = await runtime("services/deals.js");
 const routing = await runtime("services/amoRouting.js");
+const {suitPartsByMsIds} = await runtime("services/catalog.js");
 const {priceGroupSuits} = await runtime("services/suitPricing.js");
 const {writeKassaLink} = await runtime("services/amoMapping.js");
 const {getLead} = await runtime("clients/amo.js");
@@ -28,9 +29,10 @@ async function setState(key,value,db=sql) {
   await db`insert into app_settings(key,value,updated_by) values(${key},${JSON.stringify(value)}::jsonb,'Склад')
     on conflict(key) do update set value=excluded.value,updated_at=now(),updated_by=excluded.updated_by`;
 }
-function basket(items) {
+function basket(items,kind) {
   const qty={};
   for(const item of items) {
+    if(kind==="rental" && item.productId==="rent") continue;
     const id=map[item.productId];
     if(!id) throw Error("Позиции пока нет в каталоге");
     if(!Number.isSafeInteger(item.qty)||item.qty<1) throw Error("Некорректное количество в кассе");
@@ -53,8 +55,9 @@ function crmBasket(lead) {
 async function applyBasket(d,wanted) {
   const rows=await sql`select ms_id,name,category,barcode,price from products where ms_id in ${sql(Object.keys(wanted).map(id=>reverse.get(Number(id))).concat([""]))}`;
   const products=new Map(rows.map(p=>[p.ms_id,p]));
-  const old=basket(d.items), items=[];
+  const old=basket(d.items,d.kind), items=[];
   for(const item of d.items){
+    if(d.kind==="rental"&&item.productId==="rent"){items.push({...item});continue;}
     const id=map[item.productId];
     if(old[id]===wanted[id]) { items.push({...item}); continue; }
     if(!wanted[id]) continue;
@@ -70,7 +73,14 @@ async function applyBasket(d,wanted) {
     items.push({productId,name:p.name,qty,price:rental?0:p.price/100,category:p.category??undefined,
       barcode:p.barcode??undefined,itemStatus:"waiting",...(rental?{noPrice:true}:{})});
   }
-  if(d.kind==="rental") return items;
+  if(d.kind==="rental"){
+    if(items.length && !items.some(i=>i.productId==="rent")){
+      const parts=await suitPartsByMsIds(items.map(i=>i.productId));
+      const {suits}=countSuitsInLines(items.map(i=>({qty:i.qty,part:parts.get(i.productId)?.part??null,variation:parts.get(i.productId)?.variation??null})));
+      items.unshift({productId:"rent",name:"Аренда комплекта",price:RENTAL_SERVICE_PRICE,qty:Math.max(1,suits)});
+    }
+    return items;
+  }
   const eligible=items.filter(i=>!i.isReturn&&!i.suitSplit&&!i.isGift&&!i.noPrice);
   const sum=new Map();
   for(const i of eligible) sum.set(i.productId,(sum.get(i.productId)??0)+i.qty);
@@ -104,14 +114,24 @@ async function reconcile(lead){
   if(lead.account_id!==32417154 || !routing.allowedAmoPipeline(lead.pipeline_id) || routing.migrationBlocked(lead)) return;
   const lid=lead.id, key=prefix+lid;
   let state=await getState(key)??{};
-  const remote=crmBasket(lead);
   const rows=await sql`select data from deals where amo_lead_id=${lid} order by number`;
   const real=rows.map(r=>r.data).filter(d=>!d.id.startsWith("amo-"));
   const candidates=real.length?real:rows.map(r=>r.data);
+  const statusField=3834470;
+  let visibleStatus=String(lead.custom_fields_values?.find(f=>f.field_id===statusField)?.values?.[0]?.value??"");
+  async function showStatus(message){
+    if(visibleStatus===message) return;
+    await http.patch("/leads/"+lid,{custom_fields_values:[{field_id:statusField,values:message?[{value:message}]:null}]});
+    visibleStatus=message;
+  }
   async function hold(reason) {
+    await showStatus(reason);
     if(state.hold!==reason) {await setState(key,{...state,hold:reason}); console.log("hold",lid,reason);}
     counts.held++;
   }
+  let remote;
+  try { remote=crmBasket(lead); }
+  catch(e) { return hold(e.message); }
   const selected=Number(lead.custom_fields_values?.find(f=>f.field_id===3834468)?.values?.[0]?.value);
   let d=candidates[0];
   if(candidates.length>1){
@@ -136,14 +156,17 @@ async function reconcile(lead){
     if(!d||d.amoLeadId!==lid) throw Error("Изменилась привязка сделки");
     const [activeSave]=await sql`select 1 from deal_save_jobs where deal_number=${d.number} and state='pending' limit 1`;
     if(activeSave||d.syncStatus==="pending"||d.amoEditOutbox) return hold("Касса ещё сохраняет заказ");
-    if(d.items.some(item=>!map[item.productId])) return hold("В заказе есть услуга или позиция без товара в каталоге кассы");
-    const cash=basket(d.items), baseline=state.baseline??{};
+    if(d.items.some(item=>!map[item.productId] && !(d.kind==="rental" && item.productId==="rent"))) return hold("В заказе есть позиция без соответствия в товарном каталоге кассы");
+    const cash=basket(d.items,d.kind), baseline=state.baseline??{};
     if(state.number && state.number!==d.number){
       if(selected!==d.number || state.pending || !equal(remote,baseline)) return hold("Сначала согласуй изменения в предыдущем заказе");
       state={number:d.number,baseline:remote,pending:{from:remote,target:cash,budget:lead.price}};
       await setState(key,state);
     }
-    const remember=async(qty)=>setState(key,{number:d.number,baseline:qty});
+    const remember=async(qty,budget)=>{
+      await showStatus("");
+      await setState(key,{number:d.number,baseline:qty,budget});
+    };
     // One native tab cannot disambiguate several checks. Existing posted orders also
     // must not acquire a different historical budget when amo computes list totals.
     const locked=Boolean(frozen(d)||closed(lead)||d.syncStatus==="failed");
@@ -157,7 +180,7 @@ async function reconcile(lead){
     };
     if(equal(cash,remote)){
       if(state.pending?.budget!=null) await setBudget(state.pending.budget);
-      if(!state.baseline||state.pending||state.hold||!equal(baseline,cash)) await remember(cash);
+      if(!state.baseline||state.budget==null||state.pending||state.hold||visibleStatus||!equal(baseline,cash)) await remember(cash,state.pending?.budget??lead.price);
       counts.unchanged++;return;
     }
     if(state.pending && !equal(state.pending.target,cash)) return hold("После начала обмена изменился заказ кассы");
@@ -190,9 +213,9 @@ async function reconcile(lead){
       const ids=Object.keys(cash).map(id=>reverse.get(Number(id)));
       const priced=await sql`select ms_id,price from products where ms_id in ${sql(ids.concat([""]))}`;
       const gross=priced.reduce((s,p)=>s+p.price*cash[map[p.ms_id]]/100,0);
-      if(gross!==lead.price) return hold("Исторический бюджет отличается от каталожной суммы");
+      if(gross!==lead.price) return hold("Товары не перенесены: сумма по каталогу отличается от бюджета сделки");
     }
-    const budget=state.pending?.budget??(!state.baseline?lead.price:Math.abs(d.total));
+    const budget=state.pending?.budget??(!state.baseline?lead.price:locked?(state.budget??Math.abs(d.total)):Math.abs(d.total));
     if(!state.pending) {state={...state,number:d.number,pending:{target:cash,from:remote,budget}};await setState(key,state);}
     const fresh=await current(lid);
     if(!equal(crmBasket(fresh),remote)) throw Error("CRM изменена перед отправкой");
@@ -201,7 +224,7 @@ async function reconcile(lead){
     if(remove.length) await http.post("/leads/"+lid+"/unlink",remove);
     if(add.length) await http.post("/leads/"+lid+"/link",add);
     await setBudget(budget);
-    await remember(cash);counts.outbound++;
+    await remember(cash,budget);counts.outbound++;
   });
 }
 async function discover(){

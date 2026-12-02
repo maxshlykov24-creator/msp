@@ -36,7 +36,7 @@ export interface Related { type: string; uuid: string; cdek_number?: string; url
 export interface ResponseOrder { entity?: Order; related_entities?: Related[]; requests?: {errors?: {code: string}[]}[] }
 export type Outcome = "waiting" | "transit" | "pickup" | "success" | "refused" | "review";
 export interface Parcel {
-  uuid: string; status: string; outcome: Outcome; date?: number; fact?: string; firstMovement?: number;
+  uuid: string; status: string; outcome: Outcome; partial:boolean; date?: number; fact?: string; firstMovement?: number;
   missing: { item: string; quantity: number }[]; returns: Related[]; time: number;
 }
 function dateValue(value?: string) {
@@ -78,7 +78,7 @@ export function interpret(data: ResponseOrder, number: string): Parcel {
   else if (physicalTransit(last.code) && !history.some(s=>s.code === "ACCEPTED_AT_PICK_UP_POINT")) outcome = "transit";
   const fact = outcome === "success" ? e.delivery_detail?.date || e.delivery_date || delivered?.date_time : undefined;
   const firstMovement = history.filter(s => physicalTransit(s.code)).at(-1)?.date_time;
-  return { uuid:e.uuid, status:last.name, outcome, missing, returns, time:Date.parse(last.date_time), fact,
+  return { uuid:e.uuid, status:last.name, outcome, missing, returns, partial:outcome==="success" && (missing.length>0 || String(delivered?.reason_code)==="20" || returns.length>0), time:Date.parse(last.date_time), fact,
     date:outcome === "refused" ? undefined : dateValue(fact || e.planned_delivery_date),
     firstMovement:firstMovement ? Date.parse(firstMovement) : undefined };
 }

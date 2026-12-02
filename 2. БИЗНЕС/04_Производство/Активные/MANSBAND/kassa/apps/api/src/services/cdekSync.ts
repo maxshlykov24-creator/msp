@@ -197,12 +197,12 @@ async function one(id:number, duplicate:Set<string>, c:CdekConfig, apply:boolean
     changes[k]=v;
   }
   const pp=pipelines[l.pipeline_id]!;
-  if(state.stage && l.status_id!==state.stage && ![pp.shipped,pp.ready].includes(l.status_id))state.held=true;
+  if(state.stage && l.status_id!==state.stage && ([pp.ready,pp.refused].includes(state.stage) || ![pp.shipped,pp.ready].includes(l.status_id)))state.held=true;
   const stage=targetStage(l,p,!!state.held || (state.protectedStage===pp.refused && l.status_id!==pp.refused));
-  const result={id,outcome:p.outcome,stage:stage??l.status_id,fields:Object.keys(changes).map(Number),partial:p.missing.length>0 && p.outcome==="success"};
+  const result={id,outcome:p.outcome,stage:stage??l.status_id,fields:Object.keys(changes).map(Number),partial:p.partial};
   if(!apply)return result;
   // Persist the return obligation and intended CRM values before a possibly ambiguous response.
-  if(p.outcome==="success" && (p.missing.length || (p.returns.length && !p.missing.length))) await rememberRemainder(l,n,p);
+  if(p.partial) await rememberRemainder(l,n,p);
   state.uuid=p.uuid;state.pending=changes;state.issue=undefined;
   await save(stateKey(id),state);
   const wrote=await patchLead(l,changes,stage);

@@ -774,6 +774,7 @@ def ingest(db, form, stamp, *, observed_pipelines=None):
                             j.snapshot,j.plan,j.recipient_key,j.rendered=None,None,"",""
                     if not j:
                         for old in previous:
+                            if doc.id == "legacy-shipped" and old.occurrence.startswith("cdek:"): continue
                             if old.state in ("ready","blocked"):
                                 old.state,old.reason="cancelled","new_stage_entry"
                         db.add(Job(rule_id=doc.id,lead_id=event["lead_id"],occurrence=occurrence,due_at=stage_due(event["source_at"],r),source_at=event["source_at"],snapshot=None));count+=1
@@ -912,6 +913,37 @@ def reconcile(db, c=None):
             log.warning("Review proof check deferred for job=%s: %s", j.id, type(exc).__name__)
 
 
+def cdek_shipping_lead(job, lead):
+    """Use the verified CDEK shipment for this specific notice, including the final pre-send check."""
+    if job.rule_id != "legacy-shipped":
+        return lead
+    numbers = entries(lead, 3134117)
+    number = str(numbers[0].get("value", "")).strip() if len(numbers) == 1 else ""
+    if not job.occurrence.startswith("cdek:"):
+        # A verified shipment gets its own occurrence. Preserve unrelated legacy jobs.
+        carrier = entries(lead, 3134115)
+        if number and (not carrier or any(row.get("value") == "СДЭК" for row in carrier)):
+            raise ValueError("Уведомление обрабатывается по подтверждённой накладной СДЭК")
+        return lead
+    from app.reservation_reminders import ReminderSettings
+    parcel = job.occurrence.split(":", 1)[1]
+    url = f"https://mansband-kassa.ru/api/cdek/shipping-check/{job.lead_id}/{parcel}"
+    try:
+        check = httpx.get(url, headers={"X-Reminder-Key": ReminderSettings().admin_key.get_secret_value()},
+                          timeout=10, follow_redirects=False)
+        check.raise_for_status()
+        verified = check.json().get("number")
+    except (httpx.HTTPError, ValueError):
+        raise ValueError("Не удалось проверить накладную перед отправкой") from None
+    if not number or verified != number:
+        raise ValueError("Текущая накладная не подтверждена к уведомлению")
+    old = entries(lead, 3133923)
+    if old and (len(old) != 1 or str(old[0].get("value") or "").strip() not in ("", number)):
+        raise ValueError("Номера доставки в карточке не совпадают")
+    fields = [f for f in lead.get("custom_fields_values") or [] if f.get("field_id") != 3133923]
+    return {**lead, "custom_fields_values": [*fields, {"field_id": 3133923, "values": [{"value": number}]}]}
+
+
 def refresh_message_body(db, job, lead, rule, started):
     body = render(lead, rule)
     if body == job.rendered:
@@ -962,6 +994,7 @@ def send(db,j,c,stamp):
         if str(calendar_date(lead,r.trigger.field))!=j.occurrence:
             j.state,j.reason="cancelled","date_changed";db.commit();return
     try:
+        lead=cdek_shipping_lead(j,lead)
         validate_catalog(r,catalog(c))
         routing=j.snapshot["routing"] if j.snapshot else document_routing(db, doc)
         plan,key=make_plan(db,c,lead,r,routing)
@@ -1005,6 +1038,7 @@ def send(db,j,c,stamp):
                 if not any(all(candidate.get(k) == route.get(k) for k in ("transport", "channelId", "recipient"))
                            for candidate in fresh_plan):
                     raise ValueError("Канал или адрес получателя изменился перед отправкой")
+                fresh=cdek_shipping_lead(j,fresh)
                 refresh_message_body(db, j, fresh, r, started)
                 if r.trigger.type=="date" and date_due(fresh,r)!=due: raise ValueError("Дата изменилась")
                 current=now()
@@ -1246,6 +1280,48 @@ async def friday_webhook(secret: str, request: Request):
 
 
 router=APIRouter(prefix="/internal/templates",dependencies=[Depends(authorized)])
+
+
+class ShipmentNotice(BaseModel):
+    lead_id: int = Field(gt=0)
+    uuid: uuid.UUID
+    number: str = Field(pattern=r"^[0-9]{5,20}$")
+    source_at: int = Field(gt=0)
+
+
+@router.post("/cdek-shipment")
+def register_cdek_shipment(body: ShipmentNotice, db=Depends(session), c=Depends(client)):
+    if Settings().executor != "live":
+        raise HTTPException(503, "Исполнитель уведомлений выключен")
+    # Same lock as send/ingest: a legacy notification cannot be claimed during the handoff.
+    db.execute(text("select pg_advisory_xact_lock(:key)"), {"key": LOCK})
+    doc = db.get(Document, "legacy-shipped")
+    if not doc or not doc.active or not doc.active.get("enabled"):
+        raise HTTPException(409, "Шаблон отправки выключен")
+    rule = Rule(**doc.active)
+    lead = c.get(f"/api/v4/leads/{body.lead_id}")
+    vals = entries(lead, 3134117)
+    if len(vals) != 1 or str(vals[0].get("value")) != body.number or not matches(lead, rule):
+        raise HTTPException(409, "Изменились условия отправки")
+    occurrence = "cdek:" + str(body.uuid)
+    previous = list(db.scalars(select(Job).where(Job.rule_id == doc.id, Job.lead_id == body.lead_id)))
+    for job in previous:
+        if job.occurrence == occurrence:
+            return {"ok": True, "reused": True}
+        attempted = db.scalar(select(Attempt.id).where(Attempt.job_id == job.id,
+                              Attempt.state != "skipped").limit(1)) is not None
+        if attempted and (re.search(r"(?<![0-9])" + re.escape(body.number) + r"(?![0-9])", job.rendered or "")
+                          or (not job.rendered and job.state in ("inflight", "uncertain", "pending"))):
+            return {"ok": True, "reused": True}
+    for job in previous:
+        if job.state in ("ready", "blocked") and not db.scalar(select(Attempt.id).where(Attempt.job_id == job.id).limit(1)):
+            job.state, job.reason = "cancelled", "verified_cdek_shipment"
+    when = now()
+    db.add(Job(rule_id=doc.id, lead_id=body.lead_id, occurrence=occurrence,
+               source_at=datetime.fromtimestamp(body.source_at, timezone.utc), due_at=stage_due(when, rule),
+               state="ready", reason=""))
+    db.commit()
+    return {"ok": True, "reused": False}
 
 
 class Change(BaseModel):
