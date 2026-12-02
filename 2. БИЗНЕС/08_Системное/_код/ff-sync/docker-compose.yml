@@ -27,7 +27,7 @@ services:
     volumes:
       - ff_data:/data
     ports:
-      - "8787:8787"
+      - "127.0.0.1:8787:8787"
     command: python -m uvicorn web:app --host 0.0.0.0 --port 8787
 
   edge:
@@ -39,6 +39,8 @@ services:
     volumes:
       - ./edge/nginx.conf:/etc/nginx/conf.d/default.conf:ro
       - ./edge/certs:/etc/nginx/certs:ro
+      - /etc/letsencrypt/live/berezagrp.ru:/etc/letsencrypt/live/berezagrp.ru:ro
+      - /etc/letsencrypt/archive/berezagrp.ru:/etc/letsencrypt/archive/berezagrp.ru:ro
       - ./edge/acme:/var/www/certbot:ro
     depends_on:
       - web
