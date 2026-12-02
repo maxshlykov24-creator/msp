@@ -27,6 +27,132 @@ class Client:
     def __init__(self,r):self.wz=Wz(r)
     def get(self,path):return {'id':123}
 
+@pytest.fixture
+def native(db):
+    from app.message_templates import OutboundEvidence
+    from types import SimpleNamespace
+    OutboundEvidence.__table__.create(db.get_bind())
+    j=job(db)
+    j.contact_id=9
+    lead={'id':j.lead_id,'pipeline_id':10730010,'status_id':89984117,
+          '_embedded':{'contacts':[{'id':9,'is_main':True}]},'custom_fields_values':[]}
+    route=j.snapshot['routes'][0]
+    number=route['recipient']['phone']
+    talk={'talk_id':44,'contact_id':9,'entity_type':'lead','entity_id':j.lead_id,
+          'origin':'com.wazzup24.tgapi','source_id':42,'status':'in_work','chat_id':'amo-chat'}
+    from app.stage_notifications import ORIGINS
+    talk['origin']=next(k for k in ORIGINS if ORIGINS[k]=='telegram')
+    history=[]
+    events=[]
+    calls=[]
+    def get(path,**params):
+        if path==f'/api/v4/leads/{j.lead_id}': return lead
+        if path=='/api/v4/contacts/9':
+            return {'custom_fields_values':[{'field_code':'PHONE','values':[{'value':number}]}]}
+        if path=='/api/v4/talks': return {'_embedded':{'talks':history}}
+        if path=='/api/v4/events': return {'_embedded':{'events':events}}
+        if path=='/api/v4/talks/44': return talk
+        raise AssertionError(path)
+    def patch(path,json):
+        assert path==f'/api/v4/leads/{j.lead_id}'
+        lead.update(json)
+        return httpx.Response(200,request=httpx.Request('PATCH','https://crm.test'))
+    def post(path,json):
+        calls.append((path,json))
+        return httpx.Response(202)
+    c=Client(())
+    c.get=get
+    c.amo=SimpleNamespace(patch=patch,post=post)
+    db.add(m.Control(id=m.DEAL_ROUTING,data={'test_lead_id':j.lead_id,'field':8,'channels':{
+        'telegram':{'bot':21,'channel':route['channelId'],'source':42}}}))
+    db.commit()
+    def echo(status='sent',error=''):
+        from app.message_templates import record_outbound
+        from app.reservation_reminders import record_events
+        msg={'messageId':'native-id','chatId':'resolved','channelId':route['channelId'],
+             'chatType':'telegram','contact':{'phone':number},'text':j.snapshot['text'],'isEcho':True,
+             'dateTime':m.now().isoformat(),'status':status,'error':{'error':error}}
+        body={'messages':[msg]}
+        record_events(db,body)
+        record_outbound(db,body)
+        m.record_messages(db,body)
+        events.append({'type':'outgoing_chat_message','entity_type':'lead','entity_id':talk['entity_id'],
+            'value_after':[{'message':{'talk_id':44,'origin':talk['origin']}}]})
+    return SimpleNamespace(j=j,c=c,lead=lead,talk=talk,history=history,events=events,calls=calls,echo=echo)
+
+def test_native_text_is_sent_once_from_original_lead_and_photo_to_proven_chat(db,native):
+    n=native
+    assert m.send_part(db,n.j,n.c,0,'text','asset')=='pending'
+    assert n.calls==[('/api/v4/bots/21/run',{'entity_type':'leads','entity_id':123})]
+    assert m.send_part(db,n.j,n.c,0,'text','asset')=='pending'
+    m.reconcile(db,n.c)
+    assert n.j.sent_at is None and not n.c.wz.posts
+    n.echo()
+    m.reconcile(db,n.c)
+    assert n.j.state=='photo_ready' and n.j.snapshot['routes'][0]['deal_talk_id']==44
+    p=db.scalar(select(m.Part))
+    confirmed=db.get(m.Control,'confirmed-'+p.crm_id)
+    confirmed.data={'at':(m.now()-timedelta(seconds=30)).isoformat()};db.commit()
+    def photo(path,json,**options):
+        n.c.wz.posts.append(json)
+        return httpx.Response(201,json={'messageId':'photo'})
+    n.c.wz.post=photo
+    assert m.send_part(db,n.j,n.c,0,'photo','asset')=='pending'
+    assert n.c.wz.posts[0]['chatId']=='resolved' and 'phone' not in n.c.wz.posts[0]
+    assert len(n.calls)==1
+
+def test_native_accepted_or_echo_on_other_lead_does_not_send_photo_or_repeat(db,native):
+    n=native
+    assert m.send_part(db,n.j,n.c,0,'text','asset')=='pending'
+    n.talk['entity_id']=456
+    n.echo()
+    m.reconcile(db,n.c)
+    assert not n.j.sent_at and n.j.state=='attention' and n.j.reason=='campaign_chat_binding_changed'
+    assert m.send_part(db,n.j,n.c,1,'text','asset')=='halt'
+    assert not n.c.wz.posts and len(n.calls)==1
+
+def test_open_chat_on_another_lead_skips_route_before_first_send(db,native):
+    n=native
+    n.history.append({**n.talk,'entity_id':456})
+    assert m.send_part(db,n.j,n.c,0,'text','asset')=='absent'
+    assert not n.calls and not n.c.wz.posts and not n.lead['custom_fields_values']
+
+@pytest.mark.parametrize('error',['BAD_CONTACT','CHANNEL_TGAPI_PHONE_NOT_OCCUPIED'])
+def test_native_definitive_rejection_preserves_next_route(db,native,error):
+    n=native
+    assert m.send_part(db,n.j,n.c,0,'text','asset')=='pending'
+    n.echo('error',error)
+    m.reconcile(db,n.c)
+    assert n.j.state=='prepared' and n.j.snapshot['next_route_position']==1
+    assert db.scalar(select(m.Part)).reason==error
+
+def test_native_restriction_stops_campaign_even_when_crm_event_is_delayed(db,native):
+    n=native
+    m.send_part(db,n.j,n.c,0,'text','asset')
+    n.echo('error','CHANNEL_BLOCKED')
+    n.events.clear()
+    m.reconcile(db,n.c)
+    assert m.account_halt(db) and not n.j.sent_at and not n.c.wz.posts
+
+def test_existing_text_field_is_preserved_and_no_bot_runs(db,native):
+    n=native
+    n.lead['custom_fields_values']=[{'field_id':8,'values':[{'value':'another workflow'}]}]
+    assert m.send_part(db,n.j,n.c,0,'text','asset')=='halt'
+    assert n.j.reason=='campaign_text_field_in_use' and not n.calls
+    assert n.lead['custom_fields_values'][0]['values'][0]['value']=='another workflow'
+
+def test_native_photo_stops_when_chat_moves_after_text_confirmation(db,native):
+    n=native
+    m.send_part(db,n.j,n.c,0,'text','asset')
+    n.echo()
+    m.reconcile(db,n.c)
+    text=db.scalar(select(m.Part))
+    confirmation=db.get(m.Control,'confirmed-'+text.crm_id)
+    confirmation.data={'at':(m.now()-timedelta(seconds=30)).isoformat()};db.commit()
+    n.talk['entity_id']=456
+    assert m.send_part(db,n.j,n.c,0,'photo','asset')=='halt'
+    assert n.j.reason=='campaign_chat_binding_changed' and not n.c.wz.posts
+
 def test_migration_pauses_unclaimed_message_and_can_resume(db):
     j=job(db);c=Client((201,))
     c.get=lambda path:{'id':123,'_embedded':{'tags':[{'name':'MB_MIGRATION_IN_PROGRESS'}]}}

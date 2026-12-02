@@ -33,12 +33,15 @@ PERSON_ATTENTION = (
     'ambiguous_crm_contacts', 'channel_not_active', 'photo_delay_exceeded', 'photo_next_day_forbidden',
     'interrupted_or_unknown_send', 'network_result_unknown', 'provider_confirmation_missing',
     'provider_bad_contact', 'provider_result_unknown', 'late_text_confirmation', 'contact_phone_changed', 'campaign_stage_changed',
+    'no_safe_campaign_chat', 'campaign_chat_binding_changed', 'campaign_text_field_in_use',
 )
 BUNDLE_STATES = ('prepared', 'pending', 'inflight', 'photo_ready', 'crm_inflight')
 ACCOUNT_ERRORS = {'SPAM', 'MESSAGES_IS_SPAM', 'CHANNEL_BLOCKED', 'CHANNEL_LIMIT_EXCEEDED'}
 PLAN_START = date(2026, 12, 2)
 DAILY_RECIPIENT_TARGET = 70
 PHOTO_TIMEOUT = httpx.Timeout(25, read=90)
+DEAL_ROUTING = 'collection-deal-routing'
+NATIVE_TEXT = 'campaign_deal_text'
 
 def account_halt(db):
     row=db.get(Control,'campaign-halt')
@@ -206,6 +209,11 @@ def record_messages(db,body):
     for m in body.get('messages') or []:
         if m.get('isEcho') is True and m.get('messageId') and m.get('chatId'):
             p=db.scalar(select(Part).where(Part.message_id==str(m['messageId'])))
+            if (not p and len(str(m['messageId']))<=100 and not m.get('isEdited') and
+                    not m.get('isDeleted') and isinstance(m.get('text'),str)):
+                p = match_native_callback(db, m)
+                if p:
+                    p.message_id = str(m['messageId'])
             if p:
                 j=db.get(Recipient,p.recipient_id)
                 snapshot=json.loads(json.dumps(j.snapshot))
@@ -227,17 +235,25 @@ def record_messages(db,body):
         if stamp.tzinfo is None or stamp>now()+timedelta(minutes=5): continue
         matches=[]
         identity_ids=[identity_key(str(m.get('chatType'))+':'+k,str(m.get('chatId'))) for k in ('chatId','phone','username')]
+        incoming_phone=(m.get('contact') or {}).get('phone')
+        if incoming_phone:
+            identity_ids.append(identity_key(str(m.get('chatType'))+':phone',incoming_phone))
         candidate_ids=set(db.scalars(select(Identity.recipient_id).where(Identity.id.in_(identity_ids))))
         candidate_ids.update(db.scalars(select(Recipient.id).where(Recipient.test==True)))
         for j in db.scalars(select(Recipient).where(Recipient.id.in_(candidate_ids))):
             started=db.scalar(select(Part).where(Part.recipient_id==j.id,Part.kind=='text',or_(
                 Part.state.in_(['pending','sent','unknown']),
+                (Part.state=='inflight') & (Part.reason==NATIVE_TEXT),
                 (Part.state=='absent') & (Part.reason=='BAD_CONTACT'),
             )).order_by(Part.at))
             if not started or stamp<aware(started.at): continue
-            for route in j.snapshot['routes']:
+            for position,route in enumerate(j.snapshot['routes']):
                 ids={str(v) for v in route['recipient'].values()} | {route.get('resolved_chat_id','')}
-                if route['channelId']==m.get('channelId') and route['transport']==m.get('chatType') and str(m.get('chatId')) in ids:
+                # The first reply can reach us before the outgoing webhook resolves the messenger chat ID.
+                same_native_phone=(started.reason==NATIVE_TEXT and position==started.position
+                                   and bool(incoming_phone) and key(incoming_phone)==j.person)
+                if (route['channelId']==m.get('channelId') and route['transport']==m.get('chatType')
+                        and (str(m.get('chatId')) in ids or same_native_phone)):
                     matches.append(j);break
         if len(matches)!=1: continue
         j=matches[0]; category=classify(m.get('text'))
@@ -251,8 +267,16 @@ def record_messages(db,body):
             if row is None: db.add(Control(id='unsubscribe-'+j.person,data={'at':stamp.isoformat()}))
         db.commit()
 
-def bad_contact(db, j, p):
-    p.reason = 'BAD_CONTACT'
+def finish_routes(db,j):
+    restricted=db.scalar(select(Part.id).where(Part.recipient_id==j.id,Part.reason.startswith('preflight_deal_')).limit(1))
+    if restricted:
+        stop(db,j,'no_safe_campaign_chat')
+    else:
+        j.state,j.reason='unreachable','all_recipients_absent'
+        db.commit()
+
+def bad_contact(db, j, p, code='BAD_CONTACT'):
+    p.reason = code
     if p.kind != 'text':
         p.state = 'error'
         stop(db, j, 'provider_bad_contact')
@@ -263,7 +287,8 @@ def bad_contact(db, j, p):
     if j.replied_at or db.get(Control, 'unsubscribe-'+j.person):
         j.state, j.reason = 'reply_handoff', ''
     elif (j.state in ('pending','inflight') or
-          (j.state == 'attention' and j.reason in ('provider_bad_contact','provider_confirmation_missing'))):
+          (j.state == 'attention' and j.reason in ('provider_bad_contact','provider_confirmation_missing',
+                                                   'provider_result_unknown','network_result_unknown'))):
         other = db.scalar(select(Part.id).where(Part.recipient_id==j.id, Part.kind=='text',
                                                  Part.id!=p.id, Part.state!='absent').limit(1))
         if j.sent_at or other:
@@ -272,11 +297,80 @@ def bad_contact(db, j, p):
             j.snapshot = {**j.snapshot, 'next_route_position':p.position+1}
             j.state, j.reason = 'prepared', ''
         else:
-            j.state, j.reason = 'unreachable', 'all_recipients_absent'
+            finish_routes(db,j)
     db.commit()
     return 'absent' if j.state == 'prepared' else 'halt'
 
-def reconcile(db):
+def match_native_callback(db, message):
+    from app.message_templates import body_hash, recipient_hash
+    try:
+        at = datetime.fromisoformat(message['dateTime'].replace('Z','+00:00'))
+    except (AttributeError, KeyError, ValueError):
+        return None
+    if not at.tzinfo or not message.get('chatId'):
+        return None
+    contact = message.get('contact') or {}
+    addresses = {recipient_hash('chatId',message['chatId']), recipient_hash('phone',contact.get('phone')),
+                 recipient_hash('username',contact.get('username'))}
+    if message.get('chatType')=='whatsapp':
+        addresses.add(recipient_hash('phone',message['chatId']))
+    matches = []
+    for p in db.scalars(select(Part).where(Part.reason==NATIVE_TEXT, Part.message_id=='',
+            Part.at.between(at-timedelta(minutes=5),at+timedelta(seconds=60)))):
+        j = db.get(Recipient,p.recipient_id)
+        route = j.snapshot['routes'][p.position]
+        if (route['channelId']==message.get('channelId') and route['transport']==message.get('chatType')
+            and body_hash(j.snapshot['text'])==body_hash(message['text'])
+            and any(recipient_hash(k,v) in addresses for k,v in route['recipient'].items() if v)):
+            matches.append(p)
+    return matches[0] if len(matches)==1 else None
+
+def bound_native_echo(db, c, j, p):
+    from app import message_templates as templates
+    from app.stage_notifications import ORIGINS
+    route = j.snapshot['routes'][p.position]
+    start = aware(p.at)
+    addresses = {templates.recipient_hash(k,v) for k,v in route['recipient'].items() if v}
+    evidence = templates.OutboundEvidence
+    echoes = [e for e in db.scalars(select(evidence).where(
+        evidence.channel==route['channelId'], evidence.transport==route['transport'],
+        evidence.body_hash==templates.body_hash(j.snapshot['text']), evidence.status!='changed',
+        evidence.at.between(start-timedelta(seconds=60),start+timedelta(minutes=5)),
+        evidence.received_at>=start)) if addresses.intersection(e.recipients)]
+    if len(echoes)!=1 or (p.message_id and p.message_id!=echoes[0].id):
+        return None
+    echo = echoes[0]
+    if db.scalar(select(Part.id).where(Part.message_id==echo.id, Part.id!=p.id).limit(1)):
+        return None
+    when = int(aware(echo.at).timestamp())
+    events = templates.all_pages(c,'/api/v4/events','events',**{
+        'filter[entity]':'contact', 'filter[entity_id]':j.contact_id, 'filter[type]':'outgoing_chat_message',
+        'filter[created_at][from]':max(int(start.timestamp())-2,when-3),
+        'filter[created_at][to]':when+(62 if echo.transport=='whatsapp' else 5)})
+    talks = {(ev.get('entity_id'),v['message'].get('talk_id')) for ev in events for v in ev.get('value_after') or []
+             if ev.get('type')=='outgoing_chat_message' and ev.get('entity_type')=='lead'
+             and ORIGINS.get((v.get('message') or {}).get('origin'))==echo.transport}
+    if len(talks)!=1:
+        return None
+    owner, talk_id = talks.pop()
+    if owner!=j.lead_id:
+        p.state = 'error'
+        stop(db,j,'campaign_chat_binding_changed')
+        return None
+    if not talk_id:
+        return None
+    talk = c.get(f'/api/v4/talks/{talk_id}')
+    if not campaign_talk_matches(talk, j, route):
+        return None
+    return echo, talk_id
+
+def campaign_talk_matches(talk, j, route):
+    from app.stage_notifications import ORIGINS
+    return (talk.get('entity_type')=='lead' and talk.get('entity_id')==j.lead_id
+            and talk.get('contact_id')==j.contact_id and ORIGINS.get(talk.get('origin'))==route['transport']
+            and talk.get('source_id')==route.get('deal_source_id'))
+
+def reconcile(db, c=None):
     from app.reservation_reminders import ReminderEvent
     for j in db.scalars(select(Recipient).where(Recipient.state=='crm_inflight')):
         stamp=j.snapshot.get('crm_claim_at')
@@ -286,6 +380,23 @@ def reconcile(db):
     for p in db.scalars(select(Part).join(Recipient, Recipient.id==Part.recipient_id).where(
             or_(Part.state.in_(['inflight','pending','unknown']), legacy_bad_contact))):
         j=db.get(Recipient,p.recipient_id)
+        if p.reason==NATIVE_TEXT:
+            if p.message_id and db.scalar(select(ReminderEvent.key).where(ReminderEvent.message_id==p.message_id,
+                    ReminderEvent.status=='error',ReminderEvent.error_code.in_(ACCOUNT_ERRORS)).limit(1)):
+                if not db.get(Control,'campaign-halt'):
+                    db.add(Control(id='campaign-halt',data={'reason':'asynchronous_provider_restriction','at':now().isoformat()}))
+                    db.commit()
+            proof = bound_native_echo(db,c,j,p) if c else None
+            if not proof:
+                if p.state!='error' and now()-aware(p.at)>timedelta(minutes=5):
+                    stop(db,j,'provider_confirmation_missing')
+                continue
+            echo, talk_id = proof
+            p.message_id = echo.id
+            routes = [dict(r) for r in j.snapshot['routes']]
+            routes[p.position]['deal_talk_id'] = talk_id
+            j.snapshot = {**j.snapshot,'routes':routes}
+            db.commit()
         if not p.message_id:
             if p.state == 'error':
                 if p.reason == 'BAD_CONTACT':
@@ -300,7 +411,7 @@ def reconcile(db):
         errors = {e.error_code for e in events if e.status == 'error'}
         if errors & ACCOUNT_ERRORS and not db.get(Control, 'campaign-halt'):
             db.add(Control(id='campaign-halt', data={'reason':'asynchronous_provider_restriction','at':now().isoformat()}))
-        if any(e.status in SUCCESS for e in events):
+        if any(e.status in SUCCESS for e in events) or (p.reason==NATIVE_TEXT and echo.status in SUCCESS):
             p.state='sent'
             if p.kind=='text':
                 j.sent_at=j.sent_at or p.at
@@ -314,12 +425,62 @@ def reconcile(db):
             else:
                 j.state, j.reason = 'complete', ''
             db.commit()
-        elif errors == {'BAD_CONTACT'}:
-            bad_contact(db, j, p)
+        elif errors == {'BAD_CONTACT'} or (p.reason==NATIVE_TEXT and len(errors)==1 and errors<=ABSENT):
+            bad_contact(db, j, p, next(iter(errors)))
         elif errors:
             p.state = 'error'
             stop(db, j, 'provider_delivery_error')
         elif p.state != 'error' and now()-aware(p.at)>timedelta(minutes=5): stop(db,j,'provider_confirmation_missing')
+
+def prepare_campaign_bot(db, j, c, route, position, config):
+    from app.message_templates import entries
+    from app.reservation_reminders import primary_contact
+    from app.review_conversations import native_route
+    path = f'/api/v4/leads/{j.lead_id}'
+    def valid(lead):
+        return (lead.get('id')==j.lead_id and lead.get('pipeline_id')==10730010
+                and lead.get('status_id')==89984117 and primary_contact(lead)==j.contact_id
+                and not migration_blocked(lead))
+    lead = c.get(path, **{'with':'contacts'})
+    if not valid(lead):
+        stop(db,j,'campaign_chat_binding_changed')
+        return None,'halt'
+    contact = c.get(f'/api/v4/contacts/{j.contact_id}')
+    phones = {key(v['value']) for field in contact.get('custom_fields_values') or []
+              if field.get('field_code')=='PHONE' for v in field.get('values') or [] if v.get('value')}
+    if phones!={j.person}:
+        stop(db,j,'contact_phone_changed')
+        return None,'halt'
+    bot,reason = native_route(c,lead,route,config)
+    if not bot:
+        if reason=='native_channel_unmapped':
+            stop(db,j,'campaign_source_unconfigured')
+            return None,'halt'
+        db.add(Part(recipient_id=j.id,position=position,kind='text',state='absent',
+                    reason='preflight_deal_'+reason,crm_id=f'{CAMPAIGN}-{j.id}-{position}-text'))
+        j.state='prepared'
+        db.commit()
+        return None,'absent'
+    field = config['field']
+    body = j.snapshot['text']
+    values = [v.get('value') for v in entries(lead,field) if v.get('value')]
+    if values and values not in ([body],[j.snapshot.get('prepared_deal_text')]):
+        stop(db,j,'campaign_text_field_in_use')
+        return None,'halt'
+    if values!=[body]:
+        r=c.amo.patch(path,json={'custom_fields_values':[{'field_id':field,'values':[{'value':body}]}]})
+        r.raise_for_status()
+    fresh=c.get(path,**{'with':'contacts'})
+    if not valid(fresh) or [v.get('value') for v in entries(fresh,field)]!=[body]:
+        stop(db,j,'campaign_chat_binding_changed')
+        return None,'halt'
+    db.refresh(j)
+    if j.state!='prepared' or j.replied_at or db.get(Control,'unsubscribe-'+j.person) or account_halt(db):
+        return None,'halt'
+    routes = [dict(r) for r in j.snapshot['routes']]
+    routes[position]['deal_source_id'] = config['channels'][route['transport']]['source']
+    j.snapshot = {**j.snapshot,'routes':routes,'prepared_deal_text':body}
+    return bot,None
 
 def send_part(db,j,c,position,kind,asset):
     db.refresh(j)
@@ -341,7 +502,7 @@ def send_part(db,j,c,position,kind,asset):
         from app.reservation_reminders import ReminderEvent
         revised = db.scalar(select(Part).join(ReminderEvent, ReminderEvent.message_id==Part.message_id).where(
             Part.recipient_id==j.id, Part.kind=='text', Part.position<position, Part.state=='absent',
-            Part.reason=='BAD_CONTACT', Part.message_id!='', or_(ReminderEvent.status.in_(SUCCESS),
+            Part.reason.in_(ABSENT | {'BAD_CONTACT'}), Part.message_id!='', or_(ReminderEvent.status.in_(SUCCESS),
                 (ReminderEvent.status=='error') & (ReminderEvent.error_code!='BAD_CONTACT'))).limit(1))
         if revised:
             revised.state, j.state, j.reason = 'pending', 'pending', ''
@@ -383,11 +544,41 @@ def send_part(db,j,c,position,kind,asset):
             return 'halt'
         if j.state!='prepared' or account_halt(db):
             return 'halt'
-    p=Part(recipient_id=j.id,position=position,kind=kind,state='inflight',crm_id=f'{CAMPAIGN}-{j.id}-{position}-{kind}')
+    routing = db.get(Control,DEAL_ROUTING) if kind=='text' else None
+    bot = None
+    if routing and ((not j.test and j.campaign==CAMPAIGN and routing.data.get('enabled')) or
+                    (j.test and routing.data.get('test_lead_id')==j.lead_id)):
+        bot,outcome = prepare_campaign_bot(db,j,c,route,position,routing.data)
+        if outcome:
+            return outcome
+    recipient = route['recipient']
+    if kind=='photo' and sent.reason==NATIVE_TEXT:
+        talk_id = route.get('deal_talk_id')
+        talk = c.get(f'/api/v4/talks/{talk_id}') if talk_id else {}
+        if not campaign_talk_matches(talk,j,route) or talk.get('status')!='in_work':
+            stop(db,j,'campaign_chat_binding_changed')
+            return 'halt'
+        chat_id = route.get('resolved_chat_id') or recipient.get('chatId')
+        if not chat_id:return 'halt'
+        recipient = {'chatId':chat_id}
+    p=Part(recipient_id=j.id,position=position,kind=kind,state='inflight',reason=NATIVE_TEXT if bot else '',
+           crm_id=f'{CAMPAIGN}-{j.id}-{position}-{kind}')
     db.add(p);j.state='inflight';db.commit()
-    payload={'channelId':route['channelId'],'chatType':route['transport'],**route['recipient'],'clearUnanswered':False,'crmMessageId':p.crm_id}
+    payload={'channelId':route['channelId'],'chatType':route['transport'],**recipient,'clearUnanswered':False,'crmMessageId':p.crm_id}
     payload.update({'text':j.snapshot['text']} if kind=='text' else {'contentUri':asset})
     try:
+        if bot:
+            r=c.amo.post(f'/api/v4/bots/{bot}/run',json={'entity_type':'leads','entity_id':j.lead_id})
+            if r.status_code==202:
+                p.state,j.state='pending','pending'
+                db.commit()
+                return 'pending'
+            p.state='unknown'
+            if r.status_code in (401,403,429):
+                if not db.get(Control,'campaign-halt'):
+                    db.add(Control(id='campaign-halt',data={'reason':f'crm_http_{r.status_code}','at':now().isoformat()}))
+            stop(db,j,'provider_result_unknown')
+            return 'halt'
         # Allow time for Wazzup to fetch a photo before returning the receipt.
         options = {'timeout': PHOTO_TIMEOUT} if kind == 'photo' else {}
         r=c.wz.post('/message',json=payload,**options)
@@ -409,7 +600,9 @@ def send_part(db,j,c,position,kind,asset):
         else:
             stop(db,j,code if re.fullmatch('[A-Z_]{1,90}',code) else p.reason)
     except httpx.HTTPError:
-        p.state='unknown';p.reason='network_result_unknown';stop(db,j,p.reason)
+        p.state='unknown'
+        if not bot:p.reason='network_result_unknown'
+        stop(db,j,'network_result_unknown')
     return 'halt'
 
 def dispatch(db,j,c,asset):
@@ -481,7 +674,7 @@ def dispatch(db,j,c,asset):
             j.snapshot = {**j.snapshot, 'next_route_position':pos}
             db.commit()
         if outcome!='absent':return
-    j.state,j.reason='unreachable','all_recipients_absent';db.commit()
+    finish_routes(db,j)
 
 def handle_replies(db,c):
     for j in db.scalars(select(Recipient).where(Recipient.replied_at.is_not(None),Recipient.moved==False)):
@@ -561,7 +754,7 @@ def tick(asset):
                 c=Clients(db,ReminderSettings())
                 try:
                     dismiss_person_halt(db)
-                    reconcile(db);handle_replies(db,c);sync_reply_notes(db,c)
+                    reconcile(db,c);handle_replies(db,c);sync_reply_notes(db,c)
                     production_tick(db,c,asset)
                     for j in db.scalars(select(Recipient).where(Recipient.state.in_(['prepared','photo_ready'])).order_by(Recipient.due_at)):
                         dispatch(db,j,c,asset)
