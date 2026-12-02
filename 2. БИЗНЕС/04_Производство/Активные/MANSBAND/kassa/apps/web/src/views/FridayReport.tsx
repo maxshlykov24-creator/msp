@@ -6,7 +6,9 @@ type PaymentIssue = {
   number: number; reason: string; cash_kopecks: number; ledger_entries: number;
   ledger_kopecks: number; order_paid_kopecks: number | null;
 };
-type Row = {
+type Sale = { source: "crm" | "kassa" | "demand" | "retaildemand"; at: string; lead?: number; number?: number; document?: string; net?: number; match?: "lead" | "contact" | "phone" };
+export type PersonResult = { name?: string; contact_id?: number; sales?: Sale[]; person_sales?: Sale[]; person_reply?: string };
+type Row = PersonResult & {
   id: number; state: string; outcome?: string; pipeline?: string; created?: string;
   sent_at: string | null; reply: string | null; category?: string; flags: string[];
   related: number[]; issues: PaymentIssue[]; reason: string; copies?: number;
@@ -14,7 +16,7 @@ type Row = {
 export type FridaySnapshot = {
   friday_rows: Row[]; pipelines: { view: string; name: string; count: number }[];
   stats: Record<string, number | null>; source_at: string; purchase_at: string;
-  purchase_rule: string; stale: boolean;
+  purchase_rule: string; stale: boolean; paid_buyers?: number;
 };
 
 const labels: Record<string, string> = {
@@ -44,6 +46,30 @@ const date = (s: string) => new Date(s).toLocaleString("ru-RU", { timeZone: "Eur
 const percent = (a: number, b: number) => b ? (a / b).toLocaleString("ru-RU", { style: "percent", maximumFractionDigits: 1 }) : "—";
 const dealUrl = (id: number) => "https://mansband.amocrm.ru/leads/detail/" + id;
 const size = 50;
+
+export function MailingPerson({ row }: { row: PersonResult }) {
+  const name = row.name?.trim();
+  if (row.contact_id) return <a href={"https://mansband.amocrm.ru/contacts/detail/" + row.contact_id} target="_blank" rel="noreferrer">
+    {name || "Контакт №" + row.contact_id} <ExternalLink size={13} aria-hidden="true" /></a>;
+  return name ? <strong>{name}</strong> : null;
+}
+
+export function MailingSales({ row }: { row: PersonResult }) {
+  const sales = row.sales?.length ? row.sales : row.person_sales;
+  if (!sales?.length) return null;
+  return <ul>{sales.map(s => {
+    const crm = s.source === "crm";
+    const label = crm ? "Успешная продажа в amoCRM" : s.source === "kassa" ? "Оплата в кассе" :
+      s.source === "demand" ? "Оплаченная отгрузка в МоёмСкладе" : "Розничный чек в МоёмСкладе";
+    const href = crm ? dealUrl(s.lead!) : s.source === "kassa" ? "#board/all/all/" + s.number :
+      "https://online.moysklad.ru/app/#" + s.source + "/edit?id=" + encodeURIComponent(s.document!);
+    return <li key={s.source + ":" + (s.document || s.lead)}>
+      <a href={href} target="_blank" rel="noreferrer">{label}{crm ? " №" + s.lead : s.source === "kassa" ? " №" + s.number : ""} <ExternalLink size={12} /></a>
+      {" · "}{date(s.at)}{s.net != null && " · " + money(s.net)}
+      {s.match && " · " + ({lead: "по заявке", contact: "по контакту", phone: "по телефону получателя"}[s.match])}
+    </li>;
+  })}</ul>;
+}
 
 export function FridayReport({ report: latest }: { report: FridaySnapshot }) {
   const [pinned, setPinned] = useState<FridaySnapshot | null>(null);
@@ -79,7 +105,7 @@ export function FridayReport({ report: latest }: { report: FridaySnapshot }) {
           <strong>{percent(count("won"), count("all"))}</strong><small>{count("won")} из {count("all")} рабочих заявок</small></button>
         {["received", "reply", "buyer"].map(key => <button className="mail-metric" key={key} onClick={() => go(key)}>
           <span>{titles[key]}</span><strong>{key === "reply" && count(key) > 0 ? "≥ " : ""}{count(key)}</strong>
-          <small>{key === "reply" ? "подтверждённых ответов" : key === "buyer" ? "по документам" : "по данным Wazzup"}</small>
+          <small>{key === "reply" ? "получателей с ответом" : key === "buyer" ? (report.paid_buyers == null ? "по документам" : "С подтверждённой оплатой: " + report.paid_buyers) : "по данным Wazzup"}</small>
         </button>)}
       </div>
       <section className="mail-panel"><h3>Успех по воронкам</h3>
@@ -101,14 +127,15 @@ export function FridayReport({ report: latest }: { report: FridaySnapshot }) {
         }} /></label></div>
       <section className="mail-panel mail-recipients"><h3>{titles[view]} <span>{filtered.length}</span></h3>
         {filtered.slice((current - 1) * size, current * size).map(row => <div className="mail-recipient" key={row.id}>
-          <div><a href={dealUrl(row.id)} target="_blank" rel="noreferrer">Сделка №{row.id}<ExternalLink size={13} /></a>
+          <div><MailingPerson row={row} /><a href={dealUrl(row.id)} target="_blank" rel="noreferrer">Заявка №{row.id}<ExternalLink size={13} /></a>
             {row.pipeline && <span>{row.pipeline} · {row.outcome === "won" ? "Успех" : titles[row.outcome ?? ""]}</span>}</div>
           <ul><li>{titles[row.state] ?? row.state}</li>{row.created && <li>Заявка {date(row.created)}</li>}
             {row.sent_at && <li>Отправлено {date(row.sent_at)}</li>}{row.reply && <li>Ответ {date(row.reply)}</li>}
-            {row.flags.includes("buyer") && <li>Покупка подтверждена</li>}
+            {!row.reply && row.person_reply && <li>Ответ в другой заявке {date(row.person_reply)}</li>}
             {reasons[row.reason] && <li>{reasons[row.reason]}</li>}
             {(row.copies ?? 0) > 1 && <li>Подтверждённых сообщений в сделке: {row.copies}</li>}
           </ul>
+          <MailingSales row={row} />
           {!!row.related.length && <div><span>Заявки того же контакта</span>{row.related.map(id =>
             <a key={id} href={dealUrl(id)} target="_blank" rel="noreferrer">№{id}<ExternalLink size={12} /></a>)}</div>}
           {row.issues.map((issue, i) => <ul key={i}><li>Касса №{issue.number} · {issueNames[issue.reason]}</li>

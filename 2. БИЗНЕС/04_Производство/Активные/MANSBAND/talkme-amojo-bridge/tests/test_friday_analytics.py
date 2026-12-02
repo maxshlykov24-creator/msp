@@ -66,10 +66,11 @@ def test_failed_refresh_preserves_snapshot_and_recovers(monkeypatch):
         connection.execute(text(f'create schema {schema}'))
     try:
         friday.camp.Base.metadata.create_all(engine, tables=[
-            friday.camp.Control.__table__, ReminderEvent.__table__, *friday.templates.TABLES])
+            friday.camp.Control.__table__, friday.camp.Recipient.__table__, friday.camp.Part.__table__,
+            ReminderEvent.__table__, *friday.templates.TABLES])
         at = datetime(2026, 11, 30, 15, tzinfo=timezone.utc)
         crm = [dict(id=44, created=int(at.timestamp()), contact=1, pipeline=8, stage=142, test=False)]
-        feed = {'at': at.isoformat(), 'promo_documents': [], 'promo_issues': []}
+        feed = {'at': at.isoformat(), 'promo_documents': [], 'promo_issues': [], 'report_sales': []}
         monkeypatch.setattr(friday.camp, 'now', lambda: at)
         monkeypatch.setattr(friday.camp, 'get_session_factory', lambda: factory)
         monkeypatch.setattr(friday, 'Clients', Mock())
@@ -103,3 +104,42 @@ def test_failed_refresh_preserves_snapshot_and_recovers(monkeypatch):
         with root.begin() as connection:
             connection.execute(text(f'drop schema {schema} cascade'))
         root.dispose()
+
+
+def test_people_buy_across_deals_repeats_payment_before_send_and_refunds():
+    from app.mailing_outcomes import people
+    at=datetime(2026,11,15,tzinfo=timezone.utc)
+    def stamp(days): return (at+timedelta(days=days)).isoformat()
+    def row(i,cid,day=0):
+        return dict(id=i,lead_id=i,contact_id=cid,sent_at=stamp(day),flags=['all','sent'],reply=None)
+    rows=[row(1,11),row(2,11,2),row(3,12),row(4,13),row(5,14),row(6,15),row(7,16),row(8,17)]
+    rows[1]['reply']=stamp(3)
+    contacts={cid:(str(cid),{str(cid)}) for cid in range(11,18)}
+    contacts[17]=('shared',{'16'})
+    deals=[dict(source='crm',lead=l,contact=c,at=stamp(4)) for l,c in [(100,11),(101,12),(102,13),(103,14)]]
+    def cash(l,day,net,person=''):
+        return dict(source='kassa',document=str(l),lead=l,number=l,at=stamp(day),net=net,person=person)
+    docs=[cash(101,-1,100),cash(102,1,0),cash(104,1,100,'15'),cash(105,1,100,'16'),
+          cash(106,0,500,'17'),cash(107,1,100,'17')]
+    people(rows,contacts,deals,docs,{103,107})
+    assert [r['id'] for r in rows if r['buyer']]==[1,6]
+    assert rows[0]['person_reply']==rows[1]['reply'] and rows[1]['person_sales']==rows[0]['sales']
+    assert rows[0]['sales'][0]['lead']==100 and [r['id'] for r in rows if 'reply' in r['flags']]==[2]
+    assert rows[5]['sales'][0]['source']=='kassa'
+
+
+def test_history_requires_same_talk_unique_outbound_and_no_intervening_message():
+    from app.mailing_outcomes import chat_events
+    now=datetime(2026,11,20,tzinfo=timezone.utc)
+    start=int(now.timestamp())-600
+    anchors=[dict(campaign='friday',id=1,lead=201,at=start,transport='telegram'),
+             dict(campaign='collection',id=2,lead=202,at=start,transport='telegram')]
+    def event(lead,offset,out,talk):
+        return dict(id=f'{lead}/{offset}/{talk}',entity_type='lead',entity_id=lead,created_at=start+offset,
+                    type='outgoing_chat_message' if out else 'incoming_chat_message',
+                    value_after=[{'message':{'talk_id':talk,'origin':'com.wazzup24-1'}}])
+    events=[event(201,0,True,9),event(201,10,False,91),event(201,18,False,9),event(202,0,True,10),
+            event(202,7,True,10),event(202,9,False,10)]
+    replies,state=chat_events(None,lambda *args:iter(events),anchors,{},now)
+    assert replies=={('friday',1):start+18}
+    assert len(state['events'])==6

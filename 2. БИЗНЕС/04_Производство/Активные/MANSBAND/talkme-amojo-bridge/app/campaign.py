@@ -923,15 +923,30 @@ class PromoPaymentIssue(BaseModel):
     order_paid_kopecks: int | None = None
 
 
+class MailingSale(BaseModel):
+    source: Literal['kassa','demand','retaildemand']
+    document: str
+    number: int
+    lead: int
+    person: str
+    at: datetime
+    net: int
+
+
 class PurchaseBatch(BaseModel):
     checked_at: datetime
     records: list[dict]
     promo_issues: list[PromoPaymentIssue] | None = None
+    report_sales: list[MailingSale] | None = None
     source: Literal['kassa'] = 'kassa'
 
 @router.post('/internal/templates/campaign/purchases',dependencies=[Depends(admin)])
 def purchase_feed(body: PurchaseBatch):
     if len(body.records)>10000 or len(body.promo_issues or [])>10000 or body.checked_at.tzinfo is None:raise HTTPException(400)
+    if body.report_sales is not None and (len(body.report_sales)>10000 or any(
+        s.at.tzinfo is None or s.at>body.checked_at or min(s.number,s.lead,s.net)<0 or not s.document or
+        (s.person and not re.fullmatch('[a-f0-9]{64}',s.person)) for s in body.report_sales)):
+        raise HTTPException(400,'Некорректный источник продаж')
     with get_session_factory()() as db:
         # A full verified feed replaces the previous observations atomically.
         db.execute(text('SELECT pg_advisory_xact_lock(674001953)'))
@@ -948,6 +963,7 @@ def purchase_feed(body: PurchaseBatch):
         update_audience_lifecycle(db, now())
         row.data={'at':body.checked_at.isoformat(),'source':'kassa','coverage':'observed_kassa_documents',
                   'result':result,'promo_documents':purchase_documents(body.records),
+                  **({'report_sales':[s.model_dump(mode='json') for s in body.report_sales]} if body.report_sales is not None else {}),
                   **({'promo_issues':[issue.model_dump() for issue in body.promo_issues]} if body.promo_issues is not None else {})};db.commit()
         return result
 

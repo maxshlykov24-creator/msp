@@ -9,6 +9,7 @@ from sqlalchemy import select, text
 from app import campaign as camp
 from app import message_templates as templates
 from app import mailing_analytics as reports
+from app import mailing_outcomes
 from app.reservation_reminders import Clients, ReminderSettings
 
 KEY = 'promo/' + templates.FRIDAY_ID
@@ -106,7 +107,7 @@ with mids as (
  on o.id='outgoing-proof-'||j.id and o.state='confirmed'
  where j.rule_id=:rule and j.occurrence not like 'test-%' and j.reason<>'explicit_test'
 )
-select m.id, e.id mid,e.at, greatest(case e.status when 'read' then 3 when 'delivered' then 2 when 'sent' then 1 else 0 end,
+select m.id, e.id mid,e.at,e.transport, greatest(case e.status when 'read' then 3 when 'delivered' then 2 when 'sent' then 1 else 0 end,
  coalesce((select max(case v.status when 'read' then 3 when 'delivered' then 2 when 'sent' then 1 else 0 end)
  from reservation_reminder_event v where v.message_id=m.mid),0)) as level
 from mids m join message_template_outbound_evidence e on e.id=m.mid and e.status<>'changed'
@@ -238,7 +239,7 @@ def collect():
             db.rollback()
             db.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ'))
             feed = reports.control(db, 'purchase-sync-verified')
-            if not feed.get('at') or 'promo_documents' not in feed or 'promo_issues' not in feed:
+            if not feed.get('at') or not {'promo_documents','promo_issues','report_sales'}<=feed.keys():
                 raise RuntimeError('Purchase or reconciliation feed unavailable')
             age = now - datetime.fromisoformat(feed['at'])
             if not -timedelta(minutes=1) <= age < STALE:
@@ -250,8 +251,13 @@ def collect():
             jobs = db.execute(text(reports.PROMOS), {'campaign':templates.FRIDAY_ID}).mappings().all()
             proofs = db.execute(text(PROOFS), {'rule':templates.FRIDAY_ID}).mappings().all()
             rows = assemble(crm,pipes,jobs,proofs,ids,feed,launch,deleted)
+            client=Clients(db,ReminderSettings())
+            try:
+                collection,history=mailing_outcomes.enrich(db,client,pages,crm,rows,jobs,proofs,ids,feed,prior.get('chat_history',{}),now)
+            finally:
+                client.close()
             snapshot = dict(through=int(now.timestamp()), full_date=full_date, crm=crm,
-                            at=now.isoformat(), purchase_at=feed['at'], rows=rows,
+                            at=now.isoformat(), purchase_at=feed['at'], rows=rows, collection=collection, chat_history=history,
                             pipelines={str(k):v for k,v in pipes.items()})
             record = db.get(camp.Control, STORE)
             if record is None:
@@ -291,7 +297,8 @@ def report(db, item, view, page, segment, lead):
     stale = bool(reports.control(db, FAILURE)) or camp.now()-datetime.fromisoformat(snap['at']) >= STALE
     result = dict(item=item, at=snap['at'], source_at=snap['at'], stats={k:counts[k] for k in allowed},
                   segments=[], conditions=[], purchase_at=snap['purchase_at'], purchase_known=True, reply_partial=True,
-                  purchase_rule='Заказ и проведённая отгрузка по этой сделке после сообщения, заказ оплачен, полный возврат исключён.',
+                  purchase_rule=mailing_outcomes.PURCHASE_RULE,
+                  paid_buyers=sum(any(s['source']!='crm' for s in r.get('sales',[])) for r in rows),
                   total=len(visible),page=page,size=reports.PAGE,items=visible[(page-1)*reports.PAGE:page*reports.PAGE],
                   stale=stale, pipelines=pipelines)
     if view == 'all' and not lead and not segment and page==1:

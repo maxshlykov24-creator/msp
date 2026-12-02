@@ -5,11 +5,11 @@ import { useAuth } from "../auth/AuthContext";
 import { DatePicker } from "../components/DatePicker";
 import { Button, Select } from "../components/ui";
 
-import { FridayReport, type FridaySnapshot } from "./FridayReport";
+import { FridayReport, MailingPerson, MailingSales, type FridaySnapshot, type PersonResult } from "./FridayReport";
 
 type Campaign = { key: string; name: string; created: string | null; finished: string | null; status: string };
-type Recipient = {
-  id: number; lead_id: number; state: string; reason: string; sent_at: string | null;
+type Recipient = PersonResult & {
+  id: number; lead_id: number; segment: number; state: string; reason: string; sent_at: string | null;
   reply: string | null; category: string | null; buyer: boolean | null; needs_review: boolean;
 };
 type Report = Partial<FridaySnapshot> & {
@@ -25,6 +25,7 @@ type Report = Partial<FridaySnapshot> & {
   size: number;
   total: number;
   items: Recipient[];
+  people_rows?: Recipient[];
 };
 
 const labels = {
@@ -94,6 +95,7 @@ function CampaignOverview({ report, openList }: { report: Report; openList: (res
         const partial = report.reply_partial && key === "reply" && !!value;
         let foot = value == null ? "Нет данных" : "";
         if (key === "sent") foot = "из " + count.format(report.stats.all ?? 0);
+        else if (key === "buyer" && report.paid_buyers != null) foot = "С подтверждённой оплатой: " + report.paid_buyers;
         else if (report.reply_partial && key === "interest" && value === 0) foot = "подтверждено";
         else if (value != null && report.stats.sent) foot = (partial ? "≥ " : "") + ratio.format(value / report.stats.sent);
         return <button key={key} type="button" className="mail-metric" disabled={value == null} onClick={() => openList(key)}>
@@ -151,6 +153,7 @@ export function MailingAnalytics() {
   const [segment, setSegment] = useState("0");
   const [lead, setLead] = useState("");
   const [search, setSearch] = useState("");
+  const [pinnedPeople, setPinnedPeople] = useState<{ key: string; report: Report }>();
 
   const index = useRead<{ campaigns: Campaign[] }>(admin ? endpoint : "", retry);
   const campaigns = (index.data?.campaigns ?? []).filter(campaign => {
@@ -161,7 +164,7 @@ export function MailingAnalytics() {
   const campaign = campaigns.find(item => item.key === selection) ?? campaigns[0];
   const campaignKey = campaign?.key;
   useEffect(() => {
-    if (campaignKey !== "promo/friday-2026") return;
+    if (campaignKey !== "promo/friday-2026" && campaignKey !== "audience/collection-2026-11-10") return;
     let checked = Date.now();
     const refresh = () => {
       if (document.visibilityState === "visible" && Date.now() - checked >= 15 * 60_000) {
@@ -177,15 +180,21 @@ export function MailingAnalytics() {
   const overview = useRead<Report>(reportUrl, retry);
   const report = overview.data;
   const showAttention = tab === "attention";
+  const peopleReport = !showAttention && tab === "recipients" && (view === "buyer" || view === "reply") ?
+    (pinnedPeople?.key === campaignKey ? pinnedPeople?.report : report) : undefined;
+  const people = peopleReport?.people_rows?.filter(row => (view === "buyer" ? row.buyer : row.reply) &&
+    (segment === "0" || row.segment === Number(segment)) && (!search || row.lead_id === Number(search)));
   const defaultList = !showAttention && view === "all" && page === 1 && segment === "0" && !search;
-  const listUrl = reportUrl && tab !== "overview" && !defaultList
+  const listUrl = reportUrl && tab !== "overview" && !defaultList && !people
     ? reportUrl + "&" + new URLSearchParams({ view: showAttention ? "attention" : view, page: String(page), segment, lead: search || "0" })
     : "";
   const list = useRead<Report>(listUrl, retry);
-  const result = defaultList ? report : list.data;
+  const result = people && peopleReport ? { ...peopleReport, total: people.length,
+    items: people.slice((page - 1) * peopleReport.size, page * peopleReport.size) } : defaultList ? report : list.data;
   const pending = index.pending || overview.pending || list.pending;
 
   function changeTab(next: Tab, filter: Result = "all", group = "0") {
+    setPinnedPeople(next === "recipients" && report?.people_rows && campaignKey ? { key: campaignKey, report } : undefined);
     setTab(next);
     setView(filter);
     setSegment(group);
@@ -277,6 +286,7 @@ export function MailingAnalytics() {
                     {id === "attention" && !!report?.stats.attention && <span>{count.format(report.stats.attention)}</span>}
                   </button>)}
                 </nav>
+                {report?.stale && <p className="mail-feedback" role="status">Сверка задержана. Показаны последние проверенные данные.</p>}
                 {overview.pending && !report && <p className="mail-feedback" role="status">Загрузка данных…</p>}
                 {report && (tab === "overview" ?
                   <CampaignOverview report={report} openList={(filter, group) => changeTab("recipients", filter, group)} /> :
@@ -305,6 +315,7 @@ export function MailingAnalytics() {
                       <h3>{showAttention ? "Требуют внимания" : "Найдено"} <span>{count.format(result.total)}</span></h3>
                       {result.items.map(row => <div key={row.id} className="mail-recipient">
                         <div>
+                          <MailingPerson row={row} />
                           {row.lead_id > 0 ?
                             <a href={`https://mansband.amocrm.ru/leads/detail/${row.lead_id}`} target="_blank" rel="noreferrer">
                               Сделка №{row.lead_id} <ExternalLink size={13} aria-hidden="true" />
@@ -315,9 +326,10 @@ export function MailingAnalytics() {
                           {row.sent_at && <li>Отправлено {formatted(row.sent_at, times)}</li>}
                           {row.reply && <li>Ответ {formatted(row.reply, times)}</li>}
                           {row.category && categories[row.category] && <li>{categories[row.category]}</li>}
-                          {row.buyer && <li>Купил после</li>}
+                          {row.buyer && !row.sales?.length && <li>Купил после сообщения</li>}
                           {row.needs_review && reasons[row.reason] && <li>{reasons[row.reason]}</li>}
                         </ul>
+                        <MailingSales row={row} />
                       </div>)}
                       {!result.items.length && <p className="mail-feedback">По выбранным условиям получателей нет.</p>}
                       {result.total > result.size && <div className="mail-pages">
@@ -327,7 +339,7 @@ export function MailingAnalytics() {
                       </div>}
                     </section>}
                   </div>)}
-                {report && <p className="mail-updated">Данные на {formatted(report.source_at || report.at, times)} МСК</p>}
+                {report && <p className="mail-updated">Данные на {formatted(peopleReport?.source_at || report.source_at || report.at, times)} МСК</p>}
                 </>}
               </article>}
           </div>}

@@ -126,7 +126,7 @@ def catalog(db):
 
 
 AUDIENCE = """
-select r.id, r.lead_id, r.segment, r.state, r.reason, r.sent_at,
+select r.id, r.lead_id, r.segment, r.state, r.reason, r.sent_at, r.snapshot->>'name' as name, r.contact_id,
        case when r.replied_at >= r.sent_at then r.replied_at end as reply,
        case when r.replied_at >= r.sent_at then r.classification end as category,
        exists (select 1 from campaign_purchase p where p.recipient_id=r.id
@@ -140,7 +140,7 @@ order by r.segment,r.id
 # copies. Joins are collapsed per job before counting people or inferring replies.
 PROMOS = """
 with jobs as (
- select id,lead_id,rule_id,state,reason,source_at,due_at from message_template_job
+ select id,lead_id,rule_id,state,reason,source_at,due_at,plan from message_template_job
  where rule_id=:campaign and occurrence not like 'test-%' and reason<>'explicit_test'
 ), mids as (
  select j.id,a.message_id from jobs j join message_template_attempt a on a.job_id=j.id
@@ -160,7 +160,7 @@ with jobs as (
  (array_agg(data->>'category' order by (data->>'at')::timestamptz desc,id desc))[1] as category
  from campaign_control where (id like 'mailing-reply/%' or id like 'mailing-history/%') and coalesce(data->>'active','true')='true' group by 1
 )
-select j.id,j.lead_id,1 as segment,j.state,j.reason,a.sent_at,a.confirmations,
+select j.id,j.lead_id,1 as segment,j.state,j.reason,j.plan,a.sent_at,a.confirmations,
  t.reply,t.category,false as buyer
 from jobs j join anchors a on a.id=j.id left join tracked t on t.job=j.id and t.reply>=a.sent_at
 order by j.id
@@ -253,12 +253,26 @@ def details(db, key, view='all', page=1, segment=0, lead=0):
         rows=list(vk.report_rows(vk_snapshot))
     else:
         rows=[dict(r) for r in db.execute(text(AUDIENCE if audience else PROMOS),{'campaign':code,'collection':camp.CAMPAIGN}).mappings()]
+    for row in rows:
+        row.pop('plan',None)
     test_ids = test_lead_ids()
     rows = [row for row in rows if row['lead_id'] not in test_ids]
     feed=control(db,'purchase-sync-verified')
     last=feed.get('at')
     fresh=bool(last and timedelta(0)<=stamp-datetime.fromisoformat(last)<timedelta(minutes=30))
     purchase_known=fresh and (audience or 'promo_documents' in feed)
+    collection=key=='audience/'+camp.CAMPAIGN
+    snapshot={}
+    people_index={}
+    stale=False
+    if collection:
+        from app import friday_analytics as friday, mailing_outcomes
+        snapshot=control(db,friday.STORE)
+        people_index=snapshot.get('collection',{})
+        purchase_known='collection' in snapshot
+        if purchase_known:
+            last=snapshot['purchase_at']
+        stale=not purchase_known or bool(control(db,friday.FAILURE)) or stamp-datetime.fromisoformat(snapshot['at'])>=friday.STALE
     after={}
     for doc in feed.get('promo_documents',[]):
         at=datetime.fromisoformat(doc['after'])
@@ -282,7 +296,16 @@ def details(db, key, view='all', page=1, segment=0, lead=0):
     counts=Counter()
     segments={}
     filtered=[]
+    outcomes=[]
     for row in rows:
+        if collection and purchase_known:
+            found=people_index.get(str(row['id']))
+            if found:
+                row.update({k:v for k,v in found.items() if k in ('name','contact_id','sales','buyer','reply','category')})
+            else:
+                row.update(buyer=False,reply=None,category=None)
+                if row['sent_at'] and row['sent_at'] > datetime.fromisoformat(snapshot['at']):
+                    row['sent_at']=None
         sent=row['sent_at']
         reply=bool(sent and row['reply'])
         category=row['category'] if reply else None
@@ -299,8 +322,11 @@ def details(db, key, view='all', page=1, segment=0, lead=0):
                                                 'id':row['segment'],'total':0,'sent':0})
         seg['total']+=1
         seg['sent']+=int(bool(sent))
+        visible={**row,'buyer':buyer if purchase_known else None,'needs_review':flags['attention']}
         if flags[view] and (not segment or row['segment']==segment) and (not lead or row['lead_id']==lead):
-            filtered.append({**row,'buyer':buyer if purchase_known else None,'needs_review':flags['attention']})
+            filtered.append(visible)
+        if collection and view=='all' and page==1 and not segment and not lead and (flags['reply'] or flags['buyer']):
+            outcomes.append(visible)
     stats={k:counts[k] for k in VIEWS}
     if is_vk:
         stats.update(moved=counts['moved'], interest=None, refusal=None, unsubscribe=None)
@@ -321,9 +347,11 @@ def details(db, key, view='all', page=1, segment=0, lead=0):
         if code==templates.FRIDAY_ID:
             conditions.append('Один раз на сделку. Промокод до '+templates.FRIDAY_UNTIL.strftime('%d.%m.%Y'))
     return dict(item=item,at=stamp,stats=stats,segments=list(segments.values()),conditions=conditions,
-                purchase_at=last,purchase_known=purchase_known,reply_partial=kind=="promo",
-                source_at=vk.instant(vk_snapshot.get("through")) if is_vk else stamp,
-                purchase_rule=('Заказ создан и оплачен по данным кассы и МойСклад, отгрузка проведена. Заказ и отгрузка после сообщения. '
+                purchase_at=last,purchase_known=purchase_known,reply_partial=kind=="promo" or collection,
+                **({'stale':stale,'people_rows':outcomes,'paid_buyers':sum(any(s['source']!='crm' for s in r.get('sales',[]))
+                   for r in people_index.values()) if purchase_known else None} if collection else {}),
+                source_at=vk.instant(vk_snapshot.get("through")) if is_vk else snapshot.get('at') or stamp,
+                purchase_rule=mailing_outcomes.PURCHASE_RULE if collection else ('Заказ создан и оплачен по данным кассы и МойСклад, отгрузка проведена. Заказ и отгрузка после сообщения. '
                                + ('Связь по сделке или однозначному покупателю.' if audience else 'Связь по той же сделке amoCRM.')
                                +' Полный возврат исключён.'),
                 total=len(filtered),page=page,size=PAGE,items=filtered[(page-1)*PAGE:page*PAGE])
