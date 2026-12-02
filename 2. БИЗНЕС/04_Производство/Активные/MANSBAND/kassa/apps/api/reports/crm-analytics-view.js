@@ -113,7 +113,7 @@ const empty = (text) => `<div class="empty"><strong>Нет записей</stron
 const coveragePeriod = meta.range ?? meta.week;
 const presetBounds = (kind, date) => periodBounds(kind, date, builtAt, tz, meta.weekStartsOn);
 const bounds = () => state.range ?? presetBounds(state.kind, state.date);
-const modeOf = () => state.mode === "created" ? "sources" : "results";
+const modeOf = () => page === "general" && state.mode === "created" ? "sources" : "results";
 const ready = () => periodCovered(modeOf(), bounds(), meta.coverage);
 function replyListMeta(row, cutoff) {
   if (!row) return null;
@@ -166,7 +166,7 @@ function list(title, records, explain, timeOf, returnTo, replyCutoff) {
 }
 function detail(deal, back, replyCutoff) {
   dialogActions.clear();
-  const mode = ["general", "quality", "effect"].includes(page) ? modeOf() : "results";
+  const mode = modeOf();
   const flags = general([deal], mode, bounds(), { ready: true });
   const target = flags.target.length > 0;
   const qual = flags.qual.length > 0;
@@ -235,6 +235,9 @@ function shift(dir) {
   state.dateDraft = null;
   render();
 }
+function laneFilter() {
+  return segment("lane", [["off", "Офлайн"], ["on", "Онлайн"]]);
+}
 function toolbar() {
   const period = bounds();
   const min = dayKey(coveragePeriod.from);
@@ -260,6 +263,7 @@ function toolbar() {
       </div>
       <p class="range-error" role="alert" hidden></p>
     </div>
+    ${page === "log" ? laneFilter() + '<span class="periodlabel">По дате завершения</span>' : ""}
   </div>`;
 }
 function dateBounds(value) {
@@ -418,15 +422,11 @@ function outcomeBar(rows, mode, period, leading = "", trailing = "") {
   })}>Сбросить</button>` : "";
   return `<div class="filterbar">${leading}<fieldset class="checks"><span class="checks-kicker">Исход</span>${checks}</fieldset>${filterDropdown("reasons", "Причина провала", summary, picked.length === 0, items + empty, modeSwitch + search, reset)}${trailing}</div>`;
 }
-function crmSelection(consultantControl = "") {
+function crmSelection(extraFilter = "") {
   const mode = modeOf();
   const period = bounds();
   const rows = cohort(deals, mode, period, { touch: state.touch });
-  const source = consultantControl ? "*" : state.source;
-  const sources = [...new Set(rows.map(deal => deal.source))];
-  if (source !== "*" && !sources.includes(source)) sources.push(source);
-  sources.sort((a, b) => a.localeCompare(b, "ru"));
-  const narrowed = mode === "sources" && source !== "*" ? rows.filter(deal => deal.source === source) : rows;
+  const narrowed = mode === "sources" && state.source !== "*" ? rows.filter(deal => deal.source === state.source) : rows;
   let openRows = [];
   if (mode === "results" && state.outcomes.has("open")) {
     const at = period.cut - 1;
@@ -435,7 +435,7 @@ function crmSelection(consultantControl = "") {
   }
   const candidates = restrictDeals(narrowed, openRows, mode, period, { outcomes: state.outcomes });
   const picked = restrictDeals(candidates, [], mode, period, { outcomes: state.outcomes, reasons: state.reasons, reasonMode: state.reasonMode });
-  const filters = outcomeBar(candidates, mode, period, generalFilters(consultantControl ? null : sources), consultantControl);
+  const filters = outcomeBar(candidates, mode, period, crmFilters(rows, mode), extraFilter);
   return { mode, period, picked, filters };
 }
 function metric(name, value, sub, fn, tone = "") { return `<button class="metric" ${reg(fn)}><span>${name}</span><strong class="${tone}">${value}</strong><small>${sub}</small></button>`; }
@@ -476,8 +476,14 @@ function openSourceTableDialog(records, period) {
   dialogActions.clear();
   show("Результаты по источникам", "", breakdownTableHtml(records, period));
 }
-function generalFilters(sources) {
-  return `${segment("mode", [["results", "Результаты"], ["created", "Источники"]])}${selectFilter("touch", "Касание", [["*", "Все заявки"], ["yes", "С касанием"], ["no", "Без касания"]])}${state.mode === "created" && sources ? selectFilter("source", "Источник", [["*", "Все источники"], ...sources.map((source) => [source, source])]) : ""}`;
+function crmFilters(rows, mode) {
+  const tabs = page === "general" ? segment("mode", [["results", "Результаты"], ["created", "Источники"]]) : "";
+  const touch = selectFilter("touch", "Касание", [["*", "Все заявки"], ["yes", "С касанием"], ["no", "Без касания"]]);
+  if (mode !== "sources") return tabs + touch;
+  const sources = new Set(rows.map(deal => deal.source));
+  if (state.source !== "*") sources.add(state.source);
+  const options = [...sources].sort((a, b) => a.localeCompare(b, "ru")).map(source => [source, source]);
+  return tabs + touch + selectFilter("source", "Источник", [["*", "Все источники"], ...options]);
 }
 function generalReport() {
   if (!ready()) return uncovered();
@@ -583,29 +589,27 @@ function groupPanel(title, rows, tasks = false) {
 }
 function funnelReport(logistics) {
   const period = bounds();
-  if (!periodCovered(logistics ? "results" : modeOf(), period, meta.coverage)) return uncovered();
+  if (!periodCovered("results", period, meta.coverage)) return uncovered();
   const { picked: filtered, filters } = logistics
-    ? { picked: cohort(deals, "results", period, {}), filters: "" } : crmSelection();
+    ? { picked: cohort(deals, "results", period, {}), filters: "" } : crmSelection(laneFilter());
   if (!logistics && !state.outcomes.size) return filters + empty("Отметьте хотя бы один исход.");
   const stages = chain(logistics ? "logistics" : "effect", state.lane, new Set(meta.liveStages));
   const group = filtered.filter((deal) => deal.lane === state.lane);
   const report = funnel(group, stages);
   const aside = filtered.filter((deal) => deal.lane !== state.lane);
   const rowsHtml = report.analysis.map((item) => `<button class="stage" ${reg(() => stageDetail(item, report.goal))}><span><strong>${esc(item.stage)}</strong><small>Побывали · ${item.visited.length}</small></span><span class="track"><i style="width:${item.visited.length ? 100 * item.hit.length / item.visited.length : 0}%"></i></span><span class="alignr"><b>${item.hit.length}</b><small>до цели · ${percent(item.hit.length, item.visited.length)}</small></span></button>`).join("");
-  const rest = `<div class="stack">${barRow("Не были ни на одном этапе цепочки", report.remainder.length, group.length, () => list("Вне цепочки", report.remainder, ""))}${barRow("История этапа неполная", report.incomplete.length, group.length, () => list("История неполная", report.incomplete, ""))}</div>`;
   const speed = logistics && stages.length ? medianHours(group, stages) : null;
   const speedPanel = speed ? panel("Время до цели", `От «${stages[0]}» до «${stages.at(-1)}».`, `<button class="item" ${reg(() => list("Полный путь", speed.ids.map((id) => byId.get(id)).filter(Boolean), ""))}><span>Медианное время<small>${fmt(speed.ids.length)} заявок с полным путём</small></span><strong>${speed.hours == null ? "—" : fmt(speed.hours) + " ч"}</strong></button>`) : "";
-  return `${filters}<div class="filterbar">${segment("lane", [["off", "Офлайн"], ["on", "Онлайн"]])}${logistics ? '<span class="periodlabel">По дате завершения</span>' : ""}</div>` +
+  return filters +
     panel("Цель · " + (report.goal || "в живой воронке не найдена"), "", stages.length ? `<div class="stack">${rowsHtml}</div>` : empty("В живой воронке нет этапов этой цепочки.")) +
     speedPanel +
-    panel("Вне расчёта", "", rest) +
     (aside.length ? `<p class="note">Другой канал: ${fmt(aside.length)}</p>` : "");
 }
 function stageDetail(item, goal) {
   const missed = item.missed;
   const byReason = new Map();
   for (const deal of missed) {
-    const outcome = dealOutcome(deal, page === "log" ? "results" : modeOf(), bounds());
+    const outcome = dealOutcome(deal, "results", bounds());
     const reason = outcome === "fail" ? failReason(deal) : { success: "Успех без этого этапа", open: "В работе", unknown: "Исход неизвестен" }[outcome];
     byReason.set(reason, (byReason.get(reason) ?? 0) + 1);
   }
