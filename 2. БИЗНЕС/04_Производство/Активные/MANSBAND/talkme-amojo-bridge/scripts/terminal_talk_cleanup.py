@@ -5,6 +5,8 @@ from contextlib import closing
 import json
 import time
 
+import httpx
+
 from sqlalchemy import select, text
 
 from app import terminal_conversations as tc
@@ -13,6 +15,26 @@ from app.message_templates import Operation
 from app.reservation_reminders import Clients, ReminderSettings
 
 LOCK = 674002187
+
+
+class CleanupClient:
+    """Retry reads in place when other CRM workers consume the account rate limit."""
+    def __init__(self, client):
+        self.client = client
+        self.amo = client.amo
+
+    def get(self, path, **params):
+        for attempt in range(10):
+            try:
+                return self.client.get(path, **params)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code not in (429, 502, 503, 504):
+                    raise
+                delay = int(exc.response.headers.get("Retry-After") or 0)
+            except httpx.TransportError:
+                delay = 0
+            time.sleep(max(delay, min(5 * (attempt+1), 60)))
+        raise RuntimeError("CRM read retry limit reached")
 
 
 def snapshot(db, client):
@@ -63,7 +85,20 @@ def apply(db, client):
         if not rows:
             return
         expected = {r.result["tid"]:(r.result["cid"],r.result["owner"]) for r in rows}
-        outcomes = tc.close_batch(client, expected, now=now, cutover=cutover)
+        for attempt in range(10):
+            try:
+                outcomes = tc.close_batch(client, expected, now=int(time.time()), cutover=cutover)
+                break
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code not in (429, 502, 503, 504):
+                    raise
+                delay = int(exc.response.headers.get("Retry-After") or 0)
+            except httpx.TransportError:
+                delay = 0
+            # Re-read all bindings and confirmed close outcomes after an uncertain POST.
+            time.sleep(max(delay, min(5 * (attempt+1), 60)))
+        else:
+            raise RuntimeError("CRM close retry limit reached")
         for row in rows:
             reason = outcomes[row.result["tid"]]
             retry = reason in ("awaiting_crm", "unknown")
@@ -100,10 +135,10 @@ def main():
                 # Leave headroom for incoming webhooks and the regular CRM workers.
                 last = [0.0]
                 def throttle(request):
-                    time.sleep(max(0, last[0] + .24 - time.monotonic()))
+                    time.sleep(max(0, last[0] + .32 - time.monotonic()))
                     last[0] = time.monotonic()
                 client.amo.event_hooks["request"].append(throttle)
-                {"snapshot": snapshot, "apply": apply, "verify": verify}[args.action](db, client)
+                {"snapshot": snapshot, "apply": apply, "verify": verify}[args.action](db, CleanupClient(client))
             status(db)
         finally:
             lock.execute(text("select pg_advisory_unlock(:k)"), {"k":LOCK})

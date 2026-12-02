@@ -77,3 +77,31 @@ def test_backlog_checks_current_state(scenario, reason):
         expected[TID] = (CID,None)
     assert tc.close_batch(c, expected, now=NOW, cutover=NOW-30) == {TID:reason}
     assert len(c.posts) == int(reason == "closed")
+
+
+def test_stage_queue_survives_restart_and_waits_for_exact_deadline():
+    from datetime import datetime, timezone
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from app.crm_automation_worker import Event
+    from app.message_templates import Operation
+
+    engine = create_engine("sqlite://")
+    Operation.__table__.create(engine)
+    Event.__table__.create(engine)
+    crm = CRM()
+    boundary = NOW - tc.GRACE
+    with Session(engine) as db:
+        tc.record(db, tc.ACTIVATION, "live", {"at": boundary})
+        for name, at in (("before", boundary-1), ("new", boundary)):
+            db.add(Event(id=name, lead_id=LID, at=at, before={"id":10}, after={"id":142}))
+        db.commit()
+        tc.sweep_events(db, crm, datetime.fromtimestamp(NOW-1, timezone.utc))
+        assert not crm.posts
+    with Session(engine) as db:
+        tc.sweep_events(db, crm, datetime.fromtimestamp(NOW, timezone.utc))
+        assert db.get(Operation, tc.EVENT+"before") is None
+        assert db.get(Operation, tc.EVENT+"new").state == "done"
+    with Session(engine) as db:
+        tc.sweep_events(db, crm, datetime.fromtimestamp(NOW+1, timezone.utc))
+    assert crm.posts == [TID]
