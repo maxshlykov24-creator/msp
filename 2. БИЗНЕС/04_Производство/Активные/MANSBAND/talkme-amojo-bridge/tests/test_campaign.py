@@ -416,17 +416,17 @@ def test_working_channel_growth_includes_staff_and_has_a_ceiling(db):
     assert m.channel_budgets(db,stamp+timedelta(days=1))['telegram']==40
 
 
-@pytest.mark.parametrize('errors,hold', [(['BAD_CONTACT'],False), (['BAD_CONTACT','SPAM'],True), (['BAD_CONTACT','UNKNOWN'],True)])
-def test_bad_contact_only_exempts_one_definitive_recipient_error(db,errors,hold):
+@pytest.mark.parametrize('second_error', ['SPAM','UNKNOWN'])
+def test_mixed_bad_contact_does_not_authorize_another_channel(db,second_error):
     j=job(db);j.test=False;j.state='pending'
     db.add(m.Part(recipient_id=j.id,position=0,kind='text',state='pending',message_id='bad',crm_id='bad'))
-    for code in errors:
+    for code in ('BAD_CONTACT',second_error):
         db.add(ReminderEvent(key=code,message_id='bad',status='error',error_code=code))
     db.commit()
     m.reconcile(db)
     assert j.state=='attention' and not j.sent_at
-    assert (m.open_bundle(db) is not None)==hold
-    assert bool(m.account_halt(db))==('SPAM' in errors)
+    assert m.open_bundle(db) is not None
+    assert bool(m.account_halt(db))==(second_error=='SPAM')
 
 
 def test_full_preferred_channel_leaves_person_for_later(db):
@@ -447,14 +447,88 @@ def test_configured_channel_block_stops_before_post(db,monkeypatch):
     assert m.account_halt(db).data['reason']=='CHANNEL_BLOCKED' and not c.wz.posts
 
 
-def test_bad_contact_on_post_retains_attempt_without_fallback(db):
-    j=job(db);j.test=False;db.commit()
-    c=Client((400,))
-    c.wz.post=lambda *args,**kwargs:httpx.Response(400,json={'error':'BAD_CONTACT'})
-    assert m.send_part(db,j,c,0,'text','asset')=='halt'
-    p=db.scalar(select(m.Part))
-    assert p.state=='error' and j.reason=='provider_bad_contact'
+@pytest.mark.parametrize('callback', [False, True])
+def test_dispatch_switches_channel_once_then_sends_photo_on_confirmed_route(db,monkeypatch,callback):
+    stamp = datetime(2026,12,2,11,tzinfo=m.MSK)
+    monkeypatch.setattr(m,'now',lambda:stamp)
+    monkeypatch.setattr(m,'duty',lambda _:1)
+    j=job(db)
+    j.due_at=stamp
+    db.add(m.Control(id='pilot',data={'allowlist':[j.person]}))
+    db.commit()
+    c=Client(())
+    c.get=lambda path:{'pipeline_id':10730010,'status_id':89984117,'responsible_user_id':1}
+    def post(path,json,**options):
+        c.wz.posts.append((json['channelId'],'text' if 'text' in json else 'photo'))
+        if json['channelId']=='one' and not callback:
+            return httpx.Response(400,json={'error':'BAD_CONTACT'})
+        return httpx.Response(201,json={'messageId':str(len(c.wz.posts))})
+    c.wz.post=post
+    m.dispatch(db,j,c,'asset')
+    if callback:
+        db.add(ReminderEvent(key='bad',message_id='1',status='error',error_code='BAD_CONTACT'))
+        db.commit()
+        m.reconcile(db)
+        assert j.state=='prepared' and j.snapshot['next_route_position']==1
+        m.dispatch(db,j,c,'asset')
+        assert c.wz.posts==[('one','text')]
+        stamp+=timedelta(minutes=8)
+        m.dispatch(db,j,c,'asset')
+    first=db.scalars(select(m.Part).where(m.Part.position==0)).one()
+    assert (first.state,first.reason,first.message_id)==('absent','BAD_CONTACT','1' if callback else '')
+    assert c.wz.posts==[('one','text'),('two','text')] and j.lead_id==123
+    db.add(ReminderEvent(key='ok',message_id='2',status='sent'))
+    db.commit()
+    m.reconcile(db)
+    stamp+=timedelta(seconds=30)
+    m.dispatch(db,j,c,'asset')
+    db.add(ReminderEvent(key='photo',message_id='3',status='delivered'))
+    db.commit()
+    m.reconcile(db)
+    m.dispatch(db,j,c,'asset')
+    assert c.wz.posts==[('one','text'),('two','text'),('two','photo')] and j.state=='complete'
+
+def test_last_route_legacy_bad_contact_is_closed_without_replay(db):
+    j=job(db);j.test=False;j.state='attention';j.reason='provider_bad_contact'
+    db.add(m.Part(recipient_id=j.id,position=0,kind='text',state='absent',crm_id='absent'))
+    db.add(m.Part(recipient_id=j.id,position=1,kind='text',state='error',crm_id='last',message_id='last'))
+    db.add(ReminderEvent(key='bad',message_id='last',status='error',error_code='BAD_CONTACT'))
+    db.commit()
+    m.reconcile(db)
+    m.reconcile(db)
+    assert (j.state,j.reason)==('unreachable','all_recipients_absent') and not j.sent_at
+    last=db.scalars(select(m.Part).where(m.Part.position==1)).one()
+    assert (last.state,last.reason,last.message_id)==('absent','BAD_CONTACT','last')
     assert m.open_bundle(db) is None and not m.account_halt(db)
+
+@pytest.mark.parametrize('late', ['sent','SPAM','unsubscribe'])
+def test_new_evidence_before_fallback_prevents_another_text(db,late):
+    j=job(db);j.state='pending'
+    db.add(m.Part(recipient_id=j.id,position=0,kind='text',state='pending',message_id='orig',crm_id='orig'))
+    db.add(ReminderEvent(key='bad',message_id='orig',status='error',error_code='BAD_CONTACT'))
+    db.commit()
+    m.reconcile(db)
+    if late=='unsubscribe':
+        m.record_messages(db,{'messages':[{'messageId':'reply','isEcho':False,'dateTime':m.now().isoformat(),
+            'channelId':'one','chatType':'telegram','chatId':'79000000001','text':'СТОП'}]})
+    else:
+        db.add(ReminderEvent(key='late',message_id='orig',status='sent' if late=='sent' else 'error',error_code=late))
+        db.commit()
+    c=Client(())
+    assert m.send_part(db,j,c,1,'text','asset')=='halt' and not c.wz.posts
+    m.reconcile(db)
+    assert j.state=={'sent':'photo_ready','SPAM':'attention','unsubscribe':'reply_handoff'}[late]
+    assert bool(m.account_halt(db))==(late=='SPAM')
+
+def test_bad_contact_on_photo_preserves_confirmed_text(db):
+    j=job(db);j.state='pending';j.sent_at=m.now()
+    db.add(m.Part(recipient_id=j.id,position=0,kind='text',state='sent',crm_id='text'))
+    db.add(m.Part(recipient_id=j.id,position=0,kind='photo',state='pending',crm_id='photo',message_id='photo'))
+    db.add(ReminderEvent(key='bad',message_id='photo',status='error',error_code='BAD_CONTACT'))
+    db.commit()
+    m.reconcile(db)
+    assert j.state=='attention' and j.reason=='provider_bad_contact' and j.sent_at
+    assert m.send_part(db,j,Client(()),1,'text','asset')=='halt'
 
 
 def test_budget_wait_resumes_existing_deal_and_intended_channel(db,monkeypatch):

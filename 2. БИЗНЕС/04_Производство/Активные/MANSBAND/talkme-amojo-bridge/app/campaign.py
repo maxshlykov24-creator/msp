@@ -230,7 +230,10 @@ def record_messages(db,body):
         candidate_ids=set(db.scalars(select(Identity.recipient_id).where(Identity.id.in_(identity_ids))))
         candidate_ids.update(db.scalars(select(Recipient.id).where(Recipient.test==True)))
         for j in db.scalars(select(Recipient).where(Recipient.id.in_(candidate_ids))):
-            started=db.scalar(select(Part).where(Part.recipient_id==j.id,Part.kind=='text',Part.state.in_(['pending','sent','unknown'])).order_by(Part.at))
+            started=db.scalar(select(Part).where(Part.recipient_id==j.id,Part.kind=='text',or_(
+                Part.state.in_(['pending','sent','unknown']),
+                (Part.state=='absent') & (Part.reason=='BAD_CONTACT'),
+            )).order_by(Part.at))
             if not started or stamp<aware(started.at): continue
             for route in j.snapshot['routes']:
                 ids={str(v) for v in route['recipient'].values()} | {route.get('resolved_chat_id','')}
@@ -248,14 +251,46 @@ def record_messages(db,body):
             if row is None: db.add(Control(id='unsubscribe-'+j.person,data={'at':stamp.isoformat()}))
         db.commit()
 
+def bad_contact(db, j, p):
+    p.reason = 'BAD_CONTACT'
+    if p.kind != 'text':
+        p.state = 'error'
+        stop(db, j, 'provider_bad_contact')
+        db.commit()
+        return 'halt'
+
+    p.state = 'absent'
+    if j.replied_at or db.get(Control, 'unsubscribe-'+j.person):
+        j.state, j.reason = 'reply_handoff', ''
+    elif (j.state in ('pending','inflight') or
+          (j.state == 'attention' and j.reason in ('provider_bad_contact','provider_confirmation_missing'))):
+        other = db.scalar(select(Part.id).where(Part.recipient_id==j.id, Part.kind=='text',
+                                                 Part.id!=p.id, Part.state!='absent').limit(1))
+        if j.sent_at or other:
+            stop(db, j, 'conflicting_text_attempts')
+        elif p.position+1 < len(j.snapshot['routes']):
+            j.snapshot = {**j.snapshot, 'next_route_position':p.position+1}
+            j.state, j.reason = 'prepared', ''
+        else:
+            j.state, j.reason = 'unreachable', 'all_recipients_absent'
+    db.commit()
+    return 'absent' if j.state == 'prepared' else 'halt'
+
 def reconcile(db):
     from app.reservation_reminders import ReminderEvent
     for j in db.scalars(select(Recipient).where(Recipient.state=='crm_inflight')):
         stamp=j.snapshot.get('crm_claim_at')
         if stamp and now()-datetime.fromisoformat(stamp)>timedelta(minutes=5):stop(db,j,'crm_creation_requires_reconciliation')
-    for p in db.scalars(select(Part).where(Part.state.in_(['inflight','pending','unknown']))):
+    legacy_bad_contact = ((Part.state=='error') & (Part.kind=='text') &
+                          (Recipient.state=='attention') & (Recipient.reason=='provider_bad_contact'))
+    for p in db.scalars(select(Part).join(Recipient, Recipient.id==Part.recipient_id).where(
+            or_(Part.state.in_(['inflight','pending','unknown']), legacy_bad_contact))):
         j=db.get(Recipient,p.recipient_id)
         if not p.message_id:
+            if p.state == 'error':
+                if p.reason == 'BAD_CONTACT':
+                    bad_contact(db, j, p)
+                continue
             if p.state == 'unknown' and j.state == 'attention':
                 continue
             p.state = 'unknown'
@@ -279,11 +314,12 @@ def reconcile(db):
             else:
                 j.state, j.reason = 'complete', ''
             db.commit()
+        elif errors == {'BAD_CONTACT'}:
+            bad_contact(db, j, p)
         elif errors:
             p.state = 'error'
-            reason = 'provider_bad_contact' if errors == {'BAD_CONTACT'} else 'provider_delivery_error'
-            stop(db, j, reason)
-        elif now()-aware(p.at)>timedelta(minutes=5): stop(db,j,'provider_confirmation_missing')
+            stop(db, j, 'provider_delivery_error')
+        elif p.state != 'error' and now()-aware(p.at)>timedelta(minutes=5): stop(db,j,'provider_confirmation_missing')
 
 def send_part(db,j,c,position,kind,asset):
     db.refresh(j)
@@ -300,6 +336,17 @@ def send_part(db,j,c,position,kind,asset):
     route=j.snapshot['routes'][position]
     prior=db.scalar(select(Part).where(Part.recipient_id==j.id,Part.position==position,Part.kind==kind))
     if prior: return prior.state
+    if kind == 'text' and position > 0:
+        # A receipt can change while the next route is waiting for its window or budget.
+        from app.reservation_reminders import ReminderEvent
+        revised = db.scalar(select(Part).join(ReminderEvent, ReminderEvent.message_id==Part.message_id).where(
+            Part.recipient_id==j.id, Part.kind=='text', Part.position<position, Part.state=='absent',
+            Part.reason=='BAD_CONTACT', Part.message_id!='', or_(ReminderEvent.status.in_(SUCCESS),
+                (ReminderEvent.status=='error') & (ReminderEvent.error_code!='BAD_CONTACT'))).limit(1))
+        if revised:
+            revised.state, j.state, j.reason = 'pending', 'pending', ''
+            db.commit()
+            return 'halt'
     if not channel_room(db,j,position,kind):return 'budget'
     channels=c.wz.get('/channels');channels.raise_for_status()
     channel=next((x for x in channels.json() if x['channelId']==route['channelId']),{})
@@ -345,9 +392,7 @@ def send_part(db,j,c,position,kind,asset):
         if 400<=r.status_code<500 and code in ABSENT and kind=='text':
             p.state='absent';p.reason=code;j.state='prepared';db.commit();return 'absent'
         if r.status_code == 400 and code == 'BAD_CONTACT':
-            p.state, p.reason = 'error', code
-            stop(db, j, 'provider_bad_contact')
-            return 'halt'
+            return bad_contact(db, j, p)
         if code in ACCOUNT_ERRORS or r.status_code in (401,403,429):
             if not db.get(Control,'campaign-halt'):db.add(Control(id='campaign-halt',data={'reason':code or str(r.status_code),'at':now().isoformat()}))
         p.state='unknown';p.reason=f'http_{r.status_code}'
