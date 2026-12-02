@@ -436,33 +436,38 @@ const panel = (title, text, body) => `<section class="panel"><h2>${title}</h2>${
 function barRow(label, count, total, fn, sub = "", rowClass = "") { return `<button class="stage bar-row${rowClass ? " " + rowClass : ""}" ${reg(fn)}><span>${esc(label)}${sub ? `<small>${esc(sub)}</small>` : ""}</span><span class="track"><i style="width:${total ? 100 * count / total : 0}%"></i></span><span class="alignr"><b>${count}</b><small>${percent(count, total)}</small></span></button>`; }
 function missingSource(title, reason) { show(title, "Нет источника", `<p class="note">${esc(reason)}</p>`); }
 const SOURCE_ORDER = [["all", "Все заявки"], ["target", "Целевые"], ["qual", "Квалы"], ["success", "Успех"], ["fail", "Провал"]];
-function sourceTableHtml(records, period) {
-  const bySource = new Map();
+function breakdownTableHtml(records, period, byReason = false) {
+  const buckets = new Map();
   for (const deal of records) {
-    if (!bySource.has(deal.source)) bySource.set(deal.source, []);
-    bySource.get(deal.source).push(deal);
+    const name = byReason ? failReason(deal) : deal.source;
+    if (!buckets.has(name)) buckets.set(name, []);
+    buckets.get(name).push(deal);
   }
-  if (!bySource.size) return empty("По выбранным условиям заявок нет.");
-  const ranked = [...bySource].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0], "ru"));
-  const order = SOURCE_ORDER;
-  const returnTo = () => openSourceTableDialog(records, period);
-  const basis = (key) => key === "qual" ? "от целевых" : "от всех";
+  if (!buckets.size) return empty(byReason ? "Провалов за период нет." : "По выбранным условиям заявок нет.");
+  const ranked = [...buckets].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0], "ru"));
+  const order = byReason ? SOURCE_ORDER.filter(([key]) => key !== "success") : SOURCE_ORDER;
+  const returnTo = byReason ? null : () => openSourceTableDialog(records, period);
+  const basis = (key) => key === "qual" ? "от целевых" : byReason && key === "fail" ? "от всех провалов" : "от всех";
   const headers = order.map(([key, label]) => `<th>${label}${key === "all" ? "" : `<small>${basis(key)}</small>`}</th>`).join("");
-  const rows = ranked.map(([source, sourceRows]) => {
-    const group = general(sourceRows, "sources", period, { ready: true });
+  const rows = ranked.map(([name, recordsInRow]) => {
+    const group = general(recordsInRow, byReason ? "results" : "sources", period, { ready: true });
+    if (byReason) {
+      const targetIds = new Set(group.target.map(deal => deal.id));
+      group.qual = group.qual.filter(deal => targetIds.has(deal.id));
+    }
     const cells = order.map(([key, label]) => {
       const count = group[key].length;
-      const rate = key === "all" ? "" : percent(count, key === "qual" ? group.target.length : group.all.length);
+      const rate = key === "all" ? "" : percent(count, key === "qual" ? group.target.length : byReason && key === "fail" ? records.length : group.all.length);
       const description = rate ? `${fmt(count)} · ${rate} ${basis(key)}` : fmt(count);
-      return `<td><button aria-label="${esc(source + " · " + label + " · " + description)}" ${reg(() => list(source + " · " + label, group[key], "", null, returnTo))}><span class="source-label">${label}${rate ? ` <small>${basis(key)}</small>` : ""}</span><span class="source-figure">${fmt(count)}${rate ? `<small>${rate}</small>` : ""}</span></button></td>`;
+      return `<td><button aria-label="${esc(name + " · " + label + " · " + description)}" ${reg(() => list(name + " · " + label, group[key], "", null, returnTo))}><span class="source-label">${label}${rate ? ` <small>${basis(key)}</small>` : ""}</span><span class="source-figure">${fmt(count)}${rate ? `<small>${rate}</small>` : ""}</span></button></td>`;
     }).join("");
-    return `<tr><td><button class="sourcename" ${reg(() => list(source, group.all, "", null, returnTo))}>${esc(source)}</button></td>${cells}</tr>`;
+    return `<tr><td><button class="sourcename" ${reg(() => list(name, group.all, "", null, returnTo))}>${esc(name)}</button></td>${cells}</tr>`;
   }).join("");
-  return `<div class="tablewrap source-table"><table><thead><tr><th>Источник</th>${headers}</tr></thead><tbody>${rows}</tbody></table></div>`;
+  return `<div class="tablewrap source-table"><table><thead><tr><th>${byReason ? "Причина провала" : "Источник"}</th>${headers}</tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 function openSourceTableDialog(records, period) {
   dialogActions.clear();
-  show("Результаты по источникам", "", sourceTableHtml(records, period));
+  show("Результаты по источникам", "", breakdownTableHtml(records, period));
 }
 function generalFilters(sources) {
   return `${segment("mode", [["results", "Результаты"], ["created", "Источники"]])}${selectFilter("touch", "Касание", [["*", "Все заявки"], ["yes", "С касанием"], ["no", "Без касания"]])}${state.mode === "created" ? selectFilter("source", "Источник", [["*", "Все источники"], ...sources.map((source) => [source, source])]) : ""}`;
@@ -481,14 +486,13 @@ function generalReport() {
   html += `<div class="metrics">${order.map(([key, label], index) => metric(label, fmt(groups[key].length), key === "all" ? allCaption : percent(groups[key].length, den[key]) + " " + suffix[key], () => list(label, groups[key], ""), index === 3 ? "accent" : index === 4 ? "bad" : "")).join("")}</div>`;
   if (state.mode === "created") {
     const outside = qualOutsideTarget(groups, "sources", period);
-    html += panel("Результаты по источникам", "", sourceTableHtml(picked, period));
+    html += panel("Результаты по источникам", "", breakdownTableHtml(picked, period));
     const tails = [];
     if (groups.unknown.length) tails.push(`исход неизвестен ${fmt(groups.unknown.length)}`);
     if (outside.length) tails.push(`квалы без даты ${fmt(outside.length)}`);
     if (tails.length) html += `<p class="note">${tails.join(", ")}</p>`;
   } else {
-    const reasons = [...new Set(groups.fail.map(failReason))].map((reason) => [reason, groups.fail.filter((deal) => failReason(deal) === reason)]).sort((a, b) => b[1].length - a[1].length);
-    html += `<details class="panel loss-reasons" ${app.querySelector(".loss-reasons")?.open ? "open" : ""}><summary><h2>Причины провалов</h2></summary>${reasons.length ? `<div class="stack">${reasons.map(([reason, group]) => barRow(reason, group.length, groups.fail.length, () => list(reason, group, ""))).join("")}</div>` : empty("Провалов за период нет.")}</details>`;
+    html += `<details class="panel loss-reasons" ${app.querySelector(".loss-reasons")?.open ? "open" : ""}><summary><h2>Причины провалов</h2></summary>${breakdownTableHtml(groups.fail, period, true)}</details>`;
     if (!addedOpen && state.outcomes.size === 3 && state.reasons.size === 0 && groups.success.length + groups.fail.length !== groups.all.length) html += `<p class="hintline">Ошибка расчёта: успех и провал не дают сумму закрытых сделок.</p>`;
   }
   return html;

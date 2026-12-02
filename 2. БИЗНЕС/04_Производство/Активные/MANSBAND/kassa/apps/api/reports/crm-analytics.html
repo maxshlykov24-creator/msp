@@ -128,7 +128,7 @@ body.embedded .shell { width:100%; max-width:none; margin:0; padding-inline:0; }
 body.embedded .shell :focus-visible { outline-offset:-2px; }
 .loss-reasons > summary{cursor:pointer}
 .loss-reasons > summary h2{display:inline}
-.loss-reasons[open] > .stack{margin:12px 4px 0}
+.loss-reasons[open] > .source-table{margin:12px 4px 0}
 </style></head><body>
 <header class="mast"><div class="mastin"><button class="brand" data-page="home" aria-label="MANSBAND, к выбору статистики"><svg aria-hidden="true" viewBox="0 0 14 14"><path fill="currentColor" d="M1 10H13V4H9L7 8 5 4H1Z"/></svg>MANSBAND <small>Касса</small></button><div class="identity"><span class="demo">Демоданные</span><span class="avatar">А</span><span>Администратор</span></div></div></header>
 <main class="shell" id="app"></main>
@@ -348,8 +348,20 @@ function general(){
   const ranked=sources.map(s=>[s,stats(rows.filter(d=>d.source===s),cut)]).sort((a,b)=>b[1][0].length-a[1][0].length);
   html+=panel('Результаты по источникам','Количество и конверсия на конец периода. Нажми на число, чтобы увидеть заявки.',`<div class="tablewrap source-table"><table><thead><tr><th>Источник</th>${statNames.map(n=>`<th>${n}</th>`).join('')}</tr></thead><tbody>${ranked.map(([s,g])=>`<tr><td><button class="sourcename" ${reg(()=>list(s,g[0],'Все заявки этого источника.',cut))}>${esc(s)}</button></td>${g.map((rs,i)=>`<td><button aria-label="${esc(s+' · '+statNames[i]+' · '+rs.length)}" ${reg(()=>list(s+' · '+statNames[i],rs,'Заявки этого источника.',cut))}><span class="source-label">${statNames[i]}</span>${rs.length}${i?`<small>${percent(rs.length,(i===2?g[1]:g[0]).length)}</small>`:''}</button></td>`).join('')}</tr>`).join('')}</tbody></table></div>`);
  }else{
-  const fail=groups[4],reasons=[...new Set(fail.map(d=>d.reason))].map(r=>[r,fail.filter(d=>d.reason===r)]).sort((a,b)=>b[1].length-a[1].length);
-  html += `<details class="panel loss-reasons" ${app.querySelector(".loss-reasons")?.open ? "open" : ""}><summary><h2>Причины провалов</h2></summary><p class="note">Доля от всех провалов в выбранном периоде.</p>${reasons.length?`<div class="stack">${reasons.map(([r,g])=>barRow(r,g.length,fail.length,()=>list(r,g,'Причина, указанная при закрытии.',cut))).join('')}</div>`:empty('Провалов за период нет.')}</details>`;
+  const failed=groups[4], byReason=new Map();
+  for(const deal of failed){
+   const reason=deal.reason?.trim()||'Причина не указана';
+   if(!byReason.has(reason))byReason.set(reason,[]);
+   byReason.get(reason).push(deal);
+  }
+  const labels=['Все заявки','Целевые','Квалы','Провал'], bases=['','от всех','от целевых','от всех провалов'];
+  const body=[...byReason].sort((a,b)=>b[1].length-a[1].length).map(([reason,all])=>{
+   const target=all.filter(d=>targetAt(d,cut)), qual=target.filter(d=>qualAt(d,cut)), totals=[0,all.length,target.length,failed.length];
+   const cells=[all,target,qual,all].map((items,i)=>`<td><button ${reg(()=>list(reason+' · '+labels[i],items,'',cut))}><span class="source-label">${labels[i]} ${bases[i]}</span><span class="source-figure">${fmt(items.length)}${i?`<small>${percent(items.length,totals[i])}</small>`:''}</span></button></td>`).join('');
+   return `<tr><td><button class="sourcename" ${reg(()=>list(reason,all,'',cut))}>${esc(reason)}</button></td>${cells}</tr>`;
+  }).join('');
+  const table=`<div class="tablewrap source-table"><table><thead><tr><th>Причина провала</th>${labels.map((label,i)=>`<th>${label}<small>${bases[i]}</small></th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
+  html += `<details class="panel loss-reasons" ${app.querySelector(".loss-reasons")?.open ? "open" : ""}><summary><h2>Причины провалов</h2></summary>${body?table:empty('Провалов за период нет.')}</details>`;
  }
  return html+info('Как определяются целевые, квалы и касание?','Успех автоматически считается и целевым, и квалом. У остальных заявок учитываются отдельные отметки. Без касания в интернете — сделка, которую консультант впервые создал при успехе или провале; остальные — с касанием.');
 }
