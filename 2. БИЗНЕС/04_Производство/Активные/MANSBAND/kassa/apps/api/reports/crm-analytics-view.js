@@ -48,7 +48,7 @@ function qualityScope(from) {
   const ids = new Set(state.manager === "all" ? qualityManagers.map(([id]) => id) : [state.manager]);
   return { ids, from };
 }
-const state = { manager: qualityManagers[0][0], kind: "week", date: meta.week.from + 3600000, range: null, dateDraft: null, mode: "results", source: "*", touch: "*", lane: "off", outcomes: new Set(["success", "fail", "open"]), reasons: new Set(), reasonMode: "include", filterMenu: null, reasonQuery: "", reasonFocus: false, reasonCaret: 0 };
+const state = { manager: qualityManagers[0][0], kind: "week", date: meta.week.from + 3600000, range: null, mode: "results", source: "*", touch: "*", lane: "off", outcomes: new Set(["success", "fail", "open"]), reasons: new Set(), reasonMode: "include", filterMenu: null, reasonQuery: "", reasonFocus: false, reasonCaret: 0 };
 function reg(fn, dialog = false) { const key = String(++serial); (dialog ? dialogActions : actions).set(key, fn); return `data-act="${key}"`; }
 function nav(next, notifyParent = true) {
   if (!Object.hasOwn(titles, next) || next === page) return;
@@ -225,10 +225,7 @@ function segment(key, options) {
     const active = target[key] === value && (key !== "kind" || !target.range);
     return `<button type="button" aria-pressed="${active}" ${reg(() => {
       if (key === "kind") {
-        if (target === state) {
-          if (state.range || value === "year") state.date = builtAt;
-          state.dateDraft = null;
-        }
+        if (target === state && (state.range || value === "year")) state.date = builtAt;
         target.range = null;
       }
       target[key] = value;
@@ -246,11 +243,10 @@ function shift(dir) {
     const nextFrom = Math.max(queueDayNumber(queueFrom), first + dir * days);
     const nextTo = Math.min(queueDayNumber(builtAt - 1), last + dir * days);
     const key = day => new Date(day * 86400000).toISOString().slice(0, 10);
-    setQueueRange(key(nextFrom), key(nextTo));
+    setReportRange(target, key(nextFrom), key(nextTo));
   } else {
     target.date = dir < 0 ? period.from - 1 : period.to;
   }
-  if (target === state) state.dateDraft = null;
   render();
 }
 function laneFilter() {
@@ -262,14 +258,12 @@ function toolbar() {
   const min = dayKey(queue ? queueFrom : coveragePeriod.from);
   const max = dayKey((queue ? builtAt : Math.min(builtAt, coveragePeriod.to)) - 1);
   const current = { from: dayKey(period.from), to: dayKey(Math.max(period.from, period.cut - 1)) };
-  const dates = queue ? current : state.dateDraft ?? current;
   const backDisabled = (!queue && state.range) || period.from <= (queue ? queueFrom : coveragePeriod.from) ? "disabled" : "";
   const forwardDisabled = (!queue && state.range) || period.to >= builtAt ? "disabled" : "";
   const presets = segment("kind", [["day", "День"], ["week", "Неделя"], ["month", "Месяц"], ["year", "Год"]]);
   const fields = [["from", "От"], ["to", "До"]].map(([key, label]) =>
-    `<label class="range-date"><span>${label}</span><input class="date" type="date" name="${key}" min="${min}" max="${max}" value="${esc(dates[key])}" required></label>`
+    `<label class="range-date"><span>${label}</span><input class="date" type="date" name="${key}" min="${min}" max="${max}" value="${esc(current[key])}" required></label>`
   ).join("");
-  const unchanged = dates.from === current.from && dates.to === current.to;
   return `<div class="toolbar">${presets}
     <div class="report-range" id="report-range" role="group" aria-label="Период" data-from="${current.from}" data-to="${current.to}">
       <div class="report-range-controls">
@@ -278,9 +272,7 @@ function toolbar() {
           <button type="button" class="step" aria-label="Следующий период" ${forwardDisabled} ${reg(() => shift(1))}>${ic("right")}</button>
         </div>
         <div class="range-dates">${fields}</div>
-        ${queue ? "" : `<button type="button" class="pill range-apply" ${reg(applyRange)} ${unchanged ? "disabled" : ""}>Применить</button>`}
       </div>
-      <p class="range-error" role="alert" hidden></p>
     </div>
     ${page === "log" ? laneFilter() + '<span class="periodlabel">На этапе за период</span>' : ""}
   </div>`;
@@ -289,57 +281,29 @@ function dateBounds(value) {
   const [y, m, d] = value.split("-").map(Number);
   return presetBounds("day", zonedTimeToUtc(y, m, d, 12, 0, 0, tz));
 }
-function rangeInputs(group) {
-  return { from: group.querySelector('[name="from"]'), to: group.querySelector('[name="to"]') };
-}
-document.addEventListener("input", (event) => {
-  const group = event.target.closest("#report-range");
-  if (!group || page === "queue") return;
-  const { from, to } = rangeInputs(group);
-  state.dateDraft = { from: from.value, to: to.value };
-  group.querySelector(".range-apply").disabled = from.value === group.dataset.from && to.value === group.dataset.to;
-  group.querySelector(".range-error").hidden = true;
-  to.removeAttribute("aria-invalid");
-});
-function applyRange() {
-  const group = document.querySelector("#report-range");
-  const { from, to } = rangeInputs(group);
-  if (!from.reportValidity() || !to.reportValidity()) return;
-  if (from.value > to.value) {
-    const error = group.querySelector(".range-error");
-    error.textContent = "Дата «До» должна быть не раньше даты «От».";
-    error.hidden = false;
-    to.setAttribute("aria-invalid", "true");
-    (to.nextElementSibling?.matches(".report-date-trigger") ? to.nextElementSibling : to).focus();
-    return;
-  }
-  const end = dateBounds(to.value);
-  state.range = { from: dateBounds(from.value).from, to: end.to, cut: end.cut };
-  state.dateDraft = null;
-  render();
-  document.querySelector('#report-range [name="to"]')?.focus({ preventScroll: true });
-}
-function setQueueRange(from, to) {
+function setReportRange(target, from, to) {
   const end = dateBounds(to);
-  queuePeriod.range = { from: dateBounds(from).from, to: end.to, cut: end.cut };
-  queuePeriod.date = end.from;
+  target.range = { from: dateBounds(from).from, to: end.to, cut: end.cut };
+  target.date = end.from;
 }
-function applyQueueDate(field) {
+function applyReportDate(field) {
   const group = field.closest("#report-range");
+  const { name, value } = field;
   if (!field.validity.valid) {
-    field.value = group.dataset[field.name];
+    field.value = group.dataset[name];
     return;
   }
-  if (field.value === group.dataset[field.name]) return;
-  const { from, to } = rangeInputs(group);
-  const [start, end] = from.value <= to.value ? [from.value, to.value] : [field.value, field.value];
+  if (value === group.dataset[name]) return;
+  const dates = { from: group.dataset.from, to: group.dataset.to, [name]: value };
+  // When the bounds cross, keep the day the user picked as a one-day range.
+  if (dates.from > dates.to) dates.from = dates.to = value;
   const keepFocus = document.activeElement === field;
-  setQueueRange(start, end);
+  setReportRange(periodState(), dates.from, dates.to);
   render();
-  if (keepFocus) document.querySelector(`#report-range [name="${field.name}"]`)?.focus({ preventScroll: true });
+  if (keepFocus) document.querySelector(`#report-range [name="${name}"]`)?.focus({ preventScroll: true });
 }
 document.addEventListener("change", (event) => {
-  if (page === "queue" && event.target.matches("#report-range input[type=date]")) applyQueueDate(event.target);
+  if (event.target.matches("#report-range input[type=date]")) applyReportDate(event.target);
   else if (event.target.dataset.outcome) {
     const key = event.target.dataset.outcome;
     if (event.target.checked) state.outcomes.add(key); else state.outcomes.delete(key);

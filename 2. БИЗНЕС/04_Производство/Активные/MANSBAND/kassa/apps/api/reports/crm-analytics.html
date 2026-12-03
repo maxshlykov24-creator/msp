@@ -70,15 +70,11 @@ body.report .subnav{margin:0 0 4px}
 body.report .toolbar{padding:12px 0;margin-bottom:10px}
 .report-range{min-width:0}
 .report-range-controls,.range-dates,.range-steps,.range-date{display:flex;align-items:center;gap:8px;min-width:0}
-.range-date,.report-range .step,.range-apply{min-height:40px;border-radius:11px}
+.range-date,.report-range .step{min-height:40px;border-radius:11px}
 .range-date{padding:0 10px;border:1px solid var(--line);background:#222426;color:var(--mute);font-size:13px}
 .range-date .date{min-width:0;width:114px;max-width:none;padding:8px 0;border:0;background:transparent}
 .range-date:focus-within{border-color:#c6d7bc88}
 .range-date .date:focus-visible{outline-offset:-2px}
-.range-date:has([aria-invalid=true]){border-color:var(--red)}
-.range-error{margin:8px 0 0;color:var(--red);font-size:13px}
-.range-apply:not(:disabled){color:var(--accent);border-color:#c6d7bc88}
-.range-apply:disabled{opacity:.45;cursor:default}
 .reasonbox[data-filter=touch] .reason-trigger,.reasonbox[data-filter=source] .reason-trigger{min-width:0}
 @media(max-width:550px){
  .report-range{width:100%}
