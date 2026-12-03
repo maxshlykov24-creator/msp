@@ -981,12 +981,21 @@ html:not(.theme-light) .rail-mark-img {
 }
 
 .stat-tile {
-  transition: transform 0.25s var(--ease), border-color 0.25s var(--ease);
+  transition: border-color 0.25s var(--ease);
 }
 
 .stat-tile:hover {
-  transform: translateY(-3px);
   border-color: var(--line-2);
+}
+
+@supports (grid-template-rows: subgrid) {
+  .grid > .stat-tile {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-row: span 3;
+    grid-template-rows: subgrid;
+    row-gap: 0;
+  }
 }
 
 .product-cart-row,
@@ -1527,6 +1536,14 @@ html.theme-light .mail-layout { --mail-panel: rgb(var(--ink-900)); --mail-row: r
 .mail-metric:disabled { cursor: default; }
 .mail-metric span, .mail-metric small { color: rgb(var(--mute-soft)); font-size: 13px; }
 .mail-metric strong { font-size: clamp(24px, 3vw, 30px); line-height: 1.15; font-weight: 650; letter-spacing: -.025em; font-variant-numeric: tabular-nums; }
+
+@supports (grid-template-rows: subgrid) {
+  .mail-metrics > .mail-metric {
+    grid-row: span 3;
+    grid-template-rows: subgrid;
+    align-items: start;
+  }
+}
 
 .mail-panel { min-width: 0; padding: 16px; border: 1px solid var(--mail-border); border-radius: 16px; background: var(--mail-panel); }
 .mail-panel h3 { font-size: 16px; font-weight: 600; }
