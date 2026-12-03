@@ -198,3 +198,24 @@ def test_verified_payments_require_after_send_order_and_exclude_full_refunds():
     data = [doc(1), doc(1), doc(2), doc(3, "retaildemand", 0), doc(4, "kassa"), doc(5, "retaildemand")]
     result = list(payment_evidence(data, [{"lead":1,"after":earlier}], {}, {4}))
     assert [(r["lead"],r["at"]) for r in result] == [(1,earlier), (5,at)]
+
+
+def test_purchases_include_successes_in_every_crm_pipeline():
+    from app.mailing_outcomes import get_successful_deals
+
+    pipelines = {9601214: 'Продажи', 10730010: 'Рассылки', 9999: 'Новая воронка'}
+
+    def fetch(client, path, filters):
+        assert path == 'leads'
+        assert [filters[f'filter[statuses][{i}][pipeline_id]'] for i in range(3)] == list(pipelines)
+        assert [filters[f'filter[statuses][{i}][status_id]'] for i in range(3)] == [142] * 3
+
+        def lead(i, pipeline):
+            return dict(id=i, pipeline_id=pipeline, status_id=142, closed_at=120, price=0,
+                        custom_fields_values=[{'field_id': 3831526, 'values': [{'value': 'Рассылка'}]}])
+
+        return [lead(1, 9601214), lead(2, 10730010), lead(3, 9999), lead(4, 10730010)]
+
+    deals = get_successful_deals(None, fetch, 100, 200, {4}, pipelines)
+    assert [(d['lead'], d['pipeline_name']) for d in deals] == [
+        (1, 'Продажи'), (2, 'Рассылки'), (3, 'Новая воронка')]

@@ -8,11 +8,8 @@ from sqlalchemy import select
 from app import campaign as camp, message_templates as templates
 from app.reservation_reminders import primary_contact
 
-SALES_PIPELINES = (9601214, 11482373, 11482377, 11482385)
-SALE_KINDS = {'Продажа онлайн', 'Продажа офлайн', 'Продажа компании'}
-PURCHASE_RULE = ('Успех в продажах — сделка получателя закрыта в «Успех» после отправки. '
-                 'Оплата — отдельный показатель по подтверждённым документам кассы и МоегоСклада. '
-                 'Полный возврат не считается покупкой.')
+PURCHASE_RULE = ('Получатель учитывается, если после отправки любая его сделка в amoCRM '
+                 'закрыта в «Успех». Один получатель учитывается один раз.')
 CHAT_VERSION = 2
 
 
@@ -104,24 +101,21 @@ def entities(client, pages, path, ids, **params):
     return result
 
 
-def get_sales(client, pages, begin, until, excluded):
+def get_successful_deals(client, pages, begin, until, excluded, pipelines):
     filters = {'filter[closed_at][from]': begin, 'filter[closed_at][to]': until, 'with': 'contacts'}
-    for i, pipeline in enumerate(SALES_PIPELINES):
+    for i, pipeline in enumerate(pipelines):
         filters[f'filter[statuses][{i}][pipeline_id]'] = pipeline
         filters[f'filter[statuses][{i}][status_id]'] = 142
     sales = []
     for lead in pages(client, 'leads', filters):
-        if lead['pipeline_id'] not in SALES_PIPELINES or lead['status_id'] != 142:
-            raise RuntimeError('Unexpected CRM sales cohort')
+        pipeline = lead['pipeline_id']
+        if pipeline not in pipelines or lead['status_id'] != 142:
+            raise RuntimeError('Unexpected CRM success cohort')
         closed = lead.get('closed_at')
         if not closed or not begin <= closed <= until or lead.get('is_deleted') or is_test(lead, excluded):
             continue
-        kinds = {str(v.get('value') or '').strip() for f in lead.get('custom_fields_values') or []
-                 if f.get('field_id') == 3831526 for v in f.get('values') or []} - {''}
-        if kinds and not kinds <= SALE_KINDS:
-            continue
         sales.append(dict(source='crm', lead=lead['id'], contact=primary_contact(lead),
-                          at=instant(closed), pipeline=lead['pipeline_id']))
+                          at=instant(closed), pipeline=pipeline, pipeline_name=pipelines[pipeline]))
     return sales
 
 
@@ -226,7 +220,7 @@ class People:
             rows = self.groups.get((key, identity))
             if not rows or seconds(sale['at']) <= seconds(rows[0]['sent_at']):
                 continue
-            allowed = ('source','at','lead','pipeline','document','number','net')
+            allowed = ('source','at','lead','pipeline','pipeline_name','document','number','net')
             rows[0][destination].append({k: sale[k] for k in allowed if k in sale} | {'match': match})
 
     def finish(self, issues):
@@ -336,7 +330,7 @@ def payment_evidence(docs, order_proofs, leads, excluded):
         yield dict(doc, at=at, contact=primary_contact(lead))
 
 
-def enrich(db, client, pages, crm, rows, jobs, proofs, excluded, previous, now, feed):
+def enrich(db, client, pages, crm, rows, jobs, proofs, excluded, previous, now, feed, *, pipelines):
     collection = collection_sent(db, excluded, now)
     friday = [r for r in rows if 'sent' in r['flags']]
     if not (friday or collection):
@@ -345,7 +339,7 @@ def enrich(db, client, pages, crm, rows, jobs, proofs, excluded, previous, now, 
     earliest = int(min(seconds(r['sent_at']) for r in friday + collection))
     history = incoming_events(client, pages, earliest, previous, now)
     talks = sync_talks(client, pages, history)
-    wins = get_sales(client, pages, earliest, int(now.timestamp()), excluded)
+    wins = get_successful_deals(client, pages, earliest, int(now.timestamp()), excluded, pipelines)
     docs = feed.get('report_sales')
     paid_known = bool(isinstance(docs, list) and feed.get('at')
                       and abs(now - datetime.fromisoformat(feed['at'])) < timedelta(minutes=30))

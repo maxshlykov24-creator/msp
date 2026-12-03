@@ -245,7 +245,8 @@ def build_snapshot(db):
     rows = assemble(crm,pipes,jobs,proofs,ids,feed,launch,deleted)
     client=Clients(db,ReminderSettings())
     try:
-        collection,history,coverage=mailing_outcomes.enrich(db,client,pages,crm,rows,jobs,proofs,ids,prior.get('chat_history',{}),now,feed)
+        collection, history, coverage = mailing_outcomes.enrich(
+            db, client, pages, crm, rows, jobs, proofs, ids, prior.get('chat_history', {}), now, feed, pipelines=pipes)
     finally:
         client.close()
     return dict(through=int(now.timestamp()), full_date=full_date, crm=crm,
