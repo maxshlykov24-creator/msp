@@ -670,26 +670,19 @@ function callHistory(period) {
 }
 
 const currentSlaStyles = `
-#sla-current{display:flex;flex-flow:row wrap;align-items:center;justify-content:space-between;gap:4px 20px;padding:7px 14px}
-.sla-heading{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px}
-#sla-current .note{margin:0}
-.sla-actions{display:flex;align-items:center;flex-wrap:wrap;border:1px solid var(--line);border-radius:8px;background:var(--panel2)}
-.sla-count{display:inline-flex;align-items:center;gap:8px;min-height:40px;padding:4px 11px;border-radius:6px;font-size:14px;color:var(--text)}
-.sla-count+.sla-count{border-inline-start:1px solid var(--line)}
-.sla-count:hover,.sla-count:focus-visible{background:var(--line)}
-.sla-count strong{font-variant-numeric:tabular-nums;color:var(--mute)}
-.sla-count strong.has-items{color:var(--text)}
-@media(max-width:700px){
-  #sla-current{padding:9px 12px;gap:2px}
-  .sla-heading,.sla-actions{width:100%}
-  .sla-actions{display:grid;grid-template-columns:auto auto minmax(0,1fr)}
-  .sla-count{min-height:44px;padding:3px 6px}
-}
-@media(max-width:420px){
-  .sla-actions{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .sla-count{justify-content:space-between}
-  .sla-count:last-child{grid-column:1/-1;border-inline-start:0;border-top:1px solid var(--line);border-radius:0}
-}
+.sla-overview{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.35fr);gap:14px;margin:12px 0}
+body.report .sla-overview>.panel{margin:0;min-width:0}
+.sla-heading{display:grid;gap:3px}
+#sla-current .note,#sla-period .note{margin:0}
+.sla-actions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+#sla-period .sla-actions{grid-template-columns:repeat(2,minmax(0,1fr))}
+.sla-count{display:flex;flex-direction:column;justify-content:space-between;align-items:flex-start;gap:6px;min-width:0;min-height:78px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--panel2);color:var(--text);text-align:left}
+.sla-count span{font-size:15px;line-height:1.25}
+.sla-count strong{font-size:28px;line-height:1.1;font-variant-numeric:tabular-nums}
+#sla-period .sla-count strong{font-size:32px}
+.sla-count:hover,.sla-count:focus-visible{border-color:var(--mute)}
+@media(max-width:900px){.sla-overview{grid-template-columns:minmax(0,1fr);gap:10px}}
+@media(max-width:520px){.sla-actions{grid-template-columns:repeat(2,minmax(0,1fr))}.sla-actions>:nth-child(3){grid-column:1/-1;flex-direction:row;align-items:center;min-height:52px}.sla-count{min-height:68px;padding:8px 10px}}
 `;
 
 function slaPanel() {
@@ -714,7 +707,7 @@ function slaPanel() {
     if(existing)existing.reason+=" · "+item.reason;
     else disputed.set(key,{...item});
   }
-  const categories = [["Этапы",late(s.stages)],["Задачи",late(s.tasks)],["Карточки на уточнение",[...disputed.values()]]];
+  const categories = [["Задачи",late(s.tasks)],["Этапы",late(s.stages)],["Карточки на уточнение",[...disputed.values()]]];
   function rowsView(name,rows) {
     const sorted = [...rows].sort((a,b) => (a.due??0)-(b.due??0) || Number(a.lead_id)-Number(b.lead_id));
     const details = sorted.map(r => {
@@ -727,7 +720,7 @@ function slaPanel() {
   }
   const info=stamp(s.at)+" МСК"+(s.stale?" · обновление задержано":"");
   const controls = categories.map(([name, rows]) =>
-    `<button type="button" class="sla-count" ${reg(() => rowsView(name, rows))}><span>${name}</span><strong${rows.length ? ' class="has-items"' : ""}>${fmt(rows.length)}</strong></button>`
+    `<button type="button" class="sla-count" ${reg(() => rowsView(name, rows))}><span>${name}</span><strong>${fmt(rows.length)}</strong></button>`
   ).join("");
   return renderPanel(info, `<div class="sla-actions">${controls}</div>`);
 }
@@ -784,17 +777,24 @@ function overdueHistory(picked, period) {
     return `<details class="overdue-group" data-panel="${id}" ${closedPanels.has(id) ? "" : "open"}><summary>${title}</summary><div class="overdue-body">${rows.length ? buttons + total : empty("Просрочек по выбранным условиям нет.")}</div></details>`;
   }
   const taskPanel = tasksReady ? breakdown("Просроченные задачи", tasks, true) : '<div class="overdue-group"><h3>Просроченные задачи</h3><p class="note">История задач неполная.</p></div>';
-  return panel("Просрочки по закрытым за период сделкам", "", `<style>${overdueHistoryStyles}</style><div class="overdue-columns">${taskPanel}${breakdown("Просроченные этапы", stages.overdue, false)}</div>${stageGap ? `<p class="note">${stageGap}</p>` : ""}`);
+  const periodCount = (label, title, rows, available = true) => `<button type="button" class="sla-count" aria-label="${title} за период: ${available ? fmt(rows.length) : "нет данных"}" ${reg(() => available ? openRows(title, rows) : missingSource(title, "История задач неполная."))}><span>${label}</span><strong>${available ? fmt(rows.length) : "—"}</strong></button>`;
+  const dates = new Intl.DateTimeFormat("ru-RU", { timeZone: tz, day: "numeric", month: "short", year: "numeric" })
+    .formatRange(period.from, Math.max(period.from, asOf));
+  const summary = `<section class="panel" id="sla-period"><div class="sla-heading"><h2>Просрочки за период</h2><p class="note">По сделкам, закрытым ${esc(dates)}</p></div>
+    <div class="sla-actions">${periodCount("Задачи", "Просроченные задачи", tasks, tasksReady)}${periodCount("Этапы", "Просроченные этапы", stages.overdue)}</div>
+    ${!tasksReady ? '<p class="note">История задач неполная.</p>' : ""}${stageGap ? '<p class="note">Учтены этапы с подтверждённым сроком.</p>' : ""}</section>`;
+  const details = panel("Просрочки по закрытым за период сделкам", "", `<style>${overdueHistoryStyles}</style><div class="overdue-columns">${taskPanel}${breakdown("Просроченные этапы", stages.overdue, false)}</div>${stageGap ? `<p class="note">${stageGap}</p>` : ""}`);
+  return { summary, details };
 }
 function qualityReport() {
   const responseTitle = "Ответы в мессенджерах";
   const consultantControl = selectFilter("manager", "Консультант", qualityOptions);
   if (!ready()) return `<div class="filterbar">${consultantControl}</div>` + slaPanel() + callHistory(bounds()) + uncovered();
   const { period, picked, filters } = crmSelection(consultantControl);
-  const sections = filters + slaPanel() + callHistory(period);
-  if (!state.outcomes.size) return sections;
+  if (!state.outcomes.size) return filters + empty("Отметьте хотя бы один исход.") + slaPanel() + callHistory(period);
   const history = overdueHistory(picked, period);
-  if (!meta.qualityAuthors) return sections + panel(responseTitle, "", '<p class="note">Нет данных об авторах ответов.</p>') + history;
+  const sections = filters + `<div class="sla-overview">${history.summary}${slaPanel()}</div>` + callHistory(period);
+  if (!meta.qualityAuthors) return sections + panel(responseTitle, "", '<p class="note">Нет данных об авторах ответов.</p>') + history.details;
   const manager = qualityScope(period.from);
   const group = picked.map(deal => ({
     ...deal,
@@ -812,7 +812,7 @@ function qualityReport() {
     metric("Среднее время ответа", chatReady && replies.mean != null ? fmt(replies.mean) + " мин" : "—", chatReady && replies.count ? "10–23 МСК" : null, () => chatReady ? openReplyList("Ответы в мессенджерах", audit) : missingSource("Среднее время ответа", chatGap)),
     metric("Долгие ответы", chatReady ? fmt(audit.slow.length) : "—", chatReady && audit.slow.length ? `от ${fmt(Math.ceil(audit.cutoff))} мин или без ответа` : null, () => chatReady ? openReplyList("Долгие ответы", audit, true) : missingSource("Долгие ответы", chatGap), audit.slow.length ? "bad" : ""),
   ];
-  return sections + panel(responseTitle, "", `${chatReady ? "" : `<p class="note">${chatGap}</p>`}<div class="metrics">${cards.join("")}</div>${chatReady && replies.pending ? `<p class="note">Серий без ответа ${fmt(replies.pending)}</p>` : ""}`) + history;
+  return sections + panel(responseTitle, "", `${chatReady ? "" : `<p class="note">${chatGap}</p>`}<div class="metrics">${cards.join("")}</div>${chatReady && replies.pending ? `<p class="note">Серий без ответа ${fmt(replies.pending)}</p>` : ""}`) + history.details;
 }
 function dealCount(rows) {
   const n = new Set(rows.map(deal => deal.id)).size;
