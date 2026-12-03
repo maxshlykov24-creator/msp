@@ -1074,7 +1074,7 @@ function render() {
   const content = { home, quality: qualityReport, general: generalReport, effect: () => funnelReport(false), log: () => funnelReport(true), queue: queueReport, review }[page];
   app.innerHTML = crumbs + `<header class="intro"><h1>${titles[page]}</h1></header>` +
     (inCrm ? `<nav class="subnav" aria-label="Отчёты CRM">${[["general", "Общая статистика"], ["quality", "Качество"], ["effect", "Эффективность"]].map(([key, label]) => `<button data-page="${key}" ${page === key ? 'aria-current="page"' : ""}>${label}</button>`).join("")}</nav>` : "") +
-    (report ? toolbar() : "") + content() + `<footer class="footer"><span>${meta.accepted ? "Боевой срез" : "Сверка не закрыта"} · ${stamp(builtAt)}</span></footer>`;
+    (report ? toolbar() : "") + content() + `<footer class="footer"><button type="button" class="link" data-page="review">${meta.accepted ? "Границы среза" : "Сверка не закрыта"}</button> <span>${stamp(builtAt)} МСК</span></footer>`;
   if (page === "queue") {
     const chart = app.querySelector(".qd-scroll");
     const selected = chart?.querySelector('.qd-bar[tabindex="0"]');

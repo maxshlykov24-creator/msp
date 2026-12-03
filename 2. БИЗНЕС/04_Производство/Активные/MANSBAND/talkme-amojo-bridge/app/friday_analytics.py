@@ -250,9 +250,9 @@ def build_snapshot(db):
     finally:
         client.close()
     return dict(through=int(now.timestamp()), full_date=full_date, crm=crm,
-                    at=now.isoformat(), purchase_at=now.isoformat(), rows=rows, collection=collection, chat_history=history,
-                coverage=coverage,
-                    pipelines={str(k):v for k,v in pipes.items()})
+                at=now.isoformat(), purchase_at=now.isoformat(), rows=rows, collection=collection,
+                chat_history=history, coverage=coverage, sent_people=coverage.get('sent_people', {}),
+                pipelines={str(k):v for k,v in pipes.items()})
 
 
 def collect():

@@ -6,7 +6,7 @@ type PaymentIssue = {
   number: number; reason: string; cash_kopecks: number; ledger_entries: number;
   ledger_kopecks: number; order_paid_kopecks: number | null;
 };
-type Sale = { source: "crm" | "kassa" | "demand" | "retaildemand"; at: string; lead?: number; number?: number; document?: string; net?: number; match?: "lead" | "contact" | "phone" };
+type Sale = { source: "crm" | "kassa" | "demand" | "retaildemand"; at: string; lead?: number; pipeline_name?: string; number?: number; document?: string; net?: number; match?: "lead" | "contact" | "phone" };
 export type PersonResult = {
   name?: string; contact_id?: number; sales?: Sale[]; person_sales?: Sale[]; person_reply?: string;
   paid_sales?: Sale[]; person_paid_sales?: Sale[]; paid_buyer?: boolean;
@@ -50,8 +50,8 @@ const mailingStates: Record<string, string> = {
 };
 const labels: Record<string, string> = {
   ...mailingStates,
-  all: "Рабочие заявки", won: "Успех в CRM", open: "В работе", lost: "Провал",
-  buyer: "Успех в продажах после отправки", paid_buyer: "Покупка подтверждена оплатой", reply: "Ответили", delivery_issue: "Проблемы отправки",
+  all: "Рабочие заявки", won: "Успех по заявкам формы", open: "В работе", lost: "Провал",
+  buyer: "Купили после отправки", reply: "Ответили", delivery_issue: "Проблемы отправки",
   duplicate: "Повторные отправки", repeat_request: "Повторные заявки", payment_issue: "Расхождения оплаты",
   tests: "Тестовые заявки", history: "Отправки вне списка формы", attention: "Все случаи для проверки",
 };
@@ -71,7 +71,7 @@ const issueNames: Record<string,string> = {
 };
 const attention = ["attention", "delivery_issue", "duplicate", "payment_issue"];
 const results = ["all", "won", "open", "lost", "sent", "received", "sent_only", "failed", "uncertain", "missing", "before_launch",
-  "after_end", "pending", "reply", "buyer", "paid_buyer", "repeat_request", "tests", "history"];
+  "after_end", "pending", "reply", "buyer", "repeat_request", "tests", "history"];
 const money = (n: number) => (n / 100).toLocaleString("ru-RU", { style: "currency", currency: "RUB", maximumFractionDigits: 2 });
 const date = (s: string) => new Date(s).toLocaleString("ru-RU", { timeZone: "Europe/Moscow", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
 const percent = (a: number, b: number) => b ? (a / b).toLocaleString("ru-RU", { style: "percent", maximumFractionDigits: 1 }) : "—";
@@ -91,13 +91,13 @@ function MailingSales({ row }: { row: PersonResult }) {
   if (!sales?.length) return null;
   return <ul>{sales.map(s => {
     const crm = s.source === "crm";
-    const label = crm ? "Успешная продажа в amoCRM" : s.source === "kassa" ? "Оплата в кассе" :
+    const label = crm ? "Успех в amoCRM" : s.source === "kassa" ? "Оплата в кассе" :
       s.source === "demand" ? "Оплаченная отгрузка в МоёмСкладе" : "Розничный чек в МоёмСкладе";
     const href = crm ? dealUrl(s.lead!) : s.source === "kassa" ? "#board/all/all/" + s.number :
       "https://online.moysklad.ru/app/#" + s.source + "/edit?id=" + encodeURIComponent(s.document!);
     return <li key={s.source + ":" + (s.document || s.lead)}>
       <a href={href} target="_blank" rel="noreferrer">{label}{crm ? " №" + s.lead : s.source === "kassa" ? " №" + s.number : ""} <ExternalLink size={12} /></a>
-      {" · "}{date(s.at)}{s.net != null && " · " + money(s.net)}
+      {" · "}{date(s.at)}{s.pipeline_name && " · " + s.pipeline_name}{s.net != null && " · " + money(s.net)}
       {s.match && " · " + ({lead: "по заявке", contact: "по контакту", phone: "по телефону получателя"}[s.match])}
     </li>;
   })}</ul>;
@@ -205,8 +205,7 @@ export function FridayReport({ report: latest }: { report: FridaySnapshot }) {
   const filtered = report.friday_rows.filter(row => row.flags.includes(view) && (!search || String(row.id) === search));
   const numPages = Math.max(1, Math.ceil(filtered.length / size));
   const current = Math.min(page, numPages);
-  const choices = tab === "attention" ? attention :
-    [...results.filter(key => key !== "paid_buyer" || report.stats[key] != null), ...report.pipelines.map(p => p.view)];
+  const choices = tab === "attention" ? attention : [...results, ...report.pipelines.map(p => p.view)];
   const group = (keys: string[], next: typeof tab = "list") => keys.map(key =>
     <button className="mail-result" type="button" key={key} onClick={() => go(key, next)}>
       <span>{titles[key]}</span><strong>{count(key)}</strong>
@@ -220,14 +219,13 @@ export function FridayReport({ report: latest }: { report: FridaySnapshot }) {
     {report.stale && <p className="mail-feedback" role="status">Обновление задержано. Показан проверенный срез за {date(report.source_at)} МСК.</p>}
     {tab === "overview" ? <div className="mail-content">
       <div className="mail-metrics" aria-label="Результаты FRIDAY">
-        <button className="mail-metric" onClick={() => go("won")}><span>Успех в CRM</span>
+        <button className="mail-metric" onClick={() => go("won")}><span>{titles.won}</span>
           <strong>{count("won")}</strong><small>{percent(count("won"), count("all"))} от {count("all")} рабочих заявок</small></button>
-        {["received", "reply", "buyer", "paid_buyer"].map(key => <button className="mail-metric" key={key} disabled={key === "paid_buyer" && report.stats[key] == null} onClick={() => go(key)}>
+        {["received", "reply", "buyer"].map(key => <button className="mail-metric" key={key} onClick={() => go(key)}>
           <span>{titles[key]}</span><strong>{report.stats[key] ?? "—"}</strong>
-          <small>{(key === "reply" || key === "buyer") && report.stats[key] != null
-            ? percent(count(key), report.sent_people ?? 0) + " от отправленных" :
-            key === "paid_buyer" && report.stats[key] == null ? "Сверка оплаты недоступна" :
-            key === "paid_buyer" ? "Касса и МойСклад" : "Wazzup"}</small>
+          <small>{key === "buyer" && report.sent_people ? percent(count(key), report.sent_people) + " · «Успех» в любой воронке" :
+            key === "buyer" ? "«Успех» в любой воронке" :
+            key === "reply" ? percent(count(key), report.sent_people ?? 0) + " от отправленных" : "Wazzup"}</small>
         </button>)}
       </div>
       <section className="mail-panel"><h3>Успех по воронкам</h3>
@@ -248,6 +246,6 @@ export function FridayReport({ report: latest }: { report: FridaySnapshot }) {
         {numPages > 1 && <div className="mail-pages"><Button variant="outline" disabled={current === 1} onClick={() => setPage(current - 1)}>Назад</Button>
           <span>{current} из {numPages}</span><Button variant="outline" disabled={current === numPages} onClick={() => setPage(current + 1)}>Далее</Button></div>}
       </MailingRecipients></div>}
-    <p className="mail-updated">Срез CRM {date(report.source_at)} МСК{report.payment_at && " · Сверка оплаты " + date(report.payment_at) + " МСК"}</p>
+    <p className="mail-updated">Срез CRM {date(report.source_at)} МСК</p>
   </>;
 }
