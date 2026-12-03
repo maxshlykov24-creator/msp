@@ -69,6 +69,8 @@ assert.equal(review.html.includes("Полнота по линиям АТС"), fa
 assert.equal(review.html.includes("В журнале есть звонки с неполным статусом или ID"), false);
 assert.equal(review.html.includes("Обработка по сроку"), true);
 assert.equal(review.html.includes("Сейчас просрочено"), true);
+assert.equal(review.html.includes("Просроченные задачи"), true);
+assert.equal(review.html.includes("Просроченные этапы"), true);
 assert.equal(review.html.includes("Открытые обязательства по последнему срезу дня"), false);
 assert.equal(review.html.includes("Просрочки, возникшие за период"), false);
 assert.equal(review.html.includes("responseSummary"), true);

@@ -616,6 +616,7 @@ function callHistory(period) {
     return panel(title, "", `<p class="note">Звонки доступны с ${stamp(snapshot.from)} по ${stamp(snapshot.through)} МСК.</p>`);
   }
   const stats = callbackMetrics(snapshot, callPeriod, state.manager, callbackFinal);
+  const totalMissed = snapshot.rows.filter(row => row.at >= availableFrom && row.at < callPeriod.cut).length;
   const toggle = `<div class="seg">${[[false, "На конец периода"], [true, "Обработка по сроку"]].map(([value,label]) =>
     `<button aria-pressed="${callbackFinal === value}" ${reg(() => { callbackFinal = value; render(); })}>${label}</button>`).join("")}</div>`;
   const kinds = {attempt:"Перезвон",late:"Поздний перезвон",incoming:"Клиент позвонил сам"};
@@ -634,8 +635,10 @@ function callHistory(period) {
     ? `Данные с ${stamp(availableFrom)} по ${stamp(callPeriod.cut - 1)} МСК.` : "";
   const stale = Date.now() - snapshot.through > 26 * 3600000;
   const notice = [coverage, stale ? "Обновление задержано." : ""].filter(Boolean).join(" ");
-  return panel(title, "", `${notice ? `<p class="note">${notice}</p>` : ""}${toggle}<div class="metrics">${cards.map(([name,key,ratio]) =>
-    metric(name,fmt(stats[key].length),ratio ? percent(stats[key].length,stats.missed.length) + " от пропущенных" : null, () => showCalls(name, stats[key]))).join("")}</div>`);
+  return panel(title, "По дате звонка и ответственному в amoCRM.", `${notice ? `<p class="note">${notice}</p>` : ""}${toggle}<div class="metrics">${cards.map(([name,key,ratio]) => {
+    const sub = key === "missed" && state.manager !== "all" ? `из ${fmt(totalMissed)} за период` : null;
+    return metric(name, fmt(stats[key].length), ratio ? percent(stats[key].length,stats.missed.length) + " от пропущенных" : sub, () => showCalls(name, stats[key]));
+  }).join("")}</div>`);
 }
 
 function slaPanel() {
@@ -675,12 +678,32 @@ function slaPanel() {
   const controls = categories.map(([name, rows]) => metric(name, fmt(rows.length), null, () => rowsView(name, rows))).join("");
   return renderPanel(`<p class="note">${info}</p><div class="metrics sla-current">${controls}</div>`);
 }
+function overdueHistory(picked, period) {
+  const matches = owner => state.manager === "all" || owner === state.manager;
+  const asOf = period.cut - 1;
+  const tasksReady = meta.tasksAvailable !== false && picked.every(deal => deal.tasksComplete !== false);
+  const tasks = overdueTasks(picked, tz, asOf).filter(({ task }) => matches(task.responsibleId));
+  const stages = overdueStages(picked.filter(deal => matches(deal.ownerId)), asOf);
+  const stageGap = stages.missing.length ? `Для ${fmt(stages.missing.length)} записей этапа нет подтверждённого срока или полной истории.` : "";
+  function card(title, rows, available = true) {
+    function openRows() {
+      if (!available) return missingSource(title, "История задач неполная.");
+      dialogActions.clear();
+      const buttons = rows.map(({ deal, task, stage, due }) =>
+        `<button class="item" ${reg(() => detail(deal, openRows), true)}><span><strong>${esc(task ? task.name : stage)}</strong><small>Сделка №${esc(deal.id)}</small></span><span>${stamp(task ? task.due : due)}</span></button>`
+      ).join("");
+      show(title, "Срок по данным amoCRM", buttons ? `<div class="stack">${buttons}</div>` : empty("По выбранным условиям записей нет."));
+    }
+    return metric(title, available ? fmt(rows.length) : "—", available ? dealCount(rows.map(row => row.deal)) : "История задач неполная", openRows);
+  }
+  return panel("Просрочки по закрытым за период сделкам", "", `<div class="metrics">${card("Просроченные задачи", tasks, tasksReady)}${card("Просроченные этапы", stages.overdue)}</div>${stageGap ? `<p class="note">${stageGap}</p>` : ""}`);
+}
 function qualityReport() {
   const responseTitle = "Ответы в Wazzup";
   const consultantControl = selectFilter("manager", "Консультант", qualityOptions);
   if (!ready()) return `<div class="filterbar">${consultantControl}</div>` + slaPanel() + callHistory(bounds()) + uncovered();
   const { period, picked, filters } = crmSelection(consultantControl);
-  const sections = filters + slaPanel() + callHistory(period);
+  const sections = filters + slaPanel() + (state.outcomes.size ? overdueHistory(picked, period) : "") + callHistory(period);
   if (!state.outcomes.size) return sections;
   if (!meta.qualityAuthors) return sections + panel(responseTitle, "", '<p class="note">Нет данных об авторах ответов.</p>');
   const manager = qualityScope(period.from);
