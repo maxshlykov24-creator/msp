@@ -85,8 +85,10 @@ body.report .toolbar{padding:12px 0;margin-bottom:10px}
 }
 body.report .filterbar{margin:10px 0 12px}
 body.report .source-table th small{display:block;color:var(--quiet);font-weight:400}
-body.report .source-figure{display:inline-flex;align-items:baseline;gap:8px}
-body.report .source-figure small{color:var(--mute);font-size:12px;font-weight:400}
+body.report .source-figure{display:inline-flex;align-items:baseline;gap:4px 8px;font-variant-numeric:tabular-nums}
+body.report .source-figure small{color:var(--mute);font-size:12px;font-weight:400;white-space:nowrap}
+@media(min-width:721px){body.report .source-figure small{min-width:7ch;text-align:right}}
+@media(max-width:720px){body.report .source-figure{flex-wrap:wrap}}
 body.report .source-label small{color:var(--quiet)}
 body.report .bar-row:not(.taskname){grid-template-columns:minmax(125px,1fr) minmax(80px,.65fr) minmax(90px,1.2fr)}
 body.report .bar-row:not(.taskname) .track{grid-column:3;grid-row:1}
@@ -129,7 +131,6 @@ details.report-panel:not([open]) > .report-panel-body{display:none}
 .report-panel > summary{cursor:pointer}
 .report-panel > summary h2{display:inline}
 .report-panel-body{margin-top:12px}
-.loss-reasons .report-panel-body{margin-inline:4px}
 .report-range input.date[hidden],.cal input.date[hidden]{display:none}
 .report-date-trigger{display:inline-flex;align-items:center;justify-content:space-between;gap:6px;white-space:nowrap;cursor:pointer}
 .report-date-trigger svg{flex:none;color:var(--mute)}
@@ -367,7 +368,7 @@ function general(){
    return `<tr><td><button class="sourcename" ${reg(()=>list(reason,all,'',cut))}>${esc(reason)}</button></td>${cells}</tr>`;
   }).join('');
   const table=`<div class="tablewrap source-table"><table><thead><tr><th>Причина провала</th>${labels.map((label,i)=>`<th>${label}<small>${bases[i]}</small></th>`).join('')}</tr></thead><tbody>${body}</tbody></table></div>`;
-  html += collapsiblePanel('loss-reasons','Причины провалов',body?table:empty('Провалов за период нет.'),'loss-reasons');
+  html += panel('Причины провалов','',body?table:empty('Провалов за период нет.'));
  }
  return html+info('Как определяются целевые, квалы и касание?','Успех автоматически считается и целевым, и квалом. У остальных заявок учитываются отдельные отметки. Без касания в интернете — сделка, которую консультант впервые создал при успехе или провале; остальные — с касанием.');
 }

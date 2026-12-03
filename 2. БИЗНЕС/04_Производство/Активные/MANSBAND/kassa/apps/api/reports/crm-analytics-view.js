@@ -512,9 +512,6 @@ function crmSelection(extraFilter = "") {
 }
 function metric(name, value, sub, fn, tone = "") { return `<button class="metric" ${reg(fn)}><span>${name}</span><strong class="${tone}">${value}</strong>${sub == null ? "" : `<small>${sub}</small>`}</button>`; }
 const closedPanels = new Set();
-function collapsiblePanel(id, title, body, className = "") {
-  return `<details class="panel report-panel ${className}" data-panel="${id}" ${closedPanels.has(id) ? "" : "open"}><summary><h2>${title}</h2></summary><div class="report-panel-body">${body}</div></details>`;
-}
 const panel = (title, text, body) => `<section class="panel"><h2>${title}</h2>${text ? `<p class="note aside">${text}</p>` : ""}${body}</section>`;
 function barRow(label, count, total, fn, sub = "", stage = null) {
   const title = stage ? `${stageBadge(stage)}<span class="task-title">${esc(label)}</span>` : esc(label);
@@ -546,7 +543,7 @@ function breakdownTableHtml(records, period, byReason = false) {
       const count = group[key].length;
       const rate = key === "all" ? "" : percent(count, key === "qual" ? group.target.length : byReason && key === "fail" ? records.length : group.all.length);
       const description = rate ? `${fmt(count)} · ${rate} ${basis(key)}` : fmt(count);
-      return `<td><button aria-label="${esc(name + " · " + label + " · " + description)}" ${reg(() => list(name + " · " + label, group[key], "", null, returnTo))}><span class="source-label">${label}${rate ? ` <small>${basis(key)}</small>` : ""}</span><span class="source-figure">${fmt(count)}${rate ? `<small>${rate}</small>` : ""}</span></button></td>`;
+      return `<td><button aria-label="${esc(name + " · " + label + " · " + description)}" ${reg(() => list(name + " · " + label, group[key], "", null, returnTo))}><span class="source-label">${label}${rate ? ` <small>${basis(key)}</small>` : ""}</span><span class="source-figure"><span>${fmt(count)}</span>${rate ? `<small>${rate}</small>` : ""}</span></button></td>`;
     }).join("");
     return `<tr><td><button class="sourcename" ${reg(() => list(name, group.all, "", null, returnTo))}>${esc(name)}</button></td>${cells}</tr>`;
   }).join("");
@@ -585,7 +582,7 @@ function generalReport() {
     if (outside.length) tails.push(`квалы без даты ${fmt(outside.length)}`);
     if (tails.length) html += `<p class="note">${tails.join(", ")}</p>`;
   } else {
-    html += collapsiblePanel("loss-reasons", "Причины провалов", breakdownTableHtml(groups.fail, period, true), "loss-reasons");
+    html += panel("Причины провалов", "", breakdownTableHtml(groups.fail, period, true));
   }
   return html;
 }
