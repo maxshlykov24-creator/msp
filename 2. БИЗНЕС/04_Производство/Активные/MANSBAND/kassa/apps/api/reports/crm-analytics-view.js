@@ -725,7 +725,7 @@ function funnelReport(logistics) {
   const rowsHtml = report.analysis.map(item => {
     const count = logistics ? item.visited.length : item.hit.length;
     const sub = logistics ? `До цели · ${item.hit.length} из ${item.visited.length} (${percent(item.hit.length, item.visited.length)})` : `Побывали · ${item.visited.length}`;
-    return `<button class="stage${logistics ? "" : " bar-row"}" ${reg(() => stageDetail(item, report.goal))}><span><strong>${esc(item.stage)}</strong><small>${sub}</small></span><span class="track"><i style="width:${item.visited.length ? 100 * item.hit.length / item.visited.length : 0}%"></i></span><span class="alignr"><b>${count}</b><small>${logistics ? "были на этапе" : "до цели · " + percent(item.hit.length, item.visited.length)}</small></span></button>`;
+    return `<button class="stage bar-row" ${reg(() => stageDetail(item, report.goal))}><span><strong>${esc(item.stage)}</strong><small>${sub}</small></span><span class="track"><i style="width:${item.visited.length ? 100 * item.hit.length / item.visited.length : 0}%"></i></span><span class="alignr"><b>${count}</b><small>${logistics ? "были на этапе" : "до цели · " + percent(item.hit.length, item.visited.length)}</small></span></button>`;
   }).join("");
   const speed = logistics && stages.length ? report.speed : null;
   const speedPanel = speed ? panel("Время до цели", `От «${stages[0]}» до «${report.goal}» для сделок, достигших цели за период.`, `<button class="item" ${reg(() => list("Полный путь", speed.ids.map((id) => byId.get(id)).filter(Boolean), ""))}><span>Медианное время<small>${fmt(speed.ids.length)} заявок с полным путём</small></span><strong>${speed.hours == null ? "—" : fmt(speed.hours) + " ч"}</strong></button>`) : "";
