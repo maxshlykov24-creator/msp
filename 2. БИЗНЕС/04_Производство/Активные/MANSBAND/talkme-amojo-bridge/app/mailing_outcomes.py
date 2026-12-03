@@ -2,7 +2,6 @@
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 import re
-import time
 
 from sqlalchemy import select
 
@@ -285,37 +284,56 @@ def incoming_events(client, pages, earliest, previous, now):
                 talks=dict(previous.get('talks', {})) if incremental else {})
 
 
-def crm_replies(client, people, history, leads, excluded):
+def sync_talks(client, pages, history):
+    talks = history['talks']
+    wanted = sorted({str(e[3]) for e in history['events'].values() if e[3] and not e[4]} - talks.keys(),
+                    key=int)
+    for start in range(0, len(wanted), 60):
+        group = set(wanted[start:start+60])
+        found = {}
+        for talk in pages(client, 'talks', {'filter[talk_id][]': sorted(map(int, group))}):
+            tid = str(talk['talk_id'])
+            if tid not in group or tid in found:
+                raise RuntimeError('Unexpected CRM talk membership')
+            found[tid] = talk.get('contact_id') or 0
+        talks.update(found)
+        # Missing talks stay eligible for lookup at the next refresh.
+    return talks
+
+
+def crm_replies(people, history, leads, excluded):
     talks = history['talks']
     for event_id, (kind, entity, at, talk_id, linked, mid) in history['events'].items():
         lead = leads.get(entity, {'id': entity}) if kind == 'lead' else None
         if lead and is_test(lead, excluded):
             continue
-        cid = linked or (primary_contact(lead) if lead else entity)
+        cid = linked or talks.get(str(talk_id)) or (primary_contact(lead) if lead else entity)
         lead_id = entity if lead else 0
         identity, match = people.resolve(lead_id, cid)
-        if talk_id and not linked and (identity is not None or (
-                lead and any(c['id'] in people.by_contact for c in (lead.get('_embedded') or {}).get('contacts', [])))):
-            cache_key = str(talk_id)
-            if cache_key not in talks:
-                time.sleep(.30)
-                response = client.amo.get(f'/api/v4/talks/{talk_id}')
-                if response.status_code in (204, 404):
-                    talks[cache_key] = 0
-                else:
-                    response.raise_for_status()
-                    payload = response.json()
-                    if str(payload.get('talk_id')) != str(talk_id):
-                        raise RuntimeError('Unexpected CRM talk')
-                    talks[cache_key] = payload.get('contact_id') or 0
-            actual = talks[cache_key]
-            if actual:
-                identity, match = people.resolve(lead_id, actual)
-            elif not cid:
-                continue
         if identity:
             people.reply(identity, match, instant(at),
                          dict(source='crm', lead=lead_id, talk=talk_id, event=event_id, message=mid))
+
+
+def payment_evidence(docs, order_proofs, leads, excluded):
+    # For shipments a later posting alone does not date the purchase: require
+    # the independently matched order as well. A receipt uses its own timestamp.
+    orders = defaultdict(list)
+    for record in order_proofs:
+        orders[record['lead']].append(record['after'])
+    seen = set()
+    for doc in docs:
+        lid, source = doc.get('lead'), doc['source']
+        lead = leads.get(lid, {'id': lid})
+        identity = (source, doc['document'])
+        if doc['net'] <= 0 or identity in seen or source not in ('kassa','demand','retaildemand') or is_test(lead, excluded):
+            continue
+        if source == 'demand' and not orders[lid]:
+            continue
+        dates = [doc['at']] + (orders[lid] if source == 'demand' else [])
+        at = min(dates, key=seconds)
+        seen.add(identity)
+        yield dict(doc, at=at, contact=primary_contact(lead))
 
 
 def enrich(db, client, pages, crm, rows, jobs, proofs, excluded, previous, now, feed):
@@ -326,6 +344,7 @@ def enrich(db, client, pages, crm, rows, jobs, proofs, excluded, previous, now, 
     capture_friday(friday, jobs, proofs)
     earliest = int(min(seconds(r['sent_at']) for r in friday + collection))
     history = incoming_events(client, pages, earliest, previous, now)
+    talks = sync_talks(client, pages, history)
     wins = get_sales(client, pages, earliest, int(now.timestamp()), excluded)
     docs = feed.get('report_sales')
     paid_known = bool(isinstance(docs, list) and feed.get('at')
@@ -347,12 +366,12 @@ def enrich(db, client, pages, crm, rows, jobs, proofs, excluded, previous, now, 
                     r.update(flags=['tests'], test=True, reply=None, buyer=False)
     contacts = contact_details(entities(client, pages, 'contacts',
         {r['contact_id'] for r in friday + collection} | {s['contact'] for s in wins} |
-        {e[1] if e[0] == 'contact' else e[4] for e in history['events'].values()} |
+        {e[1] if e[0] == 'contact' else e[4] for e in history['events'].values()} | set(talks.values()) |
         {c['id'] for lead in leads.values() for c in (lead.get('_embedded') or {}).get('contacts', [])}))
     cohorts = (('friday', friday), ('collection', collection))
     local_replies = [(r, r.get('reply')) for r in friday if r.get('reply')]
     people = People(cohorts, contacts)
-    crm_replies(client, people, history, leads, excluded)
+    crm_replies(people, history, leads, excluded)
     for r, stamp in local_replies:
         identity, _ = people.resolve(r['lead_id'], r['contact_id'], r.get('person'))
         people.reply(identity, 'lead', stamp, dict(source='wazzup', lead=r['lead_id']))
@@ -366,11 +385,8 @@ def enrich(db, client, pages, crm, rows, jobs, proofs, excluded, previous, now, 
             people.reply(identity, 'contact', at.isoformat(), dict(source='wazzup', message=mid))
     for sale in wins:
         people.add_sale(sale, 'sales')
-    for doc in docs:
-        lid = doc.get('lead')
-        lead = leads.get(lid, {'id': lid})
-        if doc['source'] in ('kassa','demand','retaildemand') and doc['net'] > 0 and not is_test(lead, excluded):
-            people.add_sale(dict(doc, contact=primary_contact(lead)), 'paid_sales')
+    for doc in payment_evidence(docs, feed.get('promo_documents', []), leads, excluded):
+        people.add_sale(doc, 'paid_sales')
     issues = defaultdict(list)
     for issue in feed.get('promo_issues', []):
         issues[issue['lead']].append(issue)

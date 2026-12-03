@@ -3,6 +3,7 @@ from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 import time
 
+import httpx
 from fastapi import HTTPException
 from sqlalchemy import select, text
 
@@ -30,15 +31,26 @@ def pages(client, path, params):
     resource = path.split('/')[-1]
     seen = set()
     for page in range(1, 4001):
-        time.sleep(.30)
-        result = client.get('/api/v4/' + path, page=page, limit=250, **params)
+        for attempt in range(3):
+            time.sleep(.35)
+            try:
+                result = client.get('/api/v4/' + path, page=page, limit=250, **params)
+                break
+            except (httpx.HTTPStatusError, httpx.TransportError) as exc:
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code not in (429, 502, 503, 504):
+                    raise
+                if attempt == 2:
+                    raise
+                delay = exc.response.headers.get('Retry-After', '') if isinstance(exc, httpx.HTTPStatusError) else ''
+                time.sleep(min(35, int(delay)) if delay.isdigit() else 3 * (attempt + 1))
         if not result:  # amo returns 204 for an empty page
             return
         batch = result['_embedded'][resource]
         for row in batch:
-            if row['id'] in seen:
+            identity = row['talk_id'] if resource == 'talks' else row['id']
+            if identity in seen:
                 raise RuntimeError('CRM pages overlap')
-            seen.add(row['id'])
+            seen.add(identity)
             yield row
         if len(batch) < 250 and not result.get('_links', {}).get('next'):
             return
@@ -194,12 +206,13 @@ def assemble(crm, pipelines, jobs, proofs, test_ids, feed, launched, deleted_ids
     for lead in sorted(set(grouped) - form_ids):
         if lead in test_ids or not grouped[lead]:
             continue
-        dates = [p['at'] for j in grouped[lead] for p in by_job[j['id']].values()]
-        if not dates:
+        proofs_for_lead = {p['mid']: p for j in grouped[lead] for p in by_job[j['id']].values()}
+        if not proofs_for_lead:
             continue
         state = 'deleted' if lead in deleted_ids else 'outside_form'
         output.append(dict(id=lead,lead_id=lead,state=state,segment=1, flags=['history','sent'],
-                           sent_at=min(dates).isoformat() if dates else None, related=[], issues=[],
+                           sent_at=min(p['at'] for p in proofs_for_lead.values()).isoformat(), related=[], issues=[],
+                           copies=len(proofs_for_lead),
                            buyer=False,reply=None,category=None,needs_review=False,reason=''))
     return output
 

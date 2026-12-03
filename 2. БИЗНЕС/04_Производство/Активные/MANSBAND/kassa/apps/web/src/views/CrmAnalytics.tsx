@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { collectionMailingKey, MailingAnalytics, mailingAnalyticsEndpoint } from "./MailingAnalytics";
+import { MailingAnalytics } from "./MailingAnalytics";
 import { DatePicker } from "../components/DatePicker";
 import { api, ApiError } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
@@ -184,8 +184,8 @@ function CrmReport({ page }: { page: ReportPage | null }) {
         const reply = (sent: number | null, stale = false) => {
           if (iframe.current?.contentWindow === source) source.postMessage({ type: "kassa-report-mailing-overview-data", sent, stale }, "*");
         };
-        const query = new URLSearchParams({ key: collectionMailingKey, view: "sent" });
-        api.get<{ stats?: { sent?: number }; stale?: boolean }>(`${mailingAnalyticsEndpoint}?${query}`)
+        const query = new URLSearchParams({ key: "audience/collection-2026-11-10", view: "sent" });
+        api.get<{ stats?: { sent?: number }; stale?: boolean }>(`/message-templates/mailing-analytics?${query}`)
           .then(data => {
             const sent = data.stats?.sent;
             reply(typeof sent === "number" && Number.isSafeInteger(sent) && sent >= 0 ? sent : null, data.stale === true);

@@ -130,10 +130,9 @@ def test_replies_and_sales_follow_the_recipient_to_other_deals():
     history = {"talks": {"100": 26}, "events": {
         "pre": event(10, -1), "first": event(10, 8), "more": event(12, 10), "later": event(12, 31),
         "deleted-source": event(13, 6), "real-talk-owner": event(15, 10, 100),
-        "historical-test": event(10, 6), "wrong-contact": event(6, 11, None)}}
-    del history["events"]["historical-test"]
+        "wrong-contact": event(6, 11, None)}}
     leads[6] = leads[16] | {"id": 6}
-    crm_replies(None, people, history, leads, set())
+    crm_replies(people, history, leads, set())
     people.add_sale(dict(source="crm", lead=14, contact=22, at=stamp(15)), "sales")
     people.add_sale(dict(source="crm", lead=17, contact=28, at=stamp(18)), "sales")
     people.add_sale(dict(source="crm", lead=18, contact=21, at=stamp(-1)), "sales")
@@ -189,3 +188,13 @@ def test_same_message_for_two_form_jobs_keeps_one_answer():
     people.reply(owner, match, later, {"source": "crm", "lead": 2})
     people.finish({})
     assert [r["id"] for r in rows if r["reply_counted"]] == [2]
+
+
+def test_verified_payments_require_after_send_order_and_exclude_full_refunds():
+    from app.mailing_outcomes import payment_evidence
+    at, earlier = "2026-11-25T10:00:00+00:00", "2026-11-15T10:00:00+00:00"
+    def doc(number, source="demand", net=500):
+        return dict(lead=number, document=str(number), source=source, net=net, at=at)
+    data = [doc(1), doc(1), doc(2), doc(3, "retaildemand", 0), doc(4, "kassa"), doc(5, "retaildemand")]
+    result = list(payment_evidence(data, [{"lead":1,"after":earlier}], {}, {4}))
+    assert [(r["lead"],r["at"]) for r in result] == [(1,earlier), (5,at)]
