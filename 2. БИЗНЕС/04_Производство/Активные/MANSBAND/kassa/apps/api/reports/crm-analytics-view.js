@@ -167,6 +167,12 @@ function openReplyList(title, audit, onlySlow = false) {
   const byId = new Map(audit.rows.map((row) => [row.deal.id, row]));
   list(title, records, "", (deal) => replyListMeta(byId.get(deal.id), audit.cutoff), null, audit.cutoff);
 }
+function stageInReport(deal) {
+  if (page !== "general" && page !== "effect") return deal.stage || deal.result || "Без этапа";
+  const period = bounds();
+  if (period.cut === builtAt) return deal.stage || deal.result || "Без этапа";
+  return stageAt(deal, period.cut - 1) || ({success: "Успех", fail: "Провал", open: "В работе"}[dealOutcome(deal, modeOf(), period)] ?? "Этап не определён");
+}
 function list(title, records, explain, timeOf, returnTo, replyCutoff) {
   const openList = (limit = 40, scroll = 0) => {
     dialogActions.clear();
@@ -177,7 +183,7 @@ function list(title, records, explain, timeOf, returnTo, replyCutoff) {
       const timed = Boolean(time);
       const slow = timed && time.slow;
       const timeHtml = timed ? `<b class="replytime${slow ? " slow" : ""}">${time.html}</b>` : "";
-      return `<button class="item${timed ? " timed" : ""}${slow ? " slowreply" : ""}" ${reg(() => detail(deal, listBack, replyCutoff), true)}><span><strong>${deal.id}</strong> · ${esc(deal.stage || deal.result || "Без этапа")}<small>${esc(dateFmt(deal.created) + " · " + (CHANNEL[deal.lane] ?? "") + " · " + deal.source)}</small></span>${timeHtml}</button>`;
+      return `<button class="item${timed ? " timed" : ""}${slow ? " slowreply" : ""}" ${reg(() => detail(deal, listBack, replyCutoff), true)}><span><strong>${deal.id}</strong> · ${esc(stageInReport(deal))}<small>${esc(dateFmt(deal.created) + " · " + (CHANNEL[deal.lane] ?? "") + " · " + deal.source)}</small></span>${timeHtml}</button>`;
     }).join("");
     show(title, `${fmt(records.length)} ${plural(records.length, "сделка", "сделки", "сделок")}`, navBack + (explain ? `<p class="note">${esc(explain)}</p>` : "") + (items ? `<div class="stack">${items}</div>` : empty("По выбранным условиям ничего не найдено.")) + (limit < records.length ? `<p class="actions"><button class="pill" ${reg(() => openList(limit + 60, scroll), true)}>Показать ещё</button></p>` : ""), scroll, returnTo ?? null);
   };
@@ -190,14 +196,14 @@ function detail(deal, back, replyCutoff) {
   const target = flags.target.length > 0;
   const qual = flags.qual.length > 0;
   const props = [["Создана", stamp(deal.created)], ["Канал продажи", deal.laneConflict ? "Тип клиента расходится с воронкой" : CHANNEL[deal.lane] ?? CHANNEL.unknown, "Онлайн или офлайн"], ["Источник обращения", deal.source, "Откуда пришёл клиент"], ["Касание", touchText[deal.touch] ?? touchText.unknown], ["Ответственный", deal.owner], ["Целевая · квал", `${target ? "Да" : "Нет"} · ${qual ? "Да" : "Нет"}`]];
-  if (deal.closed) props.push(["Завершена", stamp(deal.closed)]);
+  if (deal.closed) props.push([deal.closed >= bounds().cut && (page === "general" || page === "effect") ? "Завершена после периода" : "Завершена", stamp(deal.closed)]);
   if (deal.result === "Провал") props.push(["Причина провала", deal.reason]);
   if (deal.kassaNumber) props.push(["Заявка кассы", String(deal.kassaNumber)]);
   const history = (deal.history ?? []).map((event) => `<li>${esc(event.stage)}<small>${stamp(event.at)}</small></li>`).join("");
   const tasks = (deal.tasks ?? []).map((task) => `<div class="dlgrow"><span class="taskname">${page === "quality" ? stageBadge(taskStage(deal, task)) + "<br>" : ""}${esc(task.name)}</span><strong>Срок ${stamp(task.due)}<br><small class="tiny">${task.done ? "Обновлена " + stamp(task.done) : "Ещё открыта"}</small></strong></div>`).join("");
   const audit = replyAudit([deal], tz, page === "quality" ? qualityScope(bounds().from) : null);
   const backButton = typeof back === "function" ? `<p class="actions"><button class="back" ${reg(() => back(), true)}>К списку</button></p>` : "";
-  show("Заявка " + deal.id, deal.result ?? "В работе", backButton + `<p><a class="link" href="https://mansband.amocrm.ru/leads/detail/${deal.id}" target="_blank" rel="noreferrer">Открыть в amoCRM</a>${deal.kassaNumber ? ` · <a class="link" href="https://mansband-kassa.ru/#board/all/all/${deal.kassaNumber}" target="_blank" rel="noreferrer">Заявка кассы ${deal.kassaNumber}</a>` : ""}</p>` + props.map(([key, value, hint]) => `<div class="dlgrow"><span>${esc(key)}${hint ? `<br><small class="tiny">${esc(hint)}</small>` : ""}</span><strong>${esc(value)}</strong></div>`).join("") + replyRows(deal, replyCutoff ?? audit.cutoff) + `<h3 class="sectiontitle">История этапов</h3>${history ? `<ol class="timeline">${history}</ol>` : empty(deal.historyComplete ? "Смен этапа нет." : "История этапа неполная.")}` + (tasks ? `<h3>Задачи</h3>${tasks}` : ""), 0, typeof back === "function" ? back : null);
+  show("Заявка " + deal.id, page === "general" || page === "effect" ? "На конец периода · " + stageInReport(deal) : deal.result ?? "В работе", backButton + `<p><a class="link" href="https://mansband.amocrm.ru/leads/detail/${deal.id}" target="_blank" rel="noreferrer">Открыть в amoCRM</a>${deal.kassaNumber ? ` · <a class="link" href="https://mansband-kassa.ru/#board/all/all/${deal.kassaNumber}" target="_blank" rel="noreferrer">Заявка кассы ${deal.kassaNumber}</a>` : ""}</p>` + props.map(([key, value, hint]) => `<div class="dlgrow"><span>${esc(key)}${hint ? `<br><small class="tiny">${esc(hint)}</small>` : ""}</span><strong>${esc(value)}</strong></div>`).join("") + replyRows(deal, replyCutoff ?? audit.cutoff) + `<h3 class="sectiontitle">История этапов</h3>${history ? `<ol class="timeline">${history}</ol>` : empty(deal.historyComplete ? "Смен этапа нет." : "История этапа неполная.")}` + (tasks ? `<h3>Задачи</h3>${tasks}` : ""), 0, typeof back === "function" ? back : null);
 }
 const openButton = (target, cls, body) => `<button class="${cls}" data-page="${target}">${body}</button>`;
 function spark(values) {
@@ -478,9 +484,24 @@ function crmSelection(extraFilter = "") {
   const period = bounds();
   const rows = cohort(deals, mode, period, { touch: state.touch });
   const narrowed = mode === "sources" && state.source !== "*" ? rows.filter(deal => deal.source === state.source) : rows;
-  const candidates = restrictDeals(narrowed, [], mode, period, { outcomes: state.outcomes });
+  let openRows = [];
+  let openGap = "";
+  // История качества привязана к сделкам, закрытым за период.
+  if (page !== "quality" && mode === "results" && state.outcomes.has("open")) {
+    const at = period.cut - 1;
+    if (period.cut < builtAt && meta.yearCoverage) {
+      const history = historicalQueueAt(deals, at);
+      openRows = history.rows;
+      if (history.uncertain) openGap = "Часть открытых сделок нельзя подтвердить по истории этапов.";
+    } else {
+      openRows = queueAt(deals, at);
+    }
+    if (!meta.queueComplete) openGap = "Список открытых сделок в срезе неполный.";
+    if (state.touch !== "*") openRows = openRows.filter(deal => deal.touch === state.touch);
+  }
+  const candidates = restrictDeals(narrowed, openRows, mode, period, { outcomes: state.outcomes });
   const picked = restrictDeals(candidates, [], mode, period, { outcomes: state.outcomes, reasons: state.reasons, reasonMode: state.reasonMode });
-  const filters = outcomeBar(candidates, mode, period, crmFilters(rows, mode), extraFilter);
+  const filters = outcomeBar(candidates, mode, period, crmFilters(rows, mode), extraFilter) + (openGap ? `<p class="note">${openGap}</p>` : "");
   return { mode, period, picked, filters };
 }
 function metric(name, value, sub, fn, tone = "") { return `<button class="metric" ${reg(fn)}><span>${name}</span><strong class="${tone}">${value}</strong>${sub == null ? "" : `<small>${sub}</small>`}</button>`; }
@@ -504,12 +525,13 @@ function breakdownTableHtml(records, period, byReason = false) {
   }
   if (!buckets.size) return empty(byReason ? "Провалов за период нет." : "По выбранным условиям заявок нет.");
   const ranked = [...buckets].sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0], "ru"));
-  const order = byReason ? SOURCE_ORDER.filter(([key]) => key !== "success") : SOURCE_ORDER;
+  const order = byReason ? SOURCE_ORDER.filter(([key]) => key !== "success") : [...SOURCE_ORDER, ["open", "В работе"]];
   const returnTo = byReason ? null : () => openSourceTableDialog(records, period);
   const basis = (key) => key === "qual" ? "от целевых" : byReason && key === "fail" ? "от всех провалов" : "от всех";
   const headers = order.map(([key, label]) => `<th>${label}${key === "all" ? "" : `<small>${basis(key)}</small>`}</th>`).join("");
   const rows = ranked.map(([name, recordsInRow]) => {
     const group = general(recordsInRow, byReason ? "results" : "sources", period, { ready: true });
+    if (!byReason) group.open = recordsInRow.filter(deal => dealOutcome(deal, "sources", period) === "open");
     if (byReason) {
       const targetIds = new Set(group.target.map(deal => deal.id));
       group.qual = group.qual.filter(deal => targetIds.has(deal.id));
@@ -542,11 +564,12 @@ function generalReport() {
   const { period, mode, picked, filters } = crmSelection();
   if (!state.outcomes.size) return filters + empty("Отметьте хотя бы один исход.");
   const groups = general(picked, mode, period, { ready: true });
-  const order = SOURCE_ORDER;
-  const den = { target: groups.all.length, qual: groups.target.length, success: groups.all.length, fail: groups.all.length };
-  const suffix = { target: "от всех", qual: "от целевых", success: "от всех", fail: "от всех" };
+  groups.open = picked.filter(deal => dealOutcome(deal, mode, period) === "open");
+  const order = [...SOURCE_ORDER, ["open", "В работе"]];
+  const den = { target: groups.all.length, qual: groups.target.length, success: groups.all.length, fail: groups.all.length, open: groups.all.length };
+  const suffix = { target: "от всех", qual: "от целевых", success: "от всех", fail: "от всех", open: "от всех · на " + stamp(period.cut === builtAt ? builtAt : period.cut - 1) + " МСК" };
   let html = filters;
-  const allCaption = state.mode === "created" ? "создано за период" : "завершено за период";
+  const allCaption = mode === "sources" ? "создано за период" : groups.open.length ? (groups.open.length === picked.length ? "в работе на конец периода" : "закрытые и в работе") : "закрыто за период";
   html += `<div class="metrics">${order.map(([key, label], index) => metric(label, fmt(groups[key].length), key === "all" ? allCaption : percent(groups[key].length, den[key]) + " " + suffix[key], () => list(label, groups[key], ""), index === 3 ? "accent" : index === 4 ? "bad" : "")).join("")}</div>`;
   if (state.mode === "created") {
     const outside = qualOutsideTarget(groups, "sources", period);
@@ -557,7 +580,6 @@ function generalReport() {
     if (tails.length) html += `<p class="note">${tails.join(", ")}</p>`;
   } else {
     html += collapsiblePanel("loss-reasons", "Причины провалов", breakdownTableHtml(groups.fail, period, true), "loss-reasons");
-    if (groups.success.length + groups.fail.length !== groups.all.length) html += `<p class="hintline">Сумма успехов и провалов расходится с числом закрытых сделок.</p>`;
   }
   return html;
 }

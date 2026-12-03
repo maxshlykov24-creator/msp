@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { runInNewContext } from "node:vm";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -95,4 +96,27 @@ assert.equal(review.html.includes("Снимите галочку"), false);
 const live = renderCrmAnalytics({ ...snapshot, meta: { ...snapshot.meta, accepted: true } }, files);
 assert.equal(live.mode, "live");
 assert.equal(live.html.includes("Демоданные"), false);
+
+// Exercise the rendered report's checkbox handler, including its pool of open deals.
+const openDeal = { ...snapshot.deals[0], id: 43, closed: null, result: null, stage: "В работе",
+  history: [{ stage: "В работе", at: snapshot.deals[0].created, pipelineId: 9601214 }] };
+const checkboxReport = renderCrmAnalytics({ ...snapshot, deals: [...snapshot.deals, openDeal] }, files);
+const app = { querySelectorAll: () => [], innerHTML: "" };
+const controls = { "#app": app, "#drawer": { addEventListener() {} }, "#close": {} };
+const listeners = new Map();
+runInNewContext(checkboxReport.html.match(/<script>([\s\S]*?)<\/script>/)[1], {
+  window: { addEventListener() {} }, location: { hash: "#general" }, addEventListener() {}, setInterval() {},
+  document: {
+    body: { classList: { toggle() {} } },
+    querySelector: selector => controls[selector] ?? null,
+    addEventListener: (name, handler) => listeners.set(name, handler),
+  },
+});
+const total = () => Number(app.innerHTML.match(/<span>Все заявки<\/span><strong[^>]*>(\d+)<\/strong>/)[1]);
+assert.equal(total(), 2);
+for (const [checked, expected] of [[false, 1], [true, 2]]) {
+  listeners.get("change")({ target: { matches: () => false, dataset: { outcome: "open" }, checked } });
+  assert.equal(total(), expected);
+}
+
 console.log("check-crm-analytics-screen: ok");
