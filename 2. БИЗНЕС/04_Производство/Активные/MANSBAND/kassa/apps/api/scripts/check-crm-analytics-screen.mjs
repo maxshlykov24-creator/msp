@@ -54,7 +54,7 @@ const snapshot = {
 const review = renderCrmAnalytics(snapshot, files);
 assert.equal(review.mode, "review");
 assert.equal(review.html.includes("function buildDeals"), false);
-assert.equal(review.html.includes("нет источника"), true);
+assert.equal(review.html.includes("Нет данных об ответах."), true);
 assert.equal(review.html.includes("только в кассе"), true);
 assert.equal(review.html.includes("Демоданные"), false);
 assert.equal(review.html.includes("<script>"), true);
@@ -65,6 +65,8 @@ assert.equal(review.html.includes("queueArchiveFrom"), true);
 assert.equal(review.html.includes("stageAt"), true);
 assert.equal(review.html.includes("Пояснения"), false);
 assert.equal(review.html.includes("Пропущенные звонки и перезвоны"), true);
+assert.equal(review.html.includes("Полнота по линиям АТС"), false);
+assert.equal(review.html.includes("В журнале есть звонки с неполным статусом или ID"), false);
 assert.equal(review.html.includes("Обработка по сроку"), true);
 assert.equal(review.html.includes("Сейчас просрочено"), true);
 assert.equal(review.html.includes("Открытые обязательства по последнему срезу дня"), false);

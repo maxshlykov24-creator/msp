@@ -487,7 +487,7 @@ function barRow(label, count, total, fn, sub = "", stage = null) {
   const title = stage ? `${stageBadge(stage)}<span class="task-title">${esc(label)}</span>` : esc(label);
   return `<button class="stage bar-row${stage ? " taskname" : ""}" ${reg(fn)}><span>${title}${sub ? `<small>${esc(sub)}</small>` : ""}</span><span class="track"><i style="width:${total ? 100 * count / total : 0}%"></i></span><span class="alignr"><b>${count}</b><small>${percent(count, total)}</small></span></button>`;
 }
-function missingSource(title, reason) { show(title, "Нет источника", `<p class="note">${esc(reason)}</p>`); }
+function missingSource(title, reason) { show(title, "", `<p class="note">${esc(reason)}</p>`); }
 const SOURCE_ORDER = [["all", "Все заявки"], ["target", "Целевые"], ["qual", "Квалы"], ["success", "Успех"], ["fail", "Провал"]];
 function breakdownTableHtml(records, period, byReason = false) {
   const buckets = new Map();
@@ -607,11 +607,13 @@ setInterval(() => {
   if (["quality", "queue"].includes(page) && !document.hidden) requestSla();
 }, 60000);
 function callHistory(period) {
+  const title = "Пропущенные звонки и перезвоны";
   const snapshot = meta.calls;
-  if (!snapshot) return panel("Пропущенные звонки и перезвоны", "", '<p class="note">Журнал Телфин ещё не загружен.</p>');
+  if (!snapshot) return panel(title, "", '<p class="note">Нет данных о звонках.</p>');
   const callPeriod = { ...period, cut: Math.min(period.to, snapshot.through + 1) };
-  if (callPeriod.cut <= Math.max(period.from, snapshot.from)) {
-    return panel("Пропущенные звонки и перезвоны", "", `<p class="note">Доступны записи amoCRM с ${stamp(snapshot.from)} по ${stamp(snapshot.through)} МСК.</p>`);
+  const availableFrom = Math.max(period.from, snapshot.from);
+  if (callPeriod.cut <= availableFrom) {
+    return panel(title, "", `<p class="note">Звонки доступны с ${stamp(snapshot.from)} по ${stamp(snapshot.through)} МСК.</p>`);
   }
   const stats = callbackMetrics(snapshot, callPeriod, state.manager, callbackFinal);
   const toggle = `<div class="seg">${[[false, "На конец периода"], [true, "Обработка по сроку"]].map(([value,label]) =>
@@ -628,11 +630,11 @@ function callHistory(period) {
   }).join("") || empty("За выбранный период звонков нет."));
   const cards = [["Пропущено", "missed", false], ["Перезвонили в срок", "attempted", true], ["Дозвонились в срок", "reached", true],
     ["Ещё в сроке", "pending", false], ["Срок истёк без попытки", "expired", false], ["На проверку", "unassigned", false]];
-  const notice = `Срез amoCRM на ${stamp(stats.cutoff)} МСК. Полнота по линиям АТС ${snapshot.scope === "verified" ? "подтверждена" : "требует сверки"}.` +
-    (period.from < snapshot.from ? " Доступные записи начинаются с " + stamp(snapshot.from) + " МСК." : "") +
-    (snapshot.unknownStatus || snapshot.missingId ? " В журнале есть звонки с неполным статусом или ID." : "") +
-    (Date.now() - snapshot.through > 26 * 3600000 ? " Обновление задержано." : "");
-  return panel("Пропущенные звонки и перезвоны", "", `<p class="note">${notice}</p>${toggle}<div class="metrics">${cards.map(([name,key,ratio]) =>
+  const coverage = availableFrom > period.from || callPeriod.cut < period.cut
+    ? `Данные с ${stamp(availableFrom)} по ${stamp(callPeriod.cut - 1)} МСК.` : "";
+  const stale = Date.now() - snapshot.through > 26 * 3600000;
+  const notice = [coverage, stale ? "Обновление задержано." : ""].filter(Boolean).join(" ");
+  return panel(title, "", `${notice ? `<p class="note">${notice}</p>` : ""}${toggle}<div class="metrics">${cards.map(([name,key,ratio]) =>
     metric(name,fmt(stats[key].length),ratio ? percent(stats[key].length,stats.missed.length) + " от пропущенных" : null, () => showCalls(name, stats[key]))).join("")}</div>`);
 }
 
@@ -674,12 +676,13 @@ function slaPanel() {
   return renderPanel(`<p class="note">${info}</p><div class="metrics sla-current">${controls}</div>`);
 }
 function qualityReport() {
+  const responseTitle = "Ответы в Wazzup";
   const consultantControl = selectFilter("manager", "Консультант", qualityOptions);
   if (!ready()) return `<div class="filterbar">${consultantControl}</div>` + slaPanel() + callHistory(bounds()) + uncovered();
   const { period, picked, filters } = crmSelection(consultantControl);
   const sections = filters + slaPanel() + callHistory(period);
   if (!state.outcomes.size) return sections;
-  if (!meta.qualityAuthors) return sections + empty("Сведения об авторах ответов ещё не загружены.");
+  if (!meta.qualityAuthors) return sections + panel(responseTitle, "", '<p class="note">Нет данных об авторах ответов.</p>');
   const manager = qualityScope(period.from);
   const group = picked.map(deal => ({
     ...deal,
@@ -689,13 +692,15 @@ function qualityReport() {
   const audit = replyAudit(group, tz, manager);
   const missingChats = group.filter(deal => !Array.isArray(deal.messages)).length;
   const chatReady = meta.chat === "wazzup" && !missingChats;
-  const chatGap = missingChats ? `Нет журнала Wazzup у сделок: ${fmt(missingChats)}` : QUALITY_SOURCES.response.reason;
+  const chatGap = missingChats
+    ? `Нет данных по ${fmt(missingChats)} ${plural(missingChats, "сделке", "сделкам", "сделкам")}.`
+    : "Нет данных об ответах.";
   const cards = [
-    metric("Ответы клиентам", chatReady ? fmt(replies.count) : "—", chatReady ? dealCount(replies.deals) : chatGap, () => chatReady ? openReplyList("Ответы клиентам", audit) : missingSource("Ответы клиентам", chatGap)),
-    metric("Среднее время ответа", chatReady ? (replies.mean == null ? "—" : fmt(replies.mean) + " мин") : "нет источника", chatReady ? (replies.count ? fmt(replies.count) + " " + plural(replies.count, "ответ", "ответа", "ответов") + " · 10–23 МСК" : "нет ответов") : chatGap, () => chatReady ? openReplyList("Ответы Wazzup", audit) : missingSource("Среднее время ответа", chatGap)),
-    metric("Долгие ответы", chatReady ? fmt(audit.slow.length) : "—", chatReady ? (audit.slow.length ? `от ${fmt(Math.ceil(audit.cutoff))} мин или без ответа` : "все ответы короче порога") : chatGap, () => chatReady ? openReplyList("Долгие ответы", audit, true) : missingSource("Долгие ответы", chatGap), audit.slow.length ? "bad" : ""),
+    metric("Ответы клиентам", chatReady ? fmt(replies.count) : "—", chatReady ? dealCount(replies.deals) : null, () => chatReady ? openReplyList("Ответы клиентам", audit) : missingSource("Ответы клиентам", chatGap)),
+    metric("Среднее время ответа", chatReady && replies.mean != null ? fmt(replies.mean) + " мин" : "—", chatReady && replies.count ? "10–23 МСК" : null, () => chatReady ? openReplyList("Ответы Wazzup", audit) : missingSource("Среднее время ответа", chatGap)),
+    metric("Долгие ответы", chatReady ? fmt(audit.slow.length) : "—", chatReady && audit.slow.length ? `от ${fmt(Math.ceil(audit.cutoff))} мин или без ответа` : null, () => chatReady ? openReplyList("Долгие ответы", audit, true) : missingSource("Долгие ответы", chatGap), audit.slow.length ? "bad" : ""),
   ];
-  return sections + panel("Ответы в Wazzup", "", `<div class="metrics">${cards.join("")}</div>${chatReady && replies.pending ? `<p class="note">Серий без ответа ${fmt(replies.pending)}</p>` : ""}`);
+  return sections + panel(responseTitle, "", `${chatReady ? "" : `<p class="note">${chatGap}</p>`}<div class="metrics">${cards.join("")}</div>${chatReady && replies.pending ? `<p class="note">Серий без ответа ${fmt(replies.pending)}</p>` : ""}`);
 }
 function dealCount(rows) {
   const n = new Set(rows.map(deal => deal.id)).size;
