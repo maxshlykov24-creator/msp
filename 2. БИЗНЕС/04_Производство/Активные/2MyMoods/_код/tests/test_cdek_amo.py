@@ -99,6 +99,23 @@ class TestCdekAmo(unittest.TestCase):
         self.lead()['status_id'] = m.LOST
         m.enqueue([100]); self.batch(False)
         self.assertEqual(self.lead()['status_id'], m.LOST)
+
+    def test_removed_waybill_field_in_old_state_is_never_written_or_cleared(self):
+        old = 929209
+        self.batch()
+        self.assertNotIn(old, m.FIELD_TYPES)
+        self.assertNotIn(old, [f['field_id'] for f in self.api.writes[0]['custom_fields_values']])
+        state = m.get(100)
+        state['owned'][str(old)] = TRACK
+        state['pending'] = {str(old): TRACK}
+        m.put(100, state)
+        m.enqueue([100])
+        self.assertEqual(self.batch(False)['actions'], {'unchanged': 1})
+        self.lead()['custom_fields_values'] = [f for f in self.lead()['custom_fields_values'] if f['field_id'] != m.TRACK]
+        self.lead()['custom_fields_values'].append({'field_id': old, 'values':[{'value': TRACK}]})
+        m.enqueue([100])
+        self.batch(False)
+        self.assertNotIn(old, [f['field_id'] for f in self.api.writes[-1]['custom_fields_values']])
     def test_refusal_pickup_locker_bad_evidence(self):
         for code, counts, won in [('NOT_DELIVERED', [0], False), ('POSTOMAT_SEIZED', None, False),
                                    ('POSTOMAT_POSTED', None, False), ('DELIVERED',[0],False),

@@ -21,9 +21,9 @@ from pathlib import Path
 from cdek_sync import SyncError, carrier_result
 
 ACCOUNT, SALES, WON, LOST = 32717618, 11318374, 142, 143
-TRACK, WAYBILL, INVOICE, BARCODE, STATUS, POINT, DATE = 928963, 929209, 929211, 929213, 929215, 929217, 929219
-OUTPUT = (WAYBILL, INVOICE, BARCODE, STATUS, POINT, DATE)
-FIELD_TYPES = {TRACK: ('Трек-номер', 'text'), WAYBILL: ('Накладная СДЭК', 'text'),
+TRACK, INVOICE, BARCODE, STATUS, POINT, DATE = 928963, 929211, 929213, 929215, 929217, 929219
+OUTPUT = (INVOICE, BARCODE, STATUS, POINT, DATE)
+FIELD_TYPES = {TRACK: ('Трек-номер', 'text'),
                INVOICE: ('Ссылка на накладную СДЭК', 'url'), BARCODE: ('Ссылка на штрихкод СДЭК', 'url'),
                STATUS: ('Статус накладной СДЭК', 'text'), POINT: ('Выбранный ПВЗ СДЭК', 'streetaddress'),
                DATE: ('Дата доставки', 'date')}
@@ -269,7 +269,7 @@ def desired(carrier, lid, number):
     status, day, handed = delivery(entity)
     prefix = f"{BASE}{PREFIX}/doc/{lid}/{entity['uuid']}/"
     point = carrier.pickup(entity.get('delivery_point'))
-    return entity['uuid'], handed, {WAYBILL: number, INVOICE: prefix + 'invoice', BARCODE: prefix + 'barcode',
+    return entity['uuid'], handed, {INVOICE: prefix + 'invoice', BARCODE: prefix + 'barcode',
                                     STATUS: status, POINT: point, DATE: day}
 
 
@@ -306,6 +306,10 @@ def write_changes(api, lead, changes, won):
         raise SyncError('amo_write_unconfirmed_' + str(code))
 
 
+def managed_values(saved):
+    return {int(k): v for k, v in saved.items() if int(k) in OUTPUT}
+
+
 def sync_one(api, carrier, lead, duplicates, apply):
     lid = lead['id']
     state = get(lid, {})
@@ -315,11 +319,11 @@ def sync_one(api, carrier, lead, duplicates, apply):
         return 'skipped'
     vals = fields(lead)
     number = vals.get(TRACK, '')
-    owned = {int(k): v for k, v in state.get('owned', {}).items()}
+    owned = managed_values(state.get('owned', {}))
     # A PATCH might have committed just before process termination.
-    for k, v in state.get('pending', {}).items():
-        if normalized(int(k), vals.get(int(k))) == v:
-            owned[int(k)] = v
+    for k, v in managed_values(state.get('pending', {})).items():
+        if normalized(k, vals.get(k)) == v:
+            owned[k] = v
     if state.get('number', number) != number:
         clear = {k: '' for k, v in owned.items() if v and normalized(k, vals.get(k)) == v}
         if apply:
@@ -346,7 +350,7 @@ def sync_one(api, carrier, lead, duplicates, apply):
             continue
         if fid in owned and current != owned[fid]:
             raise SyncError('external_field_conflict')
-        if fid not in owned and current and fid in (WAYBILL, INVOICE, BARCODE):
+        if fid not in owned and current and fid in (INVOICE, BARCODE):
             raise SyncError('existing_waybill_conflict')
         changes[fid] = val
     # Allow a historical shipment to be held without suppressing a later replacement.
@@ -391,13 +395,13 @@ def batch(api, carrier, stages, hourly, apply):
     if not hourly:
         for lid, lead in candidates.items():
             saved = watched.get(lid, {})
-            if (saved.get('uuid') and not saved.get('pending') and not saved.get('error')
+            if (saved.get('uuid') and not managed_values(saved.get('pending', {})) and not saved.get('error')
                     and source(lead) == saved.get('number') and lead.get('status_id') == saved.get('stage')):
                 try:
                     vals = fields(lead)
                 except SyncError:
                     continue
-                if all(normalized(int(k), vals.get(int(k))) == v for k, v in saved.get('owned', {}).items()):
+                if all(normalized(k, vals.get(k)) == v for k, v in managed_values(saved.get('owned', {})).items()):
                     settled.add(lid)
     needs_index = hourly or any(lid not in settled and active(l) and source(l) for lid, l in candidates.items())
     indexed = open_shipments(api, stages) if needs_index else {}
