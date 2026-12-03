@@ -100,6 +100,19 @@ function show(title, note, html, scroll = 0, back = null) {
   if (!drawer.open) { drawer.showModal(); document.body.style.overflow = "hidden"; }
   drawer.querySelector(".sheet").scrollTop = scroll;
 }
+function showReadingGuide() {
+  show("Как читать статистику", "", `<div class="stack">
+    <p><strong>Результаты.</strong> Сделки, закрытые за период. «В работе» добавляет сделки, открытые на конец периода.</p>
+    <p><strong>Источники.</strong> Заявки, созданные за период. Исход смотрим на конец этого периода.</p>
+    <p><strong>Целевые.</strong> Заявки с датой взятия в работу. Чтобы убрать из отчета «Ателье», «Спам», «Сара», «Сдвоенная заявка» и «Не целевой», отметь их в фильтре «Причина провала» и выбери «Исключить».</p>
+    <p><strong>КВАЛы.</strong> Заявки с датой квалификации, кроме провалов со «Спамом». Дата ставится на этапах «Встреча назначена», «Передан на сборку» и «Сертификат оплачен». Успех входит и в целевые, и в КВАЛы. Процент КВАЛов считаем от целевых.</p>
+    <p><strong>Без касания.</strong> Покупка в магазине, которую касса сразу записала в «Успех», без переписки, звонков и других зафиксированных контактов с клиентом до покупки.</p>
+    <p><strong>Качество.</strong> Время ответа в Wazzup считаем с первого входящего, с 10:00 до 23:00 МСК. Ответ учитываем по автору, просрочку задачи по исполнителю, просрочку этапа по ответственному за сделку.</p>
+    <p><strong>Эффективность.</strong> Из заявок, которые побывали на этапе, считаем долю дошедших до цели. Каждую заявку считаем на этапе один раз.</p>
+    <p><strong>Очередь.</strong> Заявки, оставшиеся открытыми на конец дня.</p>
+    <p><strong>Рассылки.</strong> «Ответили» считаем по получателям, которые написали после отправки. «Успех в продажах» берем из amoCRM. Покупку подтверждаем по документам оплаты.</p>
+  </div>`);
+}
 const empty = (text) => `<div class="empty"><strong>Нет записей</strong>${text}</div>`;
 const coveragePeriod = meta.range ?? meta.week;
 const presetBounds = (kind, date) => periodBounds(kind, date, builtAt, tz, meta.weekStartsOn);
@@ -1074,7 +1087,10 @@ function render() {
   const content = { home, quality: qualityReport, general: generalReport, effect: () => funnelReport(false), log: () => funnelReport(true), queue: queueReport, review }[page];
   app.innerHTML = crumbs + `<header class="intro"><h1>${titles[page]}</h1></header>` +
     (inCrm ? `<nav class="subnav" aria-label="Отчёты CRM">${[["general", "Общая статистика"], ["quality", "Качество"], ["effect", "Эффективность"]].map(([key, label]) => `<button data-page="${key}" ${page === key ? 'aria-current="page"' : ""}>${label}</button>`).join("")}</nav>` : "") +
-    (report ? toolbar() : "") + content() + `<footer class="footer"><button type="button" class="link" data-page="review">${meta.accepted ? "Границы среза" : "Сверка не закрыта"}</button> <span>${stamp(builtAt)} МСК</span></footer>`;
+    (report ? toolbar() : "") + content() + `<footer class="footer"><div class="flex">
+      <button type="button" class="link" ${reg(showReadingGuide)}>Как читать</button>
+      <button type="button" class="link" data-page="review">${meta.accepted ? "Границы среза" : "Сверка не закрыта"}</button>
+    </div><span>${stamp(builtAt)} МСК</span></footer>`;
   if (page === "queue") {
     const chart = app.querySelector(".qd-scroll");
     const selected = chart?.querySelector('.qd-bar[tabindex="0"]');
