@@ -570,7 +570,7 @@ function generalReport() {
   groups.open = picked.filter(deal => dealOutcome(deal, mode, period) === "open");
   const order = [...SOURCE_ORDER, ["open", "В работе"]];
   const den = { target: groups.all.length, qual: groups.target.length, success: groups.all.length, fail: groups.all.length, open: groups.all.length };
-  const suffix = { target: "от всех", qual: "от целевых", success: "от всех", fail: "от всех", open: "от всех · на " + stamp(period.cut === builtAt ? builtAt : period.cut - 1) + " МСК" };
+  const suffix = { target: "от всех", qual: "от целевых", success: "от всех", fail: "от всех", open: "от всех" };
   let html = filters;
   const allCaption = mode === "sources" ? "создано за период" : groups.open.length ? (groups.open.length === picked.length ? "в работе на конец периода" : "закрытые и в работе") : "закрыто за период";
   html += `<div class="metrics">${order.map(([key, label], index) => metric(label, fmt(groups[key].length), key === "all" ? allCaption : percent(groups[key].length, den[key]) + " " + suffix[key], () => list(label, groups[key], ""), index === 3 ? "accent" : index === 4 ? "bad" : "")).join("")}</div>`;
