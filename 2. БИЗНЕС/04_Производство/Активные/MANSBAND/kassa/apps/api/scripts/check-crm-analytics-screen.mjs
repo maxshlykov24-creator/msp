@@ -76,7 +76,7 @@ assert.equal(review.html.includes("Карточки на уточнение"), f
 assert.equal(review.html.includes("Сейчас просрочено"), true);
 assert.equal(review.html.includes("Просроченные задачи"), true);
 assert.equal(review.html.includes("Просроченные этапы"), true);
-for (const label of ["overdue-tasks", "overdue-stages", "Канал продажи", "Источник обращения", "Ответы в мессенджерах"]) assert.ok(review.html.includes(label), label);
+for (const label of ["overdue-tasks", "overdue-stages", '["Тип клиента",', '["Источник", deal.source]', "Ответы в мессенджерах"]) assert.ok(review.html.includes(label), label);
 assert.ok(!review.html.includes("Ответы в Wazzup"));
 assert.equal(review.html.includes("Открытые обязательства по последнему срезу дня"), false);
 assert.equal(review.html.includes("Просрочки, возникшие за период"), false);

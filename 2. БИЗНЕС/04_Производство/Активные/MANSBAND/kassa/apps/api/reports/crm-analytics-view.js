@@ -12,7 +12,7 @@ const pad = (value) => String(value).padStart(2, "0");
 const dayKey = (ms) => { const zone = zonedParts(ms, tz); return `${zone.y}-${pad(zone.m)}-${pad(zone.d)}`; };
 const dateFmt = (ms, month = "short") => new Intl.DateTimeFormat("ru-RU", { timeZone: tz, day: "numeric", month, year: "numeric" }).format(ms).replace(" г.", "");
 const stamp = (ms) => `${dateFmt(ms)} · ${new Intl.DateTimeFormat("ru-RU", { timeZone: tz, hour: "2-digit", minute: "2-digit" }).format(ms)}`;
-const CHANNEL = { off: "Офлайн", on: "Онлайн", unknown: "Канал не определён" };
+const CHANNEL = { off: "Офлайн", on: "Онлайн", unknown: "Тип клиента не определён" };
 const touchText = { yes: "С касанием", no: "Без касания", unknown: "Касание не определено" };
 const titles = { home: "Статистика", quality: "Качество работы", general: "Общая статистика", effect: "Эффективность", log: "Логистика", queue: "Сейчас в работе" };
 const icons = { crm: '<path d="M4 19V5m0 14h16M8 15v-4m5 4V7m5 8v-6"/>', log: '<path d="M3 6h11v10H3zM14 10h4l3 4v2h-7z"/><circle cx="7" cy="18" r="2"/><circle cx="18" cy="18" r="2"/>', queue: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 4v16m4-11h5m-5 4h3"/>', right: '<path d="m9 5 7 7-7 7"/>', left: '<path d="m15 5-7 7 7 7"/>', goods: '<path d="m3 8 9-5 9 5v9l-9 5-9-5zM3 8l9 5 9-5m-9 5v9"/>', users: '<circle cx="10" cy="8" r="3"/><path d="M3 20v-2a7 7 0 0 1 14 0v2m-1-15a3 3 0 0 1 0 6m3 3c1 .8 2 2.5 2 5"/>', quality: '<path d="m3 12 4 0 3-7 4 14 3-7h4"/>', general: '<path d="M3 5h18l-7 8v5l-4 2v-7z"/>', effect: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="4"/><path d="m12 12 8-8"/>' };
@@ -107,7 +107,7 @@ function showReadingGuide() {
   document.getElementById("reading-guide")?.focus({ preventScroll: true });
   show("Как читать статистику", "", `<div class="stack">
     <p><strong>Результаты.</strong> Сделки, закрытые за период. «В работе» добавляет сделки, открытые на конец периода.</p>
-    <p><strong>Канал продажи</strong> показывает, как продаём: онлайн или офлайн. В amoCRM его определяют воронка и поле «Тип клиента». <strong>Источник обращения</strong> показывает, откуда пришёл клиент. Его берём из поля «Источник».</p>
+    <p><strong>Тип клиента.</strong> Онлайн или офлайн по воронке и полю «Тип клиента» в amoCRM. <strong>Источник.</strong> Откуда пришёл клиент, по полю «Источник» в amoCRM.</p>
     <p><strong>Источники.</strong> Заявки, созданные за период. Исход смотрим на конец этого периода.</p>
     <p><strong>Целевые.</strong> Заявки с датой взятия в работу. Чтобы убрать из отчета «Ателье», «Спам», «Сара», «Сдвоенная заявка» и «Не целевой», отметь их в фильтре «Причина провала» и выбери «Исключить».</p>
     <p><strong>КВАЛы.</strong> Заявки с датой квалификации, кроме провалов со «Спамом». Дата ставится на этапах «Встреча назначена», «Передан на сборку» и «Сертификат оплачен». Успех входит и в целевые, и в КВАЛы. Процент КВАЛов считаем от целевых.</p>
@@ -194,7 +194,14 @@ function detail(deal, back, replyCutoff) {
   const flags = general([deal], mode, bounds(), { ready: true });
   const target = flags.target.length > 0;
   const qual = flags.qual.length > 0;
-  const props = [["Создана", stamp(deal.created)], ["Канал продажи", deal.laneConflict ? "Тип клиента расходится с воронкой" : CHANNEL[deal.lane] ?? CHANNEL.unknown, "Онлайн или офлайн"], ["Источник обращения", deal.source, "Откуда пришёл клиент"], ["Касание", touchText[deal.touch] ?? touchText.unknown], ["Ответственный", deal.owner], ["Целевая · квал", `${target ? "Да" : "Нет"} · ${qual ? "Да" : "Нет"}`]];
+  const props = [
+    ["Создана", stamp(deal.created)],
+    ["Тип клиента", deal.laneConflict ? "Тип клиента расходится с воронкой" : CHANNEL[deal.lane] ?? CHANNEL.unknown],
+    ["Источник", deal.source],
+    ["Касание", touchText[deal.touch] ?? touchText.unknown],
+    ["Ответственный", deal.owner],
+    ["Целевая · квал", `${target ? "Да" : "Нет"} · ${qual ? "Да" : "Нет"}`],
+  ];
   if (deal.closed) props.push([deal.closed >= bounds().cut && (page === "general" || page === "effect") ? "Завершена после периода" : "Завершена", stamp(deal.closed)]);
   if (deal.result === "Провал") props.push(["Причина провала", deal.reason]);
   if (deal.kassaNumber) props.push(["Заявка кассы", String(deal.kassaNumber)]);
