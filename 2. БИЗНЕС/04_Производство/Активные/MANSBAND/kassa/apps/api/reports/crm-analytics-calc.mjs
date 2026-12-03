@@ -398,7 +398,7 @@ export function normalizeLead(lead, users, extras = {}) {
           if (!item || !Number.isFinite(Number(item.at))) return [];
           if (item.dir !== "in" && item.dir !== "out" && item.dir !== "dismiss") return [];
           const message = { at: Number(item.at), dir: item.dir };
-          if (item.dir === "out") message.authorId = Number(item.authorId) || 0;
+          if (item.dir !== "in") message.authorId = Number(item.authorId) || 0;
           const talk = Number(item.talk);
           if (Number.isFinite(talk) && talk > 0) message.talk = talk;
           if (item.dir === "dismiss") message.reason = item.reason === "closed" ? "closed" : "no_reply";
@@ -639,10 +639,11 @@ export function digestOverdue(deals, nowMs) {
   return { tasks, stages, missingDates, unavailableTasks };
 }
 
-export function funnel(rows, stages) {
+export function funnel(rows, stages, before = Infinity, lane = null) {
   const goal = stages.at(-1) ?? "";
   const known = new Set(stages);
-  const inChain = (event) => isReportStage(event) && known.has(event.stage);
+  const inChain = (event) => event.at < before && isReportStage(event) && known.has(event.stage) &&
+    (lane == null || event.pipelineId !== (lane === "off" ? ONLINE : OFFLINE));
   const analysis = stages.map((stage) => {
     const visited = rows.filter((deal) => deal.historyComplete && deal.history.some((event) => inChain(event) && event.stage === stage));
     const hit = visited.filter((deal) => {
@@ -657,15 +658,17 @@ export function funnel(rows, stages) {
 }
 
 // Интервал этапа кончается при следующем переходе, в том числе в другую воронку.
-export function logisticsFunnel(deals, lane, stages, period) {
+export function logisticsFunnel(deals, lane, stages, period, selection = "presence") {
   const goal = LOGISTICS[lane].at(-1);
   const start = LOGISTICS[lane][0];
   const analysis = stages.map(stage => ({ stage, visited: [], hit: [], missed: [] }));
   const known = new Set(stages);
+  const closedOnly = selection === "closed";
   const unassigned = [];
   const samples = [];
   for (const deal of deals) {
     if (deal.test || deal.created >= period.cut || (deal.closed != null && deal.closed < period.from)) continue;
+    if (closedOnly && (!REPORT_PIPELINES.includes(deal.pipelineId) || deal.closed == null || deal.closed >= period.cut)) continue;
     const visited = new Set();
     const reached = new Set();
     let unknownChannel = false;
@@ -681,7 +684,7 @@ export function logisticsFunnel(deals, lane, stages, period) {
       const eventLane = pipeline === SALES ? (shipping ? "on" : deal.lane) : (pipeline === ONLINE ? "on" : "off");
       const entered = event.at >= period.from;
       const leftAt = deal.history[index + 1]?.at ?? deal.closed ?? period.cut;
-      const present = entered || (deal.historyComplete && leftAt > period.from);
+      const present = closedOnly ? deal.historyComplete : entered || (deal.historyComplete && leftAt > period.from);
       if (eventLane === "unknown" && present) unknownChannel = true;
       if (eventLane !== lane) continue;
       if (deal.historyComplete && event.stage === start && startedAt == null) startedAt = event.at;
@@ -689,7 +692,7 @@ export function logisticsFunnel(deals, lane, stages, period) {
       visited.add(event.stage);
       if (event.stage === goal) {
         for (const stage of visited) reached.add(stage);
-        if (entered && startedAt != null && hours == null) hours = (event.at - startedAt) / 3600000;
+        if ((closedOnly || entered) && startedAt != null && hours == null) hours = (event.at - startedAt) / 3600000;
       }
     }
     for (const row of analysis) {
@@ -862,7 +865,9 @@ export function wazzupReplies(messages, timeZone = "Europe/Moscow", manager = nu
       } else if (open != null) {
         const close = message.dir === "out" ? "reply" : (message.reason === "closed" ? "closed" : "no_reply");
         // Close the incoming series even when someone else answered it.
-        if (!manager || (close === "reply" && matchesManager(manager, authors.get(message.at)) && message.at >= manager.from)) {
+        if (!manager || (message.at >= manager.from && (close === "reply"
+          ? matchesManager(manager, authors.get(message.at))
+          : manager.includeDismissals || matchesManager(manager, message.authorId)))) {
           series.push({ from: open, to: message.at, minutes: workingMinutes(open, message.at, timeZone), close });
         }
         open = null;
@@ -935,6 +940,22 @@ export function medianHours(rows, stages) {
     if (from && to) samples.push({ id: deal.id, hours: (to.at - from.at) / 3600000 });
   }
   return medianSampleHours(samples);
+}
+
+export function callbackMetrics(snapshot, period, owner, final = false) {
+  const cutoff = Math.min(snapshot.through, final ? Infinity : period.cut - 1);
+  const rows = snapshot.rows.filter(row => row.at >= period.from && row.at < period.cut &&
+    (owner === "all" || row.owner === owner));
+  const timely = (row, event) => event != null && event.at <= cutoff && event.at <= row.due;
+  return {
+    missed: rows,
+    attempted: rows.filter(row => timely(row, row.attempt)),
+    reached: rows.filter(row => timely(row, row.reached)),
+    pending: rows.filter(row => !timely(row, row.attempt) && row.due >= cutoff),
+    expired: rows.filter(row => !timely(row, row.attempt) && row.due < cutoff),
+    unassigned: rows.filter(row => !row.owner || row.ambiguous),
+    cutoff,
+  };
 }
 
 function medianSampleHours(samples) {

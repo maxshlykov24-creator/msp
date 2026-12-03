@@ -9,6 +9,7 @@ import {
   overdueStages, overdueTasks, periodBounds, reopenGate,
 } from "../reports/crm-analytics-calc.mjs";
 import { collectTouch } from "./crm-analytics-touch.mjs";
+import { collectCalls } from "./crm-analytics-calls.mjs";
 
 function findEnv(start) {
   let current = start;
@@ -153,6 +154,20 @@ function writePrivate(file, value) {
   fs.writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
   fs.renameSync(tmp, file);
   fs.chmodSync(file, 0o600);
+}
+
+async function updateCalls() {
+  const through = Date.now();
+  const from = Date.UTC(new Date(through + 10800000).getUTCFullYear(), 0, 1, -3);
+  const calls = await collectCalls({pages, from, through, testLeadIds});
+  writePrivate(path.join(dir, "crm-analytics-calls.json"), calls);
+  console.log(JSON.stringify({calls: { from, through, missed: calls.rows.length, inbound: calls.inbound,
+    outgoing: calls.outgoing, unknownStatus: calls.unknownStatus, missingId: calls.missingId }}));
+}
+
+if (process.argv.includes("--calls-only")) {
+  await updateCalls();
+  process.exit(0);
 }
 
 if (process.argv.includes("--touch-only")) {
@@ -381,7 +396,7 @@ function talkMarks(rows) {
     const at = Number(event.created_at) * 1000;
     if (!Number.isFinite(talk) || talk <= 0 || !Number.isFinite(at)) continue;
     const list = byTalk.get(talk) ?? [];
-    list.push({ at, reason: event.type === "talk_closed" ? "closed" : "no_reply" });
+    list.push({ at, authorId: Number(event.created_by) || 0, reason: event.type === "talk_closed" ? "closed" : "no_reply" });
     byTalk.set(talk, list);
   }
   return byTalk;
@@ -405,7 +420,7 @@ function wazzupMessages(rows, byTalk = new Map()) {
     messages.push(item);
   }
   for (const talk of talks) {
-    for (const mark of byTalk.get(talk) ?? []) messages.push({ at: mark.at, dir: "dismiss", talk, reason: mark.reason });
+    for (const mark of byTalk.get(talk) ?? []) messages.push({ at: mark.at, dir: "dismiss", talk, reason: mark.reason, authorId: mark.authorId });
   }
   return messages;
 }
@@ -761,6 +776,7 @@ const meta = {
   queueArchiveFrom: archiveFetch.complete && openFetch.complete ? archiveFrom : null,
   queueComplete: openFetch.complete,
   qualityAuthors: true,
+  sourceNames: fields.find(field => field.id === 3781223)?.enums?.map(item => item.value) ?? [],
   chat: weekIds.every((id) => checkpoint.leads[id]?.messagesComplete) ? "wazzup" : "missing",
   digest,
   liveStages: stages,
@@ -798,6 +814,10 @@ const snapshot = {
   deals: deals.map((deal) => ({ ...deal, tasks: deal.tasks })),
 };
 writePrivate(snapshotPath, snapshot);
+if (yearMode) {
+  try { await updateCalls(); }
+  catch { console.warn("Срез звонков сохранён без обновления: журнал amoCRM прочитан не полностью."); }
+}
 writePrivate(reviewPath, {
   at: meta.builtAt,
   discrepancies: disagreements,

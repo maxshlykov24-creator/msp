@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import postgres from "postgres";
 import {taskDeadline} from "@kassa/shared";
-import { DIGEST_PIPELINES, SLA_PIPELINES, SLA_STAGES, stageSla, slaDate, slaMidnight } from "../reports/crm-analytics-calc.mjs";
+import { DIGEST_PIPELINES, REPORT_PIPELINES, SLA_PIPELINES, SLA_STAGES, stageSla, slaDate, slaMidnight } from "../reports/crm-analytics-calc.mjs";
 
 const day = 86400000;
 const dir = process.env.CRM_ANALYTICS_DIR || "/root/.config/mansband";
@@ -555,7 +555,11 @@ async function run(){
       cards[id]={outcome:l.status_id===142?"success":l.status_id===143?"fail":"open",
         reason:l.status_id===143 ? String(field(l,3134051)||"Причина не указана") : "Причина не указана"};
     }
-    const snapshot={at:now,readThrough:Date.now(),scope,pipelineNames,cards,stages,tasks,issues};
+    const queue = [...books.values()].filter(lead => !closed(lead) && REPORT_PIPELINES.includes(lead.pipeline_id) &&
+      !guard(lead) && blockedBinding(lead) !== "Тест кассы")
+      .map(lead => ({id:lead.id, created:lead.created_at * 1000, pipelineId:lead.pipeline_id,
+        stage:catalog.get(lead.pipeline_id + ":" + lead.status_id) || "Этап не установлен"}));
+    const snapshot={at:now,readThrough:Date.now(),scope,pipelineNames,cards,stages,tasks,issues,queue};
     for(const a of actions){
       if(a.lead && books.has(a.lead)){a.leadHash=fingerprint(books.get(a.lead));a.evidenceHash=evidenceStamp(a.lead);}
       a.taskHash=signature(tasksByLead.get(a.lead)||[]);
@@ -566,6 +570,20 @@ async function run(){
     const audit={at:now,scope,stages,tasks,issues,actions};
     if(args.has("--record")||apply&&actions.length)write("stage-sla-audit-"+now+".json",audit);
     function publish(){
+      const file = "stage-sla-incidents.json";
+      const ledger = stored(file, {from:now, through:now, gaps:[], rows:{}});
+      if (now - ledger.through > 15 * 60000) ledger.gaps.push([ledger.through, now]);
+      for (const [kind, rows] of [["stage", stages], ["task", tasks]]) {
+        for (const row of rows) {
+          if (row.due < ledger.from || Math.floor(row.due / 1000) >= Math.floor(now / 1000)) continue;
+          const subject = kind === "stage" ? [row.lead_id, row.pipeline_id, row.stage, row.entry] : [row.source, row.id];
+          const key = JSON.stringify([kind, ...subject, row.due]);
+          ledger.rows[key] ??= {...row, kind, key, observedAt:now, outcome:cards[row.lead_id]?.outcome,
+            reasonAtObservation:cards[row.lead_id]?.reason};
+        }
+      }
+      ledger.through = now;
+      write(file, ledger);
       write("stage-sla-current.json",snapshot);
       write("stage-sla-day-"+ymd(now)+".json",snapshot);
     }

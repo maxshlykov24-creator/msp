@@ -46,7 +46,7 @@ const qualityManagers = [[14292162, "Нина"], [14077886, "Ангелина"]]
 const qualityOptions = [...qualityManagers, ["all", "Общее"]];
 function qualityScope(from) {
   const ids = new Set(state.manager === "all" ? qualityManagers.map(([id]) => id) : [state.manager]);
-  return { ids, from };
+  return { ids, from, includeDismissals: state.manager === "all" };
 }
 const state = { manager: qualityManagers[0][0], kind: "week", date: meta.week.from + 3600000, range: null, mode: "results", source: "*", touch: "*", lane: "off", outcomes: new Set(["success", "fail", "open"]), reasons: new Set(), reasonMode: "include", filterMenu: null, reasonQuery: "", reasonFocus: false, reasonCaret: 0 };
 function reg(fn, dialog = false) { const key = String(++serial); (dialog ? dialogActions : actions).set(key, fn); return `data-act="${key}"`; }
@@ -122,6 +122,8 @@ function bounds() {
 }
 const modeOf = () => page === "general" && state.mode === "created" ? "sources" : "results";
 const ready = () => periodCovered(modeOf(), bounds(), meta.coverage);
+let logisticsSelection = "closed";
+let callbackFinal = false;
 function replyListMeta(row, cutoff) {
   if (!row) return null;
   const { stat, max, mean, pending } = row;
@@ -462,13 +464,7 @@ function crmSelection(extraFilter = "") {
   const period = bounds();
   const rows = cohort(deals, mode, period, { touch: state.touch });
   const narrowed = mode === "sources" && state.source !== "*" ? rows.filter(deal => deal.source === state.source) : rows;
-  let openRows = [];
-  if (mode === "results" && state.outcomes.has("open")) {
-    const at = period.cut - 1;
-    openRows = meta.yearCoverage && period.cut < builtAt ? historicalQueueAt(deals, at).rows : queueAt(deals, at);
-    if (state.touch !== "*") openRows = openRows.filter(deal => deal.touch === state.touch);
-  }
-  const candidates = restrictDeals(narrowed, openRows, mode, period, { outcomes: state.outcomes });
+  const candidates = restrictDeals(narrowed, [], mode, period, { outcomes: state.outcomes });
   const picked = restrictDeals(candidates, [], mode, period, { outcomes: state.outcomes, reasons: state.reasons, reasonMode: state.reasonMode });
   const filters = outcomeBar(candidates, mode, period, crmFilters(rows, mode), extraFilter);
   return { mode, period, picked, filters };
@@ -522,7 +518,7 @@ function crmFilters(rows, mode) {
   const tabs = page === "general" ? segment("mode", [["results", "Результаты"], ["created", "Источники"]]) : "";
   const touch = selectFilter("touch", "Касание", [["*", "Все заявки"], ["yes", "С касанием"], ["no", "Без касания"]]);
   if (mode !== "sources") return tabs + touch;
-  const sources = new Set(rows.map(deal => deal.source));
+  const sources = new Set([...(meta.sourceNames ?? []), ...rows.map(deal => deal.source)]);
   if (state.source !== "*") sources.add(state.source);
   const options = [...sources].sort((a, b) => a.localeCompare(b, "ru")).map(source => [source, source]);
   return tabs + touch + selectFilter("source", "Источник", [["*", "Все источники"], ...options]);
@@ -536,8 +532,7 @@ function generalReport() {
   const den = { target: groups.all.length, qual: groups.target.length, success: groups.all.length, fail: groups.all.length };
   const suffix = { target: "от всех", qual: "от целевых", success: "от всех", fail: "от всех" };
   let html = filters;
-  const addedOpen = picked.some(deal => dealOutcome(deal, mode, period) === "open");
-  const allCaption = state.mode === "created" ? "создано за период" : (addedOpen ? "завершены за период или в работе на конец" : "завершено за период");
+  const allCaption = state.mode === "created" ? "создано за период" : "завершено за период";
   html += `<div class="metrics">${order.map(([key, label], index) => metric(label, fmt(groups[key].length), key === "all" ? allCaption : percent(groups[key].length, den[key]) + " " + suffix[key], () => list(label, groups[key], ""), index === 3 ? "accent" : index === 4 ? "bad" : "")).join("")}</div>`;
   if (state.mode === "created") {
     const outside = qualOutsideTarget(groups, "sources", period);
@@ -548,7 +543,7 @@ function generalReport() {
     if (tails.length) html += `<p class="note">${tails.join(", ")}</p>`;
   } else {
     html += collapsiblePanel("loss-reasons", "Причины провалов", breakdownTableHtml(groups.fail, period, true), "loss-reasons");
-    if (!addedOpen && state.outcomes.size === 3 && state.reasons.size === 0 && groups.success.length + groups.fail.length !== groups.all.length) html += `<p class="hintline">Ошибка расчёта: успех и провал не дают сумму закрытых сделок.</p>`;
+    if (groups.success.length + groups.fail.length !== groups.all.length) html += `<p class="hintline">Сумма успехов и провалов расходится с числом закрытых сделок.</p>`;
   }
   return html;
 }
@@ -585,16 +580,72 @@ window.addEventListener("message", event => {
   const { day, snapshot } = event.data;
   if (!slaRequests.has(day)) return;
   slaSnapshots.set(day, snapshot);
-  if (page !== "quality" || drawer.open) return;
+  if (page !== "quality" && page !== "queue" || drawer.open) return;
+  if (page === "queue") {
+    const queue = document.getElementById("live-queue");
+    if (!day && queue && !queue.contains(document.activeElement)) {
+      for (const control of queue.querySelectorAll("[data-act]")) actions.delete(control.dataset.act);
+      queue.outerHTML = liveQueue();
+    }
+    return;
+  }
   const current = document.getElementById(slaPanelId(day));
   if (!current) return;
   for (const control of current.querySelectorAll("[data-act]")) actions.delete(control.dataset.act);
   current.outerHTML = slaPanel(day);
 });
-setInterval(()=>{if(page==="quality" && !document.hidden)requestSla("");},60000);
+setInterval(()=>{if(["quality","queue"].includes(page) && !document.hidden)requestSla("");},60000);
 function operationalSla(period){
   const lastDay=dayKey(period.to-1);
   return slaPanel("")+(lastDay<dayKey(Date.now())?slaPanel(lastDay):"");
+}
+function callHistory(period) {
+  const snapshot = meta.calls;
+  if (!snapshot) return panel("Пропущенные звонки и перезвоны", "", '<p class="note">Журнал Телфин ещё не загружен.</p>');
+  const callPeriod = { ...period, cut: Math.min(period.to, snapshot.through + 1) };
+  if (callPeriod.cut <= Math.max(period.from, snapshot.from)) {
+    return panel("Пропущенные звонки и перезвоны", "", `<p class="note">Доступны записи amoCRM с ${stamp(snapshot.from)} по ${stamp(snapshot.through)} МСК.</p>`);
+  }
+  const stats = callbackMetrics(snapshot, callPeriod, state.manager, callbackFinal);
+  const toggle = `<div class="seg">${[[false, "На конец периода"], [true, "Обработка по сроку"]].map(([value,label]) =>
+    `<button aria-pressed="${callbackFinal === value}" ${reg(() => { callbackFinal = value; render(); })}>${label}</button>`).join("")}</div>`;
+  const kinds = {attempt:"Перезвон",late:"Поздний перезвон",incoming:"Клиент позвонил сам"};
+  const who = id => qualityManagers.find(([user]) => user === id)?.[1] ?? (id ? "Сотрудник №" + id : "Ответственный не установлен");
+  const showCalls = (title, rows) => show(title, rows.length ? fmt(rows.length) + " звонков" : "", rows.map(row => {
+    const link = ["contacts","leads"].includes(row.link?.kind) && Number.isSafeInteger(row.link.id) && row.link.id > 0
+      ? `<a href="https://mansband.amocrm.ru/${row.link.kind}/detail/${row.link.id}" target="_blank" rel="noopener">${row.link.kind === "leads" ? "Сделка" : "Контакт"} №${row.link.id}</a>` : "";
+    const history = row.history.filter(item => item.at <= stats.cutoff).map(item =>
+      `<li>${esc(kinds[item.kind])} · ${stamp(item.at)} · ${esc(who(item.actor))}${item.kind === "incoming" ? "" : item.reached ? " · разговор состоялся" : " · без разговора"}</li>`).join("");
+    return `<div class="dlgrow" data-call-id="${esc(row.id)}"><span>${link}<br>${stamp(row.at)} · ${esc(who(row.owner))}
+      ${row.ambiguous ? "<br>Связь требует проверки" : ""}${history ? '<ul class="reasonlist">'+history+'</ul>' : ""}</span><strong>Срок ${stamp(row.due)}</strong></div>`;
+  }).join("") || empty("За выбранный период звонков нет."));
+  const cards = [["Пропущено", "missed", false], ["Перезвонили в срок", "attempted", true], ["Дозвонились в срок", "reached", true],
+    ["Ещё в сроке", "pending", false], ["Срок истёк без попытки", "expired", false], ["На проверку", "unassigned", false]];
+  const notice = `Срез amoCRM на ${stamp(stats.cutoff)} МСК. Полнота по линиям АТС ${snapshot.scope === "verified" ? "подтверждена" : "требует сверки"}.` +
+    (period.from < snapshot.from ? " Доступные записи начинаются с " + stamp(snapshot.from) + " МСК." : "") +
+    (snapshot.unknownStatus || snapshot.missingId ? " В журнале есть звонки с неполным статусом или ID." : "") +
+    (Date.now() - snapshot.through > 26 * 3600000 ? " Обновление задержано." : "");
+  return panel("Пропущенные звонки и перезвоны", "", `<p class="note">${notice}</p>${toggle}<div class="metrics">${cards.map(([name,key,ratio]) =>
+    metric(name,fmt(stats[key].length),ratio ? percent(stats[key].length,stats.missed.length) + " от пропущенных" : null, () => showCalls(name, stats[key]))).join("")}</div>`);
+}
+
+function incidentsPanel(period) {
+  const ledger = meta.slaIncidents;
+  if (!ledger || period.cut <= ledger.from) return panel("Просрочки, возникшие за период", "", '<p class="note">За этот период журнал возникновения просрочек отсутствует.</p>');
+  const rows = Object.values(ledger.rows ?? {}).filter(row => row.due >= period.from && row.due < period.cut &&
+    (state.manager === "all" || row.owner === state.manager) &&
+    state.outcomes.has(row.outcome ?? "open") &&
+    (!state.reasons.size || state.reasons.has(row.reasonAtObservation ?? "Причина не указана") === (state.reasonMode !== "exclude")));
+  const partial = period.from < ledger.from || period.cut > ledger.through || ledger.gaps.some(([from,to]) => from < period.cut && to > period.from);
+  const note = `Журнал с ${stamp(ledger.from)} по ${stamp(ledger.through)} МСК.${partial ? " Период покрыт частично." : ""}`;
+  return panel("Просрочки, возникшие за период", "", `<p class="note">${note}</p><div class="metrics">${[["Этапы", "stage"], ["Задачи", "task"]].map(([name,kind]) => {
+    const items = rows.filter(row => row.kind === kind);
+    return metric(name,fmt(items.length),null,() => show(name,note,items.map(row => {
+      const link = row.lead_id ? `<a href="https://mansband.amocrm.ru/leads/detail/${Number(row.lead_id)}" target="_blank" rel="noopener">Сделка №${Number(row.lead_id)}</a>` : "";
+      const cash = row.source === "cash" && row.role && row.id ? ` <a href="https://mansband-kassa.ru/#tasks/${encodeURIComponent(row.role)}/pending/${encodeURIComponent(row.id)}">Задача кассы</a>` : "";
+      return `<div class="dlgrow" data-incident-id="${esc(row.key)}"><span>${link}${cash}<br>${esc(row.stage)}</span><strong>${stamp(row.due)}</strong></div>`;
+    }).join("") || empty("В доступной части журнала событий нет.")));
+  }).join("")}</div>`);
 }
 function slaPanel(day){
   requestSla(day);
@@ -638,10 +689,11 @@ function slaPanel(day){
 }
 function qualityReport() {
   const consultantControl = selectFilter("manager", "Консультант", qualityOptions);
-  if (!ready()) return `<div class="filterbar">${consultantControl}</div>` + operationalSla(bounds()) + uncovered();
+  if (!ready()) return `<div class="filterbar">${consultantControl}</div>` + operationalSla(bounds()) + incidentsPanel(bounds()) + callHistory(bounds()) + uncovered();
   const { period, picked, filters } = crmSelection(consultantControl);
-  if (!state.outcomes.size) return filters + empty("Отметьте хотя бы один исход.");
-  if (!meta.qualityAuthors) return filters + operationalSla(period) + empty("Сведения об авторах ответов ещё не загружены.");
+  const sections = filters + operationalSla(period) + incidentsPanel(period) + callHistory(period);
+  if (!state.outcomes.size) return sections;
+  if (!meta.qualityAuthors) return sections + empty("Сведения об авторах ответов ещё не загружены.");
   const manager = qualityScope(period.from);
   const group = picked.map(deal => ({
     ...deal,
@@ -668,7 +720,7 @@ function qualityReport() {
   const quiet = [];
   if (stages.missing.length) quiet.push(`без сохранённого срока ${fmt(stages.missing.length)}`);
   if (chatReady && replies.pending) quiet.push(`серий без ответа ${fmt(replies.pending)}`);
-  return `${filters}${operationalSla(period)}<div class="metrics">${cards.join("")}</div><div class="double">${groupPanel("Просрочки по задачам", tasks, true)}${groupPanel("Просрочки по этапам", stages.overdue)}</div>${quiet.length ? `<p class="note aside">${quiet.join(", ")}</p>` : ""}`;
+  return sections + panel("Ответы в Wazzup", "", `<div class="metrics">${cards.slice(0,3).join("")}</div>${chatReady && replies.pending ? `<p class="note">Серий без ответа ${fmt(replies.pending)}</p>` : ""}`);
 }
 function dealCount(rows) {
   const n = new Set(rows.map(deal => deal.id)).size;
@@ -706,12 +758,14 @@ function funnelReport(logistics) {
   const stages = chain(logistics ? "logistics" : "effect", state.lane, new Set(meta.liveStages));
   let filters = "", aside = [], report;
   if (logistics) {
-    report = logisticsFunnel(deals, state.lane, stages, period);
+    filters = `<div class="seg">${[["closed","По дате завершения"],["presence","Находились на этапе"]].map(([value,label]) =>
+      `<button aria-pressed="${logisticsSelection === value}" ${reg(() => { logisticsSelection = value; render(); })}>${label}</button>`).join("")}</div>`;
+    report = logisticsFunnel(deals, state.lane, stages, period, logisticsSelection);
   } else {
     const selection = crmSelection(laneFilter());
     filters = selection.filters;
     if (!state.outcomes.size) return filters + empty("Отметьте хотя бы один исход.");
-    report = funnel(selection.picked.filter(deal => deal.lane === state.lane), stages);
+    report = funnel(selection.picked.filter(deal => deal.lane === state.lane), stages, period.cut, state.lane);
     aside = selection.picked.filter(deal => deal.lane !== state.lane);
   }
   const rowsHtml = report.analysis.map(item => {
@@ -997,9 +1051,10 @@ const queueDayStyles = `
 `;
 
 function queueReport() {
-  if (!meta.queueComplete) return empty("Очередь не опубликована. Список открытых сделок прочитан не полностью.");
+  const current = liveQueue();
+  if (!meta.queueComplete) return current + empty("История очереди прочитана не полностью.");
   const period = bounds();
-  if (period.from >= period.cut) return uncovered();
+  if (period.from >= period.cut) return current + uncovered();
   const key = `${period.from}/${period.cut}`;
   if (dailyQueueState.key !== key) {
     const trail = meta.yearCoverage ? dailyQueueHistory(deals, period, tz, builtAt)
@@ -1010,7 +1065,23 @@ function queueReport() {
     Object.assign(dailyQueueState, { key, trail, at: null, cleared: false, expanded: false });
   }
   const { trail } = dailyQueueState;
-  return trail.length ? dailyQueueChart(trail) : empty("За выбранные даты нет срезов очереди.");
+  return current + (trail.length ? dailyQueueChart(trail) : empty("За выбранные даты нет срезов очереди."));
+}
+function liveQueue() {
+  requestSla("");
+  const snapshot = slaSnapshots.get("");
+  const live = Array.isArray(snapshot?.queue);
+  const at = live ? snapshot.at : builtAt;
+  const rows = live ? snapshot.queue : meta.queueComplete ? queueAt(deals,builtAt) : null;
+  const rowsDialog = (name, deals) => show(name,stamp(at),deals.map(deal =>
+    `<div class="dlgrow" data-queue-id="${Number(deal.id)}"><span><a href="https://mansband.amocrm.ru/leads/detail/${Number(deal.id)}" target="_blank" rel="noopener">Сделка №${Number(deal.id)}</a><br>${esc(deal.stage)}</span><strong>Создана ${stamp(deal.created)}</strong></div>`
+  ).join("") || empty("Открытых сделок нет."));
+  if (!rows) return '<section id="live-queue" class="panel"><h2>Открытые сделки</h2><p class="note">Срез недоступен.</p></section>';
+  const label = live ? "Данные на" : "Последний годовой срез на";
+  const byStage = queueGroups(rows, deal => deal.stage || "Этап не установлен");
+  return `<section id="live-queue" class="panel"><h2>Открытые сделки</h2><p class="note">${label} ${stamp(at)} МСК${snapshot?.stale ? " · обновление задержано" : ""}</p>
+    <div class="metrics">${metric("Всего",fmt(rows.length),null,() => rowsDialog("Открытые сделки",rows))}</div>
+    <div class="stack">${byStage.map(({label:name,records}) => barRow(name,records.length,rows.length,() => rowsDialog(name,records))).join("")}</div></section>`;
 }
 function kassaLine() {
   const cases = meta.kassaCases ?? { onlyKassa: [], closedOpen: [], amoMissing: [] };

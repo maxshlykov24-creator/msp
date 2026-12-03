@@ -42,5 +42,13 @@ export function readCrmAnalytics(file = snapshotPath()): { mode: CrmAnalyticsMod
     calc: readFileSync(new URL("crm-analytics-calc.mjs", dir), "utf8"),
     view: readFileSync(new URL("crm-analytics-view.js", dir), "utf8"),
   };
-  return renderCrmAnalytics(loadCrmSnapshot(file), files);
+  const snapshot = loadCrmSnapshot(file);
+  if (!snapshot) return renderCrmAnalytics(null, files);
+  const attachments = { calls: "crm-analytics-calls.json", slaIncidents: "stage-sla-incidents.json" };
+  const extra: Record<string, unknown> = {};
+  for (const [key, name] of Object.entries(attachments)) {
+    try { extra[key] = JSON.parse(readFileSync(path.join(path.dirname(file), name), "utf8")); }
+    catch { extra[key] = null; }
+  }
+  return renderCrmAnalytics({ ...snapshot, meta: { ...snapshot.meta, ...extra } }, files);
 }
