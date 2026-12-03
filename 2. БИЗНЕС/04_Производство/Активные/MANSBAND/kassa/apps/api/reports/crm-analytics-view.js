@@ -66,6 +66,7 @@ addEventListener("message", event => {
   if (!embedded || event.source !== parent || event.data?.type !== "kassa-report-set-page" ||
       typeof event.data.page !== "string") return;
   nav(event.data.page, false);
+  if (event.data.page === "home" && event.data.mailingOverview === true) requestMailingOverview();
 });
 document.addEventListener("click", (event) => { const el = event.target.closest("[data-page],[data-act]"); if (!el) return; if (el.dataset.page) nav(el.dataset.page); else (dialogActions.get(el.dataset.act) ?? actions.get(el.dataset.act))?.(); });
 document.addEventListener("click", (event) => {
@@ -198,6 +199,34 @@ function archivedQueue() {
   if (!meta.queueComplete || !Number.isFinite(from)) return [];
   return queueHistory(deals, builtAt, tz).filter((point) => point.at >= from);
 }
+let lastMailingOverviewRequest = -Infinity;
+let mailingOverview = { sent: null, stale: false };
+function requestMailingOverview() {
+  if (Date.now() - lastMailingOverviewRequest < 60_000) return;
+  lastMailingOverviewRequest = Date.now();
+  if (mailingOverview.sent === null) {
+    mailingOverview.sent = undefined;
+    updateMailingOverview();
+  }
+  parent.postMessage({ type: "kassa-report-mailing-overview" }, "*");
+}
+function mailingOverviewCaption() {
+  if (mailingOverview.sent === undefined) return "Загрузка данных рассылки…";
+  if (mailingOverview.sent === null) return "Данные рассылки недоступны";
+  return mailingOverview.stale ? "«Новая коллекция» · отправлено по последнему срезу" : "Отправлено с начала «Новой коллекции»";
+}
+function updateMailingOverview() {
+  const value = document.querySelector("#mailing-overview-value");
+  const caption = document.querySelector("#mailing-overview-caption");
+  if (value) value.textContent = mailingOverview.sent == null ? "—" : fmt(mailingOverview.sent);
+  if (caption) caption.textContent = mailingOverviewCaption();
+}
+window.addEventListener("message", event => {
+  if (!embedded || event.source !== parent || event.data?.type !== "kassa-report-mailing-overview-data") return;
+  const { sent, stale } = event.data;
+  mailingOverview = { sent: Number.isSafeInteger(sent) && sent >= 0 ? sent : null, stale: stale === true };
+  updateMailingOverview();
+});
 function home() {
   const { from, to } = meta.week;
   const period = { from, to, cut: Math.min(to, builtAt) };
@@ -211,7 +240,8 @@ function home() {
   const trail = archivedQueue();
   const crm = openButton("general", "entry hero", `<h2>CRM</h2><div class="cardfoot"><div><div class="big">${covered ? fmt(closed.length) : "—"}</div><div class="caption">${covered ? "завершено за прошлую неделю" : "период вне среза"}</div></div></div>`);
   const log = openButton("log", "entry log", `<h2>Логистика</h2><div class="cardfoot"><div><div class="big">${covered && delivered ? fmt(delivered.length) : "—"}</div><div class="caption">${esc(CHANNEL[state.lane] + " · " + (goal || "цель не найдена в живой воронке"))}</div></div></div>`);
-  const mailingCard = '<h2>Рассылки</h2><div class="cardfoot"><span class="caption">Отправки, ответы и покупки</span></div>';
+  const sent = mailingOverview.sent == null ? "—" : fmt(mailingOverview.sent);
+  const mailingCard = `<h2>Рассылки</h2><div class="cardfoot"><div><div class="big" id="mailing-overview-value">${sent}</div><div class="caption" id="mailing-overview-caption">${mailingOverviewCaption()}</div></div></div>`;
   const mailings = embedded
     ? `<button type="button" class="entry mailings" ${reg(() => parent.postMessage({ type: "kassa-report-mailings" }, "*"))}>${mailingCard}</button>`
     : `<a class="entry mailings" href="https://mansband-kassa.ru/#crm-analytics/mailings">${mailingCard}</a>`;

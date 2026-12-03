@@ -7,7 +7,11 @@ type PaymentIssue = {
   ledger_kopecks: number; order_paid_kopecks: number | null;
 };
 type Sale = { source: "crm" | "kassa" | "demand" | "retaildemand"; at: string; lead?: number; number?: number; document?: string; net?: number; match?: "lead" | "contact" | "phone" };
-export type PersonResult = { name?: string; contact_id?: number; sales?: Sale[]; person_sales?: Sale[]; person_reply?: string };
+export type PersonResult = {
+  name?: string; contact_id?: number; sales?: Sale[]; person_sales?: Sale[]; person_reply?: string;
+  paid_sales?: Sale[]; person_paid_sales?: Sale[]; paid_buyer?: boolean;
+  reply_proof?: { lead?: number; source: "crm" | "wazzup"; match: "lead" | "contact" | "phone" };
+};
 type MailingRow = PersonResult & {
   id: number;
   lead_id?: number;
@@ -31,7 +35,7 @@ type Row = MailingRow & { flags: string[] };
 export type FridaySnapshot = {
   friday_rows: Row[]; pipelines: { view: string; name: string; count: number }[];
   stats: Record<string, number | null>; source_at: string; purchase_at: string;
-  purchase_rule: string; stale: boolean;
+  purchase_rule: string; stale: boolean; payment_at?: string | null; sent_people?: number;
 };
 
 const mailingStates: Record<string, string> = {
@@ -47,7 +51,7 @@ const mailingStates: Record<string, string> = {
 const labels: Record<string, string> = {
   ...mailingStates,
   all: "Рабочие заявки", won: "Успех в CRM", open: "В работе", lost: "Провал",
-  buyer: "Купили после сообщения", reply: "Ответили", delivery_issue: "Проблемы отправки",
+  buyer: "Успех в продажах после отправки", paid_buyer: "Покупка подтверждена оплатой", reply: "Ответили", delivery_issue: "Проблемы отправки",
   duplicate: "Повторные отправки", repeat_request: "Повторные заявки", payment_issue: "Расхождения оплаты",
   tests: "Тестовые заявки", history: "Отправки вне списка формы", attention: "Все случаи для проверки",
 };
@@ -67,7 +71,7 @@ const issueNames: Record<string,string> = {
 };
 const attention = ["attention", "delivery_issue", "duplicate", "payment_issue"];
 const results = ["all", "won", "open", "lost", "sent", "received", "sent_only", "failed", "uncertain", "missing", "before_launch",
-  "after_end", "pending", "reply", "buyer", "repeat_request", "tests", "history"];
+  "after_end", "pending", "reply", "buyer", "paid_buyer", "repeat_request", "tests", "history"];
 const money = (n: number) => (n / 100).toLocaleString("ru-RU", { style: "currency", currency: "RUB", maximumFractionDigits: 2 });
 const date = (s: string) => new Date(s).toLocaleString("ru-RU", { timeZone: "Europe/Moscow", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
 const percent = (a: number, b: number) => b ? (a / b).toLocaleString("ru-RU", { style: "percent", maximumFractionDigits: 1 }) : "—";
@@ -82,7 +86,8 @@ function MailingPerson({ row }: { row: PersonResult }) {
 }
 
 function MailingSales({ row }: { row: PersonResult }) {
-  const sales = row.sales?.length ? row.sales : row.person_sales;
+  const sales = [...(row.sales?.length ? row.sales : row.person_sales ?? []),
+    ...(row.paid_sales?.length ? row.paid_sales : row.person_paid_sales ?? [])];
   if (!sales?.length) return null;
   return <ul>{sales.map(s => {
     const crm = s.source === "crm";
@@ -145,7 +150,8 @@ export function MailingRecipients({ rows, total, attention, friday = false, chil
         const leadId = row.lead_id ?? (friday ? row.id : 0);
         const reply = row.reply ?? row.person_reply;
         const review = reviewReasons(row);
-        const sales = row.sales?.length || row.person_sales?.length;
+        const sales = row.sales?.length || row.person_sales?.length || row.paid_sales?.length || row.person_paid_sales?.length;
+        const replyLead = row.reply_proof?.lead;
         const cells: Record<RecipientColumn, ReactNode> = {
           person: row.name?.trim() || row.contact_id ? <MailingPerson row={row} /> : leadId ? null : `№${row.id}`,
           deal: leadId > 0 ? <>
@@ -156,14 +162,17 @@ export function MailingRecipients({ rows, total, attention, friday = false, chil
           status: mailingStates[row.state] ?? "Статус неизвестен",
           sent: row.sent_at && <time dateTime={row.sent_at}>{date(row.sent_at)}</time>,
           reply: reply ? <><time dateTime={reply}>{date(reply)}</time>
-            {!row.reply && row.person_reply && <small>В другой заявке</small>}
+            {!!replyLead && replyLead !== leadId && <small>
+              <a href={dealUrl(replyLead)} target="_blank" rel="noreferrer">Ответ в сделке №{replyLead} <ExternalLink size={12} aria-hidden="true" /></a>
+            </small>}
+            {!replyLead && !row.reply && row.person_reply && <small>В другой заявке</small>}
             {row.category && categories[row.category] && <small>{categories[row.category]}</small>}
           </> : null,
           review: review.length || row.issues?.length ? <>
             {review.length > 0 && <ul>{review.map(reason => <li key={reason}>{reason}</li>)}</ul>}
             {!!row.issues?.length && <PaymentDetails issues={row.issues} />}
           </> : null,
-          purchase: sales ? <MailingSales row={row} /> : row.buyer ? "Купил после сообщения" : null,
+          purchase: sales ? <MailingSales row={row} /> : row.buyer ? "Сделка закрыта в «Успех»" : null,
           related: row.related?.length ? <div className="mail-related">{row.related.map(id =>
             <a key={id} href={dealUrl(id)} target="_blank" rel="noreferrer">№{id}<ExternalLink size={12} aria-hidden="true" /></a>
           )}</div> : null,
@@ -196,7 +205,8 @@ export function FridayReport({ report: latest }: { report: FridaySnapshot }) {
   const filtered = report.friday_rows.filter(row => row.flags.includes(view) && (!search || String(row.id) === search));
   const numPages = Math.max(1, Math.ceil(filtered.length / size));
   const current = Math.min(page, numPages);
-  const choices = tab === "attention" ? attention : [...results, ...report.pipelines.map(p => p.view)];
+  const choices = tab === "attention" ? attention :
+    [...results.filter(key => key !== "paid_buyer" || report.stats[key] != null), ...report.pipelines.map(p => p.view)];
   const group = (keys: string[], next: typeof tab = "list") => keys.map(key =>
     <button className="mail-result" type="button" key={key} onClick={() => go(key, next)}>
       <span>{titles[key]}</span><strong>{count(key)}</strong>
@@ -212,14 +222,17 @@ export function FridayReport({ report: latest }: { report: FridaySnapshot }) {
       <div className="mail-metrics" aria-label="Результаты FRIDAY">
         <button className="mail-metric" onClick={() => go("won")}><span>Успех в CRM</span>
           <strong>{percent(count("won"), count("all"))}</strong><small>{count("won")} из {count("all")} рабочих заявок</small></button>
-        {["received", "reply", "buyer"].map(key => <button className="mail-metric" key={key} onClick={() => go(key)}>
-          <span>{titles[key]}</span><strong>{count(key)}</strong>
-          <small>{key === "reply" ? "получателей с ответом" : key === "buyer" ? "получателей со сделкой в «Успехе»" : "по данным Wazzup"}</small>
+        {["received", "reply", "buyer", "paid_buyer"].map(key => <button className="mail-metric" key={key} disabled={key === "paid_buyer" && report.stats[key] == null} onClick={() => go(key)}>
+          <span>{titles[key]}</span><strong>{report.stats[key] ?? "—"}</strong>
+          <small>{key === "reply" ? "уникальных получателей с ответом" :
+            key === "buyer" ? "по этапам amoCRM, без подтверждения оплаты" :
+            key === "paid_buyer" ? report.stats[key] == null ? "Сверка оплаты недоступна" : "по документам кассы и МоегоСклада" : "по данным Wazzup"}</small>
         </button>)}
       </div>
       <section className="mail-panel"><h3>Успех по воронкам</h3>
         {report.pipelines.length ? group(report.pipelines.map(p => p.view)) : <p>Успешных сделок пока нет.</p>}</section>
-      <section className="mail-panel"><h3>Доставка промокода</h3>{group(["received", "sent_only", "failed", "uncertain", "missing", "pending", "before_launch", "after_end"].filter(k => count(k) > 0))}</section>
+      <section className="mail-panel"><h3>Доставка промокода</h3>
+        {report.sent_people != null && <p>Подтверждена отправка {report.sent_people} уникальным получателям.</p>}{group(["received", "sent_only", "failed", "uncertain", "missing", "pending", "before_launch", "after_end"].filter(k => count(k) > 0))}</section>
       <section className="mail-panel"><h3>Требуют внимания</h3>{group(attention.slice(1), "attention")}</section>
     </div> : <div className="mail-content">
       <div className="mail-list-filters"><label>{tab === "attention" ? "Причина проверки" : "Показатель"}
@@ -234,6 +247,6 @@ export function FridayReport({ report: latest }: { report: FridaySnapshot }) {
         {numPages > 1 && <div className="mail-pages"><Button variant="outline" disabled={current === 1} onClick={() => setPage(current - 1)}>Назад</Button>
           <span>{current} из {numPages}</span><Button variant="outline" disabled={current === numPages} onClick={() => setPage(current + 1)}>Далее</Button></div>}
       </MailingRecipients></div>}
-    <p className="mail-updated">Срез {date(report.source_at)} МСК · Сверка покупок {date(report.purchase_at)} МСК</p>
+    <p className="mail-updated">Срез CRM {date(report.source_at)} МСК{report.payment_at && " · Сверка оплаты " + date(report.payment_at) + " МСК"}</p>
   </>;
 }

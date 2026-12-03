@@ -16,7 +16,7 @@ from app import vk_mailing_analytics as vk
 PAGE = 50
 SEGMENTS = {1: 'VIP', 2: 'Лояльные активные', 3: 'Свежие одноразовые', 4: 'Лояльные уснувшие',
             5: 'Одноразовые тёплые', 6: 'Одноразовые холодные'}
-VIEWS = {'all', 'attention', 'sent', 'reply', 'interest', 'buyer', 'review', 'refusal', 'unsubscribe'}
+VIEWS = {'all', 'attention', 'sent', 'reply', 'interest', 'buyer', 'paid_buyer', 'review', 'refusal', 'unsubscribe'}
 TEST_EXCLUSIONS = Path(__file__).with_name('analytics-test-exclusions.json')
 
 
@@ -264,6 +264,7 @@ def details(db, key, view='all', page=1, segment=0, lead=0):
     collection=key=='audience/'+camp.CAMPAIGN
     snapshot={}
     people_index={}
+    payment_at=None
     stale=False
     if collection:
         from app import friday_analytics as friday, mailing_outcomes
@@ -272,6 +273,7 @@ def details(db, key, view='all', page=1, segment=0, lead=0):
         purchase_known='collection' in snapshot
         if purchase_known:
             last=snapshot['purchase_at']
+            payment_at=snapshot.get('coverage', {}).get('payment_at')
         stale=not purchase_known or bool(control(db,friday.FAILURE)) or stamp-datetime.fromisoformat(snapshot['at'])>=friday.STALE
     after={}
     for doc in feed.get('promo_documents',[]):
@@ -301,21 +303,21 @@ def details(db, key, view='all', page=1, segment=0, lead=0):
         if collection and purchase_known:
             found=people_index.get(str(row['id']))
             if found:
-                row.update({k:v for k,v in found.items() if k in ('name','contact_id','sales','buyer','reply','reply_counted')})
+                fields = ('name','contact_id','sent_at','sales','paid_sales','buyer','paid_buyer','reply','reply_counted',
+                          'reply_proof','person_reply','person_sales','person_paid_sales','issues')
+                row.update({k:v for k,v in found.items() if k in fields})
             else:
-                row.update(buyer=False,reply=None,category=None)
-                if row['sent_at'] and row['sent_at'] > datetime.fromisoformat(snapshot['at']):
-                    row['sent_at']=None
+                row.update(sent_at=None,buyer=False,reply=None,category=None)
         sent=row['sent_at']
         reply=bool(sent and row['reply'])
         category=row['category'] if reply and not collection else None
         if collection:
             row['category'] = None
         buyer=bool(sent and (row['buyer'] if audience else row['lead_id'] in after and after[row['lead_id']]>=sent))
-        problem=row['state'] in {'attention','blocked','failed','uncertain'} or row.get('confirmations',0)>1 or (
+        problem=bool(row.get('issues')) or row['state'] in {'attention','blocked','failed','uncertain'} or row.get('confirmations',0)>1 or (
             not audience and row['state'] in {'delivered','sent'} and not sent)
         flags={'all':True,'sent':bool(sent),'reply':reply and row.get('reply_counted', True),'interest':category=='interest',
-               'buyer':buyer and purchase_known,'review':category in ('review','unclassified'),'attention':problem or category in ('review','unclassified'),
+               'buyer':buyer and purchase_known,'paid_buyer':bool(payment_at and row.get('paid_buyer')),'review':category in ('review','unclassified'),'attention':problem or category in ('review','unclassified'),
                'refusal':category=='refusal','unsubscribe':category=='unsubscribe'}
         if is_vk:
             flags['moved']=row['moved']
@@ -327,7 +329,7 @@ def details(db, key, view='all', page=1, segment=0, lead=0):
         visible={**row,'buyer':buyer if purchase_known else None,'needs_review':flags['attention']}
         if flags[view] and (not segment or row['segment']==segment) and (not lead or row['lead_id']==lead):
             filtered.append(visible)
-        if collection and view=='all' and page==1 and not segment and not lead and (flags['reply'] or flags['buyer']):
+        if collection and view=='all' and page==1 and not segment and not lead and (flags['reply'] or flags['buyer'] or flags['paid_buyer']):
             outcomes.append(visible)
     stats={k:counts[k] for k in VIEWS}
     if collection:
@@ -339,6 +341,8 @@ def details(db, key, view='all', page=1, segment=0, lead=0):
         stats.update(moved=counts['moved'], interest=None, refusal=None, unsubscribe=None)
     if not purchase_known:
         stats['buyer']=None
+    if not payment_at:
+        stats['paid_buyer']=None
     conditions=[]
     today=stamp.astimezone(camp.MSK).date()
     if key=='audience/'+camp.CAMPAIGN:
@@ -355,7 +359,7 @@ def details(db, key, view='all', page=1, segment=0, lead=0):
             conditions.append('Один раз на сделку. Промокод до '+templates.FRIDAY_UNTIL.strftime('%d.%m.%Y'))
     return dict(item=item,at=stamp,stats=stats,segments=list(segments.values()),conditions=conditions,
                 purchase_at=last,purchase_known=purchase_known,reply_partial=kind=="promo",
-                **({'stale':stale,'people_rows':outcomes} if collection else {}),
+                **({'stale':stale,'people_rows':outcomes,'payment_at':payment_at} if collection else {}),
                 source_at=vk.instant(vk_snapshot.get("through")) if is_vk else snapshot.get('at') or stamp,
                 purchase_rule=mailing_outcomes.PURCHASE_RULE if collection else ('Заказ создан и оплачен по данным кассы и МойСклад, отгрузка проведена. Заказ и отгрузка после сообщения. '
                                + ('Связь по сделке или однозначному покупателю.' if audience else 'Связь по той же сделке amoCRM.')

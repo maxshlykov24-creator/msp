@@ -23,7 +23,7 @@ STALE = timedelta(minutes=30)
 VIEWS = reports.VIEWS | {'won', 'received', 'sent_only', 'failed', 'before_launch',
                          'after_end', 'missing', 'pending', 'duplicate', 'repeat_request',
                          'payment_issue', 'tests', 'history', 'delivery_issue',
-                         'open', 'lost', 'uncertain'}
+                         'open', 'lost', 'uncertain', 'paid_buyer'}
 
 
 def pages(client, path, params):
@@ -55,10 +55,9 @@ def form_row(lead):
     main = next((c['id'] for c in contacts if c.get('is_main')), None)
     if len(contacts) == 1:
         main = contacts[0]['id']
-    tags = {t['name'].strip().casefold() for t in lead.get('_embedded', {}).get('tags', [])}
     return dict(id=lead['id'], created=lead['created_at'], stage=lead['status_id'],
                 pipeline=lead['pipeline_id'], contact=main,
-                test=bool(tags & {'тест не отправлять', 'тест', 'test'}))
+                test=mailing_outcomes.is_test(lead, ()))
 
 
 def collect_crm(client, prior, now):
@@ -107,7 +106,7 @@ with mids as (
  on o.id='outgoing-proof-'||j.id and o.state='confirmed'
  where j.rule_id=:rule and j.occurrence not like 'test-%' and j.reason<>'explicit_test'
 )
-select m.id, e.id mid,e.at,e.transport, greatest(case e.status when 'read' then 3 when 'delivered' then 2 when 'sent' then 1 else 0 end,
+select m.id, e.id mid,e.at,e.transport,e.channel,e.recipients, greatest(case e.status when 'read' then 3 when 'delivered' then 2 when 'sent' then 1 else 0 end,
  coalesce((select max(case v.status when 'read' then 3 when 'delivered' then 2 when 'sent' then 1 else 0 end)
  from reservation_reminder_event v where v.message_id=m.mid),0)) as level
 from mids m join message_template_outbound_evidence e on e.id=m.mid and e.status<>'changed'
@@ -199,10 +198,47 @@ def assemble(crm, pipelines, jobs, proofs, test_ids, feed, launched, deleted_ids
         if not dates:
             continue
         state = 'deleted' if lead in deleted_ids else 'outside_form'
-        output.append(dict(id=lead,lead_id=lead,state=state,segment=1, flags=['history'],
+        output.append(dict(id=lead,lead_id=lead,state=state,segment=1, flags=['history','sent'],
                            sent_at=min(dates).isoformat() if dates else None, related=[], issues=[],
                            buyer=False,reply=None,category=None,needs_review=False,reason=''))
     return output
+
+
+def build_snapshot(db):
+    prior = reports.control(db, STORE)
+    now = camp.now()
+    ids = reports.test_lead_ids()
+    journal_ids = set(db.scalars(select(templates.Job.lead_id).where(
+        templates.Job.rule_id == templates.FRIDAY_ID, ~templates.Job.occurrence.like('test-%'))))
+    client = Clients(db, ReminderSettings())
+    try:
+        crm, pipes, full_date = collect_crm(client, prior, now)
+        deleted = set()
+        for orphan in sorted(journal_ids - {r['id'] for r in crm} - ids):
+            missing = client.get('/api/v4/leads/' + str(orphan), **{'with': 'only_deleted'})
+            if missing.get('id') == orphan and missing.get('is_deleted'):
+                deleted.add(orphan)
+    finally:
+        client.close()
+    db.rollback()
+    db.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ'))
+    feed = reports.control(db, 'purchase-sync-verified')
+    launch = db.scalar(select(templates.History.at).where(templates.History.doc_id==templates.FRIDAY_ID,
+                templates.History.action=='publish_webhook').order_by(templates.History.at).limit(1))
+    if launch is None:
+        raise RuntimeError('Campaign launch time unavailable')
+    jobs = db.execute(text(reports.PROMOS), {'campaign':templates.FRIDAY_ID}).mappings().all()
+    proofs = db.execute(text(PROOFS), {'rule':templates.FRIDAY_ID}).mappings().all()
+    rows = assemble(crm,pipes,jobs,proofs,ids,feed,launch,deleted)
+    client=Clients(db,ReminderSettings())
+    try:
+        collection,history,coverage=mailing_outcomes.enrich(db,client,pages,crm,rows,jobs,proofs,ids,prior.get('chat_history',{}),now,feed)
+    finally:
+        client.close()
+    return dict(through=int(now.timestamp()), full_date=full_date, crm=crm,
+                    at=now.isoformat(), purchase_at=now.isoformat(), rows=rows, collection=collection, chat_history=history,
+                coverage=coverage,
+                    pipelines={str(k):v for k,v in pipes.items()})
 
 
 def collect():
@@ -210,39 +246,7 @@ def collect():
         if not lock.scalar(text('select pg_try_advisory_lock(:id)'), {'id': LOCK}):
             return
         try:
-            prior = reports.control(db, STORE)
-            now = camp.now()
-            ids = reports.test_lead_ids()
-            journal_ids = set(db.scalars(select(templates.Job.lead_id).where(
-                templates.Job.rule_id == templates.FRIDAY_ID, ~templates.Job.occurrence.like('test-%'))))
-            client = Clients(db, ReminderSettings())
-            try:
-                crm, pipes, full_date = collect_crm(client, prior, now)
-                deleted = set()
-                for orphan in sorted(journal_ids - {r['id'] for r in crm} - ids):
-                    missing = client.get('/api/v4/leads/' + str(orphan), **{'with': 'only_deleted'})
-                    if missing.get('id') == orphan and missing.get('is_deleted'):
-                        deleted.add(orphan)
-            finally:
-                client.close()
-            db.rollback()
-            db.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ'))
-            feed = reports.control(db, 'purchase-sync-verified')
-            launch = db.scalar(select(templates.History.at).where(templates.History.doc_id==templates.FRIDAY_ID,
-                        templates.History.action=='publish_webhook').order_by(templates.History.at).limit(1))
-            if launch is None:
-                raise RuntimeError('Campaign launch time unavailable')
-            jobs = db.execute(text(reports.PROMOS), {'campaign':templates.FRIDAY_ID}).mappings().all()
-            proofs = db.execute(text(PROOFS), {'rule':templates.FRIDAY_ID}).mappings().all()
-            rows = assemble(crm,pipes,jobs,proofs,ids,feed,launch,deleted)
-            client=Clients(db,ReminderSettings())
-            try:
-                collection,history=mailing_outcomes.enrich(db,client,pages,crm,rows,jobs,ids,prior.get('chat_history',{}),now)
-            finally:
-                client.close()
-            snapshot = dict(through=int(now.timestamp()), full_date=full_date, crm=crm,
-                            at=now.isoformat(), purchase_at=now.isoformat(), rows=rows, collection=collection, chat_history=history,
-                            pipelines={str(k):v for k,v in pipes.items()})
+            snapshot = build_snapshot(db)
             record = db.get(camp.Control, STORE)
             if record is None:
                 record = camp.Control(id=STORE)
@@ -252,7 +256,7 @@ def collect():
             if failure:
                 failure.data = {}
             db.commit()
-            print('FRIDAY snapshot', snapshot['at'], 'form rows', len(crm), flush=True)
+            print('FRIDAY snapshot', snapshot['at'], 'form rows', len(snapshot['crm']), flush=True)
         except Exception as exc:
             db.rollback()
             record = db.get(camp.Control, FAILURE)
@@ -279,8 +283,13 @@ def report(db, item, view, page, segment, lead):
         raise HTTPException(400,'Некорректный фильтр FRIDAY')
     visible = [r for r in rows if view in r['flags'] and (not lead or r['lead_id']==lead) and segment in (0,1)]
     stale = bool(reports.control(db, FAILURE)) or camp.now()-datetime.fromisoformat(snap['at']) >= STALE
-    result = dict(item=item, at=snap['at'], source_at=snap['at'], stats={k:counts[k] for k in allowed},
-                  segments=[], conditions=[], purchase_at=snap['purchase_at'], purchase_known=True, reply_partial=False,
+    coverage = snap.get('coverage', {})
+    stats = {k: counts[k] for k in allowed}
+    if not coverage.get('payment_at'):
+        stats['paid_buyer'] = None
+    result = dict(item=item, at=snap['at'], source_at=snap['at'], stats=stats,
+                  segments=[], conditions=[], purchase_at=snap['purchase_at'], payment_at=coverage.get('payment_at'),
+                  sent_people=coverage.get('sent_people', {}).get('friday'), purchase_known=True, reply_partial=False,
                   purchase_rule=mailing_outcomes.PURCHASE_RULE,
                   total=len(visible),page=page,size=reports.PAGE,items=visible[(page-1)*reports.PAGE:page*reports.PAGE],
                   stale=stale, pipelines=pipelines)

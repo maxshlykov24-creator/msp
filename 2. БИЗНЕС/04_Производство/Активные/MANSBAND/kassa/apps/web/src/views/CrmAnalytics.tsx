@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { MailingAnalytics } from "./MailingAnalytics";
+import { collectionMailingKey, MailingAnalytics, mailingAnalyticsEndpoint } from "./MailingAnalytics";
 import { DatePicker } from "../components/DatePicker";
 import { api, ApiError } from "../api/client";
 import { useAuth } from "../auth/AuthContext";
@@ -180,6 +180,19 @@ function CrmReport({ page }: { page: ReportPage | null }) {
         window.location.hash = analyticsHref("mailings");
         return;
       }
+      if (event.data?.type === "kassa-report-mailing-overview") {
+        const reply = (sent: number | null, stale = false) => {
+          if (iframe.current?.contentWindow === source) source.postMessage({ type: "kassa-report-mailing-overview-data", sent, stale }, "*");
+        };
+        const query = new URLSearchParams({ key: collectionMailingKey, view: "sent" });
+        api.get<{ stats?: { sent?: number }; stale?: boolean }>(`${mailingAnalyticsEndpoint}?${query}`)
+          .then(data => {
+            const sent = data.stats?.sent;
+            reply(typeof sent === "number" && Number.isSafeInteger(sent) && sent >= 0 ? sent : null, data.stale === true);
+          })
+          .catch(() => reply(null));
+        return;
+      }
       if (event.data?.type === "kassa-report-page" && isReportPage(event.data.page)) {
         const target = analyticsHref(event.data.page);
         if (window.location.hash !== target) window.location.hash = target;
@@ -202,7 +215,7 @@ function CrmReport({ page }: { page: ReportPage | null }) {
   }, []);
 
   const showPage = useCallback(() => {
-    if (page) iframe.current?.contentWindow?.postMessage({ type: "kassa-report-set-page", page }, "*");
+    if (page) iframe.current?.contentWindow?.postMessage({ type: "kassa-report-set-page", page, mailingOverview: true }, "*");
   }, [page]);
 
   useEffect(() => {

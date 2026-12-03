@@ -31,10 +31,13 @@ type Report = Partial<FridaySnapshot> & {
 
 const labels = {
   all: "Все получатели", sent: "Отправлено", reply: "Ответили",
-  buyer: "Купили после сообщения", review: "Ответы на разбор", refusal: "Отказались",
+  buyer: "Купили после сообщения", paid_buyer: "Покупка подтверждена оплатой", review: "Ответы на разбор", refusal: "Отказались",
   unsubscribe: "Отписались", moved: "Перешли в продажи",
 };
-const metrics = ["sent", "reply", "buyer"] as const;
+const metrics = ["sent", "reply", "buyer", "paid_buyer"] as const;
+const isCollection = (report: Report) => Array.isArray(report.people_rows);
+const resultLabel = (key: Result, report: Report) =>
+  key === "buyer" && isCollection(report) ? "Успех в продажах после отправки" : labels[key];
 const outcomes = ["moved", "review", "refusal", "unsubscribe"] as const;
 type Result = keyof typeof labels;
 type Tab = "overview" | "recipients" | "attention";
@@ -49,7 +52,8 @@ function campaignStatus(campaign: Campaign) {
   return "Идёт";
 }
 const campaignName = (campaign: Campaign) => campaign.name.replace(/\s+по вебхуку(?: amoCRM)?$/i, "");
-const endpoint = "/message-templates/mailing-analytics";
+export const mailingAnalyticsEndpoint = "/message-templates/mailing-analytics";
+export const collectionMailingKey = "audience/collection-2026-11-10";
 const moscow = "Europe/Moscow";
 const count = new Intl.NumberFormat("ru-RU");
 const ratio = new Intl.NumberFormat("ru-RU", { style: "percent", maximumFractionDigits: 1 });
@@ -83,13 +87,15 @@ function CampaignOverview({ report, openList }: { report: Report; openList: (res
   });
   return <div className="mail-content">
     <div className="mail-metrics" aria-label="Результаты">
-      {metrics.map(key => {
+      {metrics.filter(key => key !== "paid_buyer" || isCollection(report)).map(key => {
         const value = report.stats[key];
         let foot = value == null ? "Нет данных" : "";
         if (key === "sent") foot = "из " + count.format(report.stats.all ?? 0);
         else if (value != null && report.stats.sent) foot = ratio.format(value / report.stats.sent) + " от отправленных";
+        if (key === "buyer" && isCollection(report) && value != null) foot = "по этапам amoCRM, без подтверждения оплаты";
+        if (key === "paid_buyer") foot = value == null ? "Сверка оплаты недоступна" : "по документам кассы и МоегоСклада";
         return <button key={key} type="button" className="mail-metric" disabled={value == null} onClick={() => openList(key)}>
-          <span>{labels[key]}</span>
+          <span>{resultLabel(key, report)}</span>
           <strong>{value == null ? "—" : count.format(value)}</strong>
           <small>{foot}</small>
         </button>;
@@ -135,7 +141,7 @@ export function MailingAnalytics() {
   const [search, setSearch] = useState("");
   const [pinnedPeople, setPinnedPeople] = useState<{ key: string; report: Report }>();
 
-  const index = useRead<{ campaigns: Campaign[] }>(admin ? endpoint : "", retry);
+  const index = useRead<{ campaigns: Campaign[] }>(admin ? mailingAnalyticsEndpoint : "", retry);
   const campaigns = (index.data?.campaigns ?? []).filter(campaign => {
     if (!from && !to) return field === "created" || !!campaign.finished;
     const value = campaign[field];
@@ -144,7 +150,7 @@ export function MailingAnalytics() {
   const campaign = campaigns.find(item => item.key === selection) ?? campaigns[0];
   const campaignKey = campaign?.key;
   useEffect(() => {
-    if (campaignKey !== "promo/friday-2026" && campaignKey !== "audience/collection-2026-11-10") return;
+    if (campaignKey !== "promo/friday-2026" && campaignKey !== collectionMailingKey) return;
     let checked = Date.now();
     const refresh = () => {
       if (document.visibilityState === "visible" && Date.now() - checked >= 15 * 60_000) {
@@ -156,13 +162,13 @@ export function MailingAnalytics() {
     document.addEventListener("visibilitychange", refresh);
     return () => { window.clearInterval(timer); document.removeEventListener("visibilitychange", refresh); };
   }, [campaignKey]);
-  const reportUrl = campaign ? endpoint + "?" + new URLSearchParams({ key: campaign.key }) : "";
+  const reportUrl = campaign ? mailingAnalyticsEndpoint + "?" + new URLSearchParams({ key: campaign.key }) : "";
   const overview = useRead<Report>(reportUrl, retry);
   const report = overview.data;
   const showAttention = tab === "attention";
-  const peopleReport = !showAttention && tab === "recipients" && (view === "buyer" || view === "reply") ?
+  const peopleReport = !showAttention && tab === "recipients" && (view === "buyer" || view === "paid_buyer" || view === "reply") ?
     (pinnedPeople?.key === campaignKey ? pinnedPeople?.report : report) : undefined;
-  const people = peopleReport?.people_rows?.filter(row => (view === "buyer" ? row.buyer : row.reply && row.reply_counted !== false) &&
+  const people = peopleReport?.people_rows?.filter(row => (view === "buyer" ? row.buyer : view === "paid_buyer" ? row.paid_buyer : row.reply && row.reply_counted !== false) &&
     (segment === "0" || row.segment === Number(segment)) && (!search || row.lead_id === Number(search)));
   const defaultList = !showAttention && view === "all" && page === 1 && segment === "0" && !search;
   const listUrl = reportUrl && tab !== "overview" && !defaultList && !people
@@ -274,7 +280,7 @@ export function MailingAnalytics() {
                     <div className="mail-list-filters">
                       {!showAttention && <label>Результат
                         <Select ariaLabel="Результат" value={view} options={Object.entries(labels)
-                          .filter(([key]) => report.stats[key] != null).map(([value, label]) => ({ value, label }))}
+                          .filter(([key]) => report.stats[key] != null).map(([value]) => ({ value, label: resultLabel(value as Result, report) }))}
                         onChange={value => { setView(value as Result); setPage(1); }} />
                       </label>}
                       {report.segments.length > 1 && <label>Сегмент
@@ -299,7 +305,8 @@ export function MailingAnalytics() {
                       </div>}
                     </MailingRecipients>}
                   </div>)}
-                {report && <p className="mail-updated">Данные на {formatted(peopleReport?.source_at || report.source_at || report.at, times)} МСК</p>}
+                {report && <p className="mail-updated">Данные на {formatted(peopleReport?.source_at || report.source_at || report.at, times)} МСК{(peopleReport ?? report).payment_at &&
+                  " · Сверка оплаты " + formatted((peopleReport ?? report).payment_at!, times) + " МСК"}</p>}
                 </>}
               </article>}
           </div>}

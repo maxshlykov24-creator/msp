@@ -22,7 +22,7 @@ def test_form_counts_delivery_duplicates_reopen_and_expiry():
         return {r['id']:r for r in friday.assemble(cards,{1:'Продажи'},jobs,proofs,{6},feed,launched,{8})}
     rows=build()
     assert rows[1]['state']=='before_launch' and rows[4]['state']=='missing' and rows[5]['state']=='after_end'
-    assert rows[8]['flags']==['history'] and rows[8]['state']=='deleted'
+    assert rows[8]['flags']==['history','sent'] and rows[8]['state']=='deleted'
     assert rows[6]['flags']==['tests']
     assert rows[2]['copies']==1 and rows[2]['outcome']=='open' and rows[2]['state']=='sent_only'
     assert 'duplicate' in rows[2]['flags'] and 'duplicate' in rows[3]['flags']
@@ -67,6 +67,7 @@ def test_failed_refresh_preserves_snapshot_and_recovers(monkeypatch):
     try:
         friday.camp.Base.metadata.create_all(engine, tables=[
             friday.camp.Control.__table__, friday.camp.Recipient.__table__, friday.camp.Part.__table__,
+            friday.camp.ResponseEvent.__table__,
             ReminderEvent.__table__, *friday.templates.TABLES])
         at = datetime(2026, 11, 30, 15, tzinfo=timezone.utc)
         crm = [dict(id=44, created=int(at.timestamp()), contact=1, pipeline=8, stage=142, test=False)]
@@ -109,41 +110,82 @@ def test_failed_refresh_preserves_snapshot_and_recovers(monkeypatch):
         root.dispose()
 
 
-def test_people_count_only_crm_wins_after_send_and_deduplicate_replies():
-    from app.mailing_outcomes import people
-    at=datetime(2026,11,15,tzinfo=timezone.utc)
-    def stamp(days): return (at+timedelta(days=days)).isoformat()
-    def row(i,cid,day=0):
-        return dict(id=i,lead_id=i,contact_id=cid,sent_at=stamp(day),flags=['all','sent'],reply=None)
-    rows=[row(1,11),row(2,11,2),row(3,12),row(4,13),row(5,14),row(6,15),row(7,16),row(8,17)]
-    rows[1]['reply']=stamp(3)
-    contacts={cid:(str(cid),{str(cid)}) for cid in range(11,18)}
-    contacts[17]=('shared',{'16'})
-    deals=[dict(source='crm',lead=l,contact=c,at=stamp(4)) for l,c in [(100,11),(101,12),(102,13),(103,14)]]
-    deals.append(dict(source='crm',lead=104,contact=15,at=stamp(-1)))
-    people(rows,contacts,deals,{103,107})
-    assert [r['id'] for r in rows if r['buyer']]==[1,3,4]
-    assert rows[0]['person_reply']==rows[1]['reply'] and rows[1]['person_sales']==rows[0]['sales']
-    assert rows[0]['sales'][0]['lead']==100 and [r['id'] for r in rows if 'reply' in r['flags']]==[2]
-    assert all(s['source']=='crm' for r in rows for s in r['sales'])
+def test_replies_and_sales_follow_the_recipient_to_other_deals():
+    from app.mailing_outcomes import People, crm_replies
+    at = datetime(2026, 11, 20, tzinfo=timezone.utc)
+    def stamp(minutes): return (at + timedelta(minutes=minutes)).isoformat()
+    def row(i, cid, minute, phone=None):
+        return dict(id=i, lead_id=i, contact_id=cid, person=phone, sent_at=stamp(minute),
+                    sends=[{"at": stamp(minute)}], flags=["all", "sent"])
+    rows = [row(1, 21, 0), row(2, 21, 5), row(3, 0, 0, "deleted"), row(4, 25, 0, "shared"),
+            row(5, 26, 0, "shared"), row(6, 27, 0, "sale")]
+    collection = [row(11, 21, 30)]
+    contacts = {21: ("", {"same"}), 22: ("", {"same"}), 23: ("", {"deleted"}),
+                25: ("", {"shared"}), 26: ("", {"shared"}), 27: ("", {"sale"}), 28: ("", {"contradiction"})}
+    people = People((("friday", rows), ("collection", collection)), contacts)
+    leads = {i: {"id": i, "_embedded": {"contacts": [{"id": c, "is_main": True}]}}
+             for i, c in [(10, 21), (12, 22), (13, 23), (15, 25), (16, 28)]}
+    def event(lead, minute, talk=None):
+        return ["lead", lead, int((at + timedelta(minutes=minute)).timestamp()), talk, None, "msg"]
+    history = {"talks": {"100": 26}, "events": {
+        "pre": event(10, -1), "first": event(10, 8), "more": event(12, 10), "later": event(12, 31),
+        "deleted-source": event(13, 6), "real-talk-owner": event(15, 10, 100),
+        "historical-test": event(10, 6), "wrong-contact": event(6, 11, None)}}
+    del history["events"]["historical-test"]
+    leads[6] = leads[16] | {"id": 6}
+    crm_replies(None, people, history, leads, set())
+    people.add_sale(dict(source="crm", lead=14, contact=22, at=stamp(15)), "sales")
+    people.add_sale(dict(source="crm", lead=17, contact=28, at=stamp(18)), "sales")
+    people.add_sale(dict(source="crm", lead=18, contact=21, at=stamp(-1)), "sales")
+    people.add_sale(dict(source="demand", lead=0, person="deleted", at=stamp(20), net=500), "paid_sales")
+    people.finish({14: [dict(lead=14, number=10, reason="order_payment")]})
+    assert [r["id"] for r in rows if r["buyer"]] == [1]
+    assert [r["id"] for r in rows if r["paid_buyer"]] == [3]
+    assert [r["id"] for r in rows if r["reply_counted"]] == [2,3,5]
+    assert rows[0]["person_reply"] == stamp(8) and rows[1]["person_sales"][0]["lead"] == 14
+    assert rows[0]["sales"][0]["match"] == "phone" and "payment_issue" in rows[0]["flags"]
+    assert rows[2]["reply_proof"]["event"] == "deleted-source"
+    assert collection[0]["reply_proof"]["event"] == "later" and collection[0]["reply_counted"]
+    assert not collection[0]["buyer"]  # its confirmed send was after the sale
 
 
-def test_incoming_after_sending_even_if_manager_follows_up_or_transport_is_unknown():
-    from app.mailing_outcomes import chat_events
-    now=datetime(2026,11,20,tzinfo=timezone.utc)
-    start=int(now.timestamp())-600
-    anchors=[dict(campaign='friday',id=1,lead=201,at=start,transport='telegram'),
-             dict(campaign='collection',id=2,lead=202,at=start,transport='telegram')]
-    def event(lead,offset,out,talk):
-        return dict(id=f'{lead}/{offset}/{talk}',entity_type='lead',entity_id=lead,created_at=start+offset,
-                    type='outgoing_chat_message' if out else 'incoming_chat_message',
-                    value_after=[{'message':{'talk_id':talk,'origin':'com.wazzup24-1'}}])
-    events=[event(201,0,True,9),event(201,10,False,91),event(201,18,False,9),event(202,0,True,10),
-            event(202,7,True,10),event(202,9,False,10)]
-    anchors.append(dict(campaign='friday', id=3, lead=202, at=start+12))
-    events.extend([event(202,15,False,11), event(202,-8,False,11), event(203,9,False,11)])
-    events[-3]['value_after'] = []
-    inbound = [e for e in events if e['type']=='incoming_chat_message']
-    replies,state=chat_events(None,lambda *args:iter(inbound),anchors,{},now)
-    assert replies=={('friday',1):start+10, ('collection',2):start+9, ('friday',3):start+15}
-    assert len(state['events'])==5
+def test_incoming_cache_rebuilds_old_schema_and_rewinds_for_older_sends():
+    from app.mailing_outcomes import incoming_events
+    at = datetime(2026, 11, 20, tzinfo=timezone.utc)
+    end = int(at.timestamp())
+    sync = []
+    def fetch(client, path, params):
+        since = params["filter[created_at][from]"]
+        sync.append(since)
+        return [dict(id="in", entity_type="lead", entity_id=10, created_at=end-300,
+                     type="incoming_chat_message", value_after=[{"message": {"id": "m", "talk_id": 8}}])]
+    previous = {"events": {"old": [10, end-300]}}
+    history = incoming_events(None, fetch, end-900, previous, at)
+    assert history["events"] == {"in": ["lead", 10, end-300, 8, None, "m"]}
+    incoming_events(None, fetch, end-910, history, at+timedelta(seconds=30))
+    assert sync == [end-900, end-910]
+
+
+def test_friday_phone_only_uses_route_confirmed_by_provider():
+    from app.mailing_outcomes import capture_friday, phone_hash
+    from app.message_templates import recipient_hash
+    at = datetime(2026, 11, 20, tzinfo=timezone.utc)
+    routes = [{"transport": "telegram", "channelId": "A", "recipient": {"phone": "79991111111"}},
+              {"transport": "max", "channelId": "B", "recipient": {"phone": "79992222222"}}]
+    rows = [{"lead_id": 5}]
+    capture_friday(rows, [{"id": 1, "lead_id": 5, "plan": routes}],
+                   [{"id": 1, "mid": "m", "level": 1, "at": at, "transport": "max", "channel": "B",
+                     "recipients": [recipient_hash("phone", "79992222222")]}])
+    assert rows[0]["person"] == phone_hash("79992222222")
+
+
+def test_same_message_for_two_form_jobs_keeps_one_answer():
+    from app.mailing_outcomes import People
+    at, later = "2026-11-20T12:00:00+00:00", "2026-11-20T12:01:00+00:00"
+    rows = [dict(id=i, lead_id=i, contact_id=21, sent_at=at, sends=[{"at":at,"mid":"m"}])
+            for i in (1, 2)]
+    people = People((("friday", rows), ("collection", [])), {21: ("", set())})
+    owner, match = people.resolve(2, 21)
+    people.reply(owner, match, later, {"source": "crm", "lead": 2})
+    people.finish({})
+    assert [r["id"] for r in rows if r["reply_counted"]] == [2]
