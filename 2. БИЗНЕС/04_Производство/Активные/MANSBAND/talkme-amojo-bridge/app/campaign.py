@@ -40,7 +40,9 @@ PERSON_ATTENTION = (
 BUNDLE_STATES = ('prepared', 'pending', 'inflight', 'photo_ready', 'crm_inflight')
 ACCOUNT_ERRORS = {'SPAM', 'MESSAGES_IS_SPAM', 'CHANNEL_BLOCKED', 'CHANNEL_LIMIT_EXCEEDED'}
 PLAN_START = date(2026, 12, 2)
-DAILY_RECIPIENT_TARGET = 70
+HUNDRED_PLAN_START = date(2026, 12, 4)
+PREVIOUS_RECIPIENT_TARGET = 70
+DAILY_RECIPIENT_TARGET = 100
 PHOTO_TIMEOUT = httpx.Timeout(25, read=90)
 DEAL_ROUTING = 'collection-deal-routing'
 NATIVE_TEXT = 'campaign_deal_text'
@@ -58,14 +60,17 @@ def dismiss_person_halt(db):
 
 def now(): return datetime.now(timezone.utc)
 def aware(x): return x.replace(tzinfo=timezone.utc) if x.tzinfo is None else x
-def campaign_windows(day):
+def campaign_windows(day, cap=0):
+    if day >= HUNDRED_PLAN_START and cap > PREVIOUS_RECIPIENT_TARGET:
+        # Nine daytime hours fit 100 starts without shortening the five-minute gap.
+        return ((9,14),(16,20)) if day.weekday()<4 else ((10,19),)
     if day.weekday()<4:return ((9,14),(17,18),(19,20))
     if day.weekday()==4:return ((10,14),(16,18))
     return ((10,14),(17,19))
 
-def in_campaign_window(stamp, *, starting=False):
+def in_campaign_window(stamp, cap=0, *, starting=False):
     local=stamp.astimezone(MSK)
-    for start,end in campaign_windows(local.date()):
+    for start,end in campaign_windows(local.date(), cap):
         if start<=local.hour<end:
             return not (starting and local.hour==end-1 and local.minute>=59)
     return False
@@ -717,12 +722,12 @@ def dispatch(db,j,c,asset):
     elif not production_enabled(db):return
     local=now().astimezone(MSK)
     if local.date()>date(2026,12,31):stop(db,j,'offer_expired');return
-    if not in_campaign_window(local):return
-    if j.state=='prepared' and not in_campaign_window(local,starting=True):return
+    cap = 50 if j.test else day_budget(db, j.segment, local)
+    if not in_campaign_window(local, cap, starting=j.state=='prepared'):return
     if not j.test and j.state=='prepared':
         if provider_retry_at(db, local):return
         used,_=daily_usage(db,now())
-        if used >= day_budget(db, j.segment, local):
+        if used >= cap:
             midnight = local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(timezone.utc)
             charged = select(Part.id).where(Part.recipient_id == j.id, Part.kind == 'text',
                                             Part.at >= midnight, ~Part.reason.startswith('preflight_'))
@@ -753,7 +758,6 @@ def dispatch(db,j,c,asset):
     pace=db.get(Control,'pace' if j.test else 'production-pace')
     if pace and now()<datetime.fromisoformat(pace.data['next']):return
     if not pace:pace=Control(id='pace' if j.test else 'production-pace',data={});db.add(pace)
-    cap=day_budget(db,j.segment,now()) if not j.test else 50
     override=db.get(Control,'daily-plan-'+now().astimezone(MSK).date().isoformat()) if not j.test else None
     if not j.test and local.date() >= PLAN_START:
         floor = max(300, int(override.data.get('minimum_gap_seconds', 0))) if override else 300
@@ -1021,7 +1025,10 @@ def day_budget(db,segment,stamp):
     midnight = datetime.combine(day, datetime.min.time(), MSK).astimezone(timezone.utc)
     yesterday = db.scalar(campaign_queue().with_only_columns(func.count(Recipient.id)).where(
         Recipient.sent_at >= midnight - timedelta(days=1), Recipient.sent_at < midnight))
-    cap = min(DAILY_RECIPIENT_TARGET, max(35, yesterday + 10))
+    if day >= HUNDRED_PLAN_START:
+        cap = min(DAILY_RECIPIENT_TARGET, yesterday + 10)
+    else:
+        cap = min(PREVIOUS_RECIPIENT_TARGET, max(35, yesterday + 10))
     if elapsed < len(ramp):
         cap = min(cap, ramp[elapsed])
     return min(cap, int(override.data['recipients'])) if override else cap
@@ -1029,7 +1036,7 @@ def day_budget(db,segment,stamp):
 def next_campaign_start(stamp, cap, minimum_gap=300):
     local = stamp.astimezone(MSK)
     midnight = local.replace(hour=0, minute=0, second=0, microsecond=0)
-    windows = campaign_windows(local.date())
+    windows = campaign_windows(local.date(), cap)
     total_hours = sum(end - start for start, end in windows)
     hours_before = 0
     for start, end in windows:
@@ -1113,7 +1120,8 @@ def queue_condition(db):
             return 'attention', 'only_review_remaining', 'Остались записи на проверке'
         return 'production', None, 'Очередь обработана'
     start_day = db.get(Control, 'production').data.get('start_day')
-    if (start_day and local.date().isoformat() < start_day) or not in_campaign_window(local):
+    cap = day_budget(db, segment, local)
+    if (start_day and local.date().isoformat() < start_day) or not in_campaign_window(local, cap):
         return 'production', None, 'Ожидает окна отправки'
     retry_at = provider_retry_at(db, local)
     if retry_at:
@@ -1122,7 +1130,7 @@ def queue_condition(db):
         return 'production', None, 'Ожидает подтверждения отправки'
     if not current:
         used, usage = daily_usage(db, local)
-        if used >= day_budget(db, segment, local):
+        if used >= cap:
             return 'production', None, 'Достигнут дневной лимит'
         limits = channel_budgets(db, local)
         available = {name for name, limit in limits.items() if usage[name] + 2 <= limit}
@@ -1250,13 +1258,15 @@ def production_tick(db,c,asset):
     local=now().astimezone(MSK)
     if local.date()>date(2026,12,31):
         notice(db,'offer-expired','MANSBAND · Очередь остановлена\nСрок исходных шаблонов закончился. Нужны новые утверждённые тексты и изображение.');return
-    if not in_campaign_window(local):return
-    if not in_campaign_window(local,starting=True):return
+    segment = active_segment(db)
+    if segment is None:return
+    cap = day_budget(db, segment, local)
+    if not in_campaign_window(local, cap, starting=True):return
     # No parallel bundle: finish or reconcile the current one first.
     pending=open_bundle(db)
     if pending or provider_retry_at(db, local):return
     first=db.get(Control,'segment-start-1')
-    pilot_day=active_segment(db)==1 and (not first or first.data['day']==local.date().isoformat())
+    pilot_day=segment==1 and (not first or first.data['day']==local.date().isoformat())
     used, channels = daily_usage(db,local)
     limits = channel_budgets(db,local)
     available = {name for name, limit in limits.items() if channels[name] + 2 <= limit}
@@ -1264,7 +1274,6 @@ def production_tick(db,c,asset):
     if not j:return
     ctl=db.get(Control,'production')
     if local.date()<date.fromisoformat(ctl.data['start_day']):return
-    cap=day_budget(db,j.segment,now())
     if used>=cap:return
     pace=db.get(Control,'production-pace')
     if pace and now()<datetime.fromisoformat(pace.data['next']):return
@@ -1444,14 +1453,18 @@ def queue_status(state: str='', page: int=1, segment: int=0, search: str=''):
         local=now().astimezone(MSK)
         day=max(local.date(),date.fromisoformat(start)) if start else local.date()
         next_window=None
+        day_start = datetime.combine(day, datetime.min.time(), MSK)
+        cap = day_budget(db,current,day_start) if current else 0
         for offset in range(2):
-            for hour,end in campaign_windows(day+timedelta(days=offset)):
-                candidate=datetime.combine(day+timedelta(days=offset),datetime.min.time(),MSK)+timedelta(hours=hour)
+            window_day = day_start + timedelta(days=offset)
+            window_cap = day_budget(db,current,window_day) if current and offset else cap
+            for hour,end in campaign_windows(window_day.date(), window_cap):
+                candidate=window_day+timedelta(hours=hour)
                 if candidate.date()>date(2026,12,31):continue
                 if candidate+timedelta(hours=end-hour)>local:
                     next_window=candidate.isoformat();break
             if next_window:break
-        return {'mode':queue_mode,'status':status,'segment':current,'day_budget':day_budget(db,current,datetime.combine(day,datetime.min.time(),MSK)) if current else 0,'today_started':used,
+        return {'mode':queue_mode,'status':status,'segment':current,'day_budget':cap,'today_started':used,
             'server_time':now().isoformat(),'start_day':start,'next_window':next_window,'offer_expired':local.date()>date(2026,12,31),
             'halt_reason':halt_reason,'segments':segments,'total':total,'page_size':50,
             'channel_usage':channels,'channel_budgets':channel_budgets(db,local),'purchase_sync_fresh':purchase_sync_fresh(db),

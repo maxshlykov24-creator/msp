@@ -606,22 +606,28 @@ def test_provider_error_keeps_original_scope_across_ticks(db,status,reason,block
 
 
 @pytest.mark.parametrize('day', range(7, 14))
-def test_full_week_has_70_spaced_slots_with_evening_capacity(day, monkeypatch):
+@pytest.mark.parametrize('cap', [70, 100])
+def test_full_week_has_spaced_slots_without_catch_up(day, cap, monkeypatch):
     stamp = datetime(2026, 12, day, tzinfo=m.MSK)
     monkeypatch.setattr(m.secrets, 'randbelow', lambda n: n - 1)
-    first, *rest = m.campaign_windows(stamp.date())
+    windows = m.campaign_windows(stamp.date(), cap)
+    first = windows[0]
     start = stamp + timedelta(hours=first[0])
     times = []
     while start.date() == stamp.date():
         times.append(start)
-        upcoming = m.next_campaign_start(start, 70)
+        upcoming = m.next_campaign_start(start, cap)
         assert upcoming - start >= timedelta(minutes=5)
         start = upcoming
-    assert len(times) == 70
-    assert all(m.in_campaign_window(t, starting=True) for t in times)
-    assert any(t.hour >= rest[-1][0] for t in times)
+    assert len(times) == cap
+    assert all(m.in_campaign_window(t, cap, starting=True) for t in times)
+    assert times[-1].hour == windows[-1][1] - 1
     late = stamp + timedelta(hours=first[1]-1, minutes=59)
-    assert m.next_campaign_start(late, 70).hour == rest[0][0]
+    upcoming = m.next_campaign_start(late, cap)
+    if len(windows) > 1:
+        assert upcoming.date() == stamp.date() and upcoming.hour == windows[1][0]
+    else:
+        assert upcoming.date() == stamp.date() + timedelta(days=1)
 
 
 def test_volume_recovers_from_real_sends_with_segment_ramp_and_no_rollover(db):
@@ -631,8 +637,31 @@ def test_volume_recovers_from_real_sends_with_segment_ramp_and_no_rollover(db):
         db.add(m.Recipient(person=str(n),segment=1,test=False,state='complete',snapshot={},sent_at=stamp-timedelta(days=1)))
     db.commit()
     assert m.day_budget(db, 1, stamp) == 70
-    assert m.day_budget(db, 1, stamp+timedelta(days=1)) == 35
+    assert m.day_budget(db, 1, stamp+timedelta(days=1)) == 10
     assert m.day_budget(db, 2, stamp) == 15
+
+
+def test_december_fourth_plan_counts_confirmed_people_and_keeps_lower_limits(db):
+    midnight = datetime(2026, 12, 3, 21, tzinfo=timezone.utc)  # 4 декабря по Москве
+    db.add(m.Control(id='segment-start-1',data={'day':'2026-11-11'}))
+    for n in range(110):
+        db.add(m.Recipient(person=str(n),segment=1,test=False,state='complete',snapshot={},
+                           sent_at=midnight-timedelta(hours=25)))
+    for n in range(2):
+        db.add(m.Recipient(person=f'today-{n}',segment=1,test=False,state='complete',snapshot={},
+                           sent_at=midnight-timedelta(minutes=1)))
+    db.commit()
+    assert m.day_budget(db,1,midnight-timedelta(seconds=1)) == 70
+    assert m.day_budget(db,1,midnight) == 12
+    for n in range(100):
+        db.add(m.Recipient(person=f'confirmed-{n}',segment=1,test=False,state='complete',snapshot={},sent_at=midnight))
+    db.commit()
+    tomorrow = midnight+timedelta(days=1)
+    assert m.day_budget(db,1,tomorrow) == 100
+    assert m.day_budget(db,2,tomorrow) == 15
+    db.add(m.Control(id='daily-plan-2026-12-05',data={'recipients':20}))
+    db.commit()
+    assert m.day_budget(db,1,tomorrow) == 20
 
 
 def test_working_channel_growth_includes_staff_and_has_a_ceiling(db):
