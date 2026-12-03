@@ -942,8 +942,8 @@ export function medianHours(rows, stages) {
   return medianSampleHours(samples);
 }
 
-export function callbackMetrics(snapshot, period, owner, final = false) {
-  const cutoff = Math.min(snapshot.through, final ? Infinity : period.cut - 1);
+export function callbackMetrics(snapshot, period, owner) {
+  const cutoff = Math.min(snapshot.through, period.cut - 1);
   const rows = snapshot.rows.filter(row => row.at >= period.from && row.at < period.cut &&
     (owner === "all" || row.owner === owner));
   const timely = (row, event) => event != null && event.at <= cutoff && event.at <= row.due;

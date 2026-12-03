@@ -133,7 +133,6 @@ function bounds() {
 }
 const modeOf = () => page === "general" && state.mode === "created" ? "sources" : "results";
 const ready = () => periodCovered(modeOf(), bounds(), meta.coverage);
-let callbackFinal = false;
 function replyListMeta(row, cutoff) {
   if (!row) return null;
   const { stat, max, mean, pending } = row;
@@ -643,10 +642,8 @@ function callHistory(period) {
   if (callPeriod.cut <= availableFrom) {
     return panel(title, "", `<p class="note">Звонки доступны с ${stamp(snapshot.from)} по ${stamp(snapshot.through)} МСК.</p>`);
   }
-  const stats = callbackMetrics(snapshot, callPeriod, state.manager, callbackFinal);
+  const stats = callbackMetrics(snapshot, callPeriod, state.manager);
   const totalMissed = snapshot.rows.filter(row => row.at >= availableFrom && row.at < callPeriod.cut).length;
-  const toggle = `<div class="seg">${[[false, "На конец периода"], [true, "Обработка по сроку"]].map(([value,label]) =>
-    `<button aria-pressed="${callbackFinal === value}" ${reg(() => { callbackFinal = value; render(); })}>${label}</button>`).join("")}</div>`;
   const kinds = {attempt:"Перезвон",late:"Поздний перезвон",incoming:"Клиент позвонил сам"};
   const who = id => qualityManagers.find(([user]) => user === id)?.[1] ?? (id ? "Сотрудник №" + id : "Ответственный не установлен");
   const showCalls = (title, rows) => show(title, rows.length ? fmt(rows.length) + " звонков" : "", rows.map(row => {
@@ -663,26 +660,25 @@ function callHistory(period) {
     ? `Данные с ${stamp(availableFrom)} по ${stamp(callPeriod.cut - 1)} МСК.` : "";
   const stale = Date.now() - snapshot.through > 26 * 3600000;
   const notice = [coverage, stale ? "Обновление задержано." : ""].filter(Boolean).join(" ");
-  return panel(title, "По дате звонка и ответственному в amoCRM.", `${notice ? `<p class="note">${notice}</p>` : ""}${toggle}<div class="metrics">${cards.map(([name,key,ratio]) => {
+  return panel(title, "По дате звонка и ответственному в amoCRM. Статус на конец периода.", `${notice ? `<p class="note">${notice}</p>` : ""}<div class="metrics">${cards.map(([name,key,ratio]) => {
     const sub = key === "missed" && state.manager !== "all" ? `из ${fmt(totalMissed)} за период` : null;
     return metric(name, fmt(stats[key].length), ratio ? percent(stats[key].length,stats.missed.length) + " от пропущенных" : sub, () => showCalls(name, stats[key]));
   }).join("")}</div>`);
 }
 
 const currentSlaStyles = `
-.sla-overview{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.35fr);gap:14px;margin:12px 0}
+.sla-overview{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:12px 0}
 body.report .sla-overview>.panel{margin:0;min-width:0}
 .sla-heading{display:grid;gap:3px}
 #sla-current .note,#sla-period .note{margin:0}
-.sla-actions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
-#sla-period .sla-actions{grid-template-columns:repeat(2,minmax(0,1fr))}
+.sla-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
 .sla-count{display:flex;flex-direction:column;justify-content:space-between;align-items:flex-start;gap:6px;min-width:0;min-height:78px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--panel2);color:var(--text);text-align:left}
 .sla-count span{font-size:15px;line-height:1.25}
 .sla-count strong{font-size:28px;line-height:1.1;font-variant-numeric:tabular-nums}
 #sla-period .sla-count strong{font-size:32px}
 .sla-count:hover,.sla-count:focus-visible{border-color:var(--mute)}
 @media(max-width:900px){.sla-overview{grid-template-columns:minmax(0,1fr);gap:10px}}
-@media(max-width:520px){.sla-actions{grid-template-columns:repeat(2,minmax(0,1fr))}.sla-actions>:nth-child(3){grid-column:1/-1;flex-direction:row;align-items:center;min-height:52px}.sla-count{min-height:68px;padding:8px 10px}}
+@media(max-width:520px){.sla-count{min-height:68px;padding:8px 10px}}
 `;
 
 function slaPanel() {
@@ -700,14 +696,7 @@ function slaPanel() {
     return state.reasonMode==="exclude"?!matches:matches;
   };
   const late = rows => rows.filter(r => included(r) && Math.floor(r.due/1000) < Math.floor(s.at/1000));
-  const disputed=new Map();
-  for(const item of s.issues.filter(included)){
-    const key=item.lead_id || item.number || item.reason;
-    const existing=disputed.get(key);
-    if(existing)existing.reason+=" · "+item.reason;
-    else disputed.set(key,{...item});
-  }
-  const categories = [["Задачи",late(s.tasks)],["Этапы",late(s.stages)],["Карточки на уточнение",[...disputed.values()]]];
+  const categories = [["Задачи", late(s.tasks)], ["Этапы", late(s.stages)]];
   function rowsView(name,rows) {
     const sorted = [...rows].sort((a,b) => (a.due??0)-(b.due??0) || Number(a.lead_id)-Number(b.lead_id));
     const details = sorted.map(r => {
