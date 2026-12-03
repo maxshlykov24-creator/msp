@@ -50,7 +50,7 @@ const mailingStates: Record<string, string> = {
 };
 const labels: Record<string, string> = {
   ...mailingStates,
-  all: "Рабочие заявки", won: "Успех по заявкам формы", open: "В работе", lost: "Провал",
+  all: "Рабочие заявки", won: "Заявки формы в «Успехе»", open: "В работе", lost: "Провал",
   buyer: "Купили после отправки", reply: "Ответили", delivery_issue: "Проблемы отправки",
   duplicate: "Повторные отправки", repeat_request: "Повторные заявки", payment_issue: "Расхождения оплаты",
   tests: "Тестовые заявки", history: "Отправки вне списка формы", attention: "Все случаи для проверки",
@@ -198,6 +198,10 @@ export function FridayReport({ report: latest }: { report: FridaySnapshot }) {
   const [page, setPage] = useState(1);
   const titles = { ...labels, ...Object.fromEntries(report.pipelines.map(p => [p.view, "Успех · " + p.name])) };
   const count = (key: string) => report.stats[key] ?? 0;
+  const recipientShare = (key: string) => {
+    const value = report.stats[key];
+    return value != null && report.sent_people ? percent(value, report.sent_people) + " получателей" : "";
+  };
   const go = (key: string, next: typeof tab = "list") => {
     setPinned(next === "overview" ? null : report);
     setTab(next); setView(key); setSearch(""); setPage(1);
@@ -219,19 +223,20 @@ export function FridayReport({ report: latest }: { report: FridaySnapshot }) {
     {report.stale && <p className="mail-feedback" role="status">Обновление задержано. Показан проверенный срез за {date(report.source_at)} МСК.</p>}
     {tab === "overview" ? <div className="mail-content">
       <div className="mail-metrics" aria-label="Результаты FRIDAY">
-        <button className="mail-metric" onClick={() => go("won")}><span>{titles.won}</span>
-          <strong>{count("won")}</strong><small>{percent(count("won"), count("all"))} от {count("all")} рабочих заявок</small></button>
+        <div className="mail-metric"><span>Получатели рассылки</span>
+          <strong>{report.sent_people ?? "—"}</strong><small>С подтверждённой отправкой</small></div>
         {["received", "reply", "buyer"].map(key => <button className="mail-metric" key={key} onClick={() => go(key)}>
           <span>{titles[key]}</span><strong>{report.stats[key] ?? "—"}</strong>
-          <small>{key === "buyer" && report.sent_people ? percent(count(key), report.sent_people) + " · «Успех» в любой воронке" :
-            key === "buyer" ? "«Успех» в любой воронке" :
-            key === "reply" ? percent(count(key), report.sent_people ?? 0) + " от отправленных" : "Wazzup"}</small>
+          <small>{key === "buyer" ? [recipientShare(key), "«Успех» в любой воронке"].filter(Boolean).join(" · ") :
+            key === "reply" ? recipientShare(key) : "По подтверждениям Wazzup"}</small>
         </button>)}
       </div>
-      <section className="mail-panel"><h3>Успех по воронкам</h3>
-        {report.pipelines.length ? group(report.pipelines.map(p => p.view)) : <p>Успешных сделок пока нет.</p>}</section>
+      <section className="mail-panel"><h3>{titles.won}</h3>
+        <p>Текущий этап в amoCRM независимо от отправки. Всего заявок формы: {count("all")}.</p>
+        <button className="mail-result" onClick={() => go("won")}><span>Всего в «Успехе»</span><strong>{count("won")}</strong></button>
+        {group(report.pipelines.map(p => p.view))}</section>
       <section className="mail-panel"><h3>Доставка промокода</h3>
-        {report.sent_people != null && <p>Уникальных получателей с отправкой: {report.sent_people}</p>}{group(["received", "sent_only", "failed", "uncertain", "missing", "pending", "before_launch", "after_end"].filter(k => count(k) > 0))}</section>
+        {group(["received", "sent_only", "failed", "uncertain", "missing", "pending", "before_launch", "after_end"].filter(k => count(k) > 0))}</section>
       <section className="mail-panel"><h3>Требуют внимания</h3>{group(attention.slice(1), "attention")}</section>
     </div> : <div className="mail-content">
       <div className="mail-list-filters"><label>{tab === "attention" ? "Причина проверки" : "Показатель"}
