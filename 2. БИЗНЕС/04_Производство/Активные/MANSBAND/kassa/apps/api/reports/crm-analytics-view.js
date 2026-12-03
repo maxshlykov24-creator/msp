@@ -669,11 +669,33 @@ function callHistory(period) {
   }).join("")}</div>`);
 }
 
+const currentSlaStyles = `
+#sla-current{display:flex;flex-wrap:wrap;align-items:center;gap:4px 20px;padding:7px 14px}
+.sla-heading{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px}
+#sla-current .note{margin:0}
+.sla-actions{display:flex;align-items:center;flex-wrap:wrap}
+.sla-count{display:inline-flex;align-items:center;gap:8px;min-height:40px;padding:4px 11px;border-radius:6px;font-size:14px;color:var(--text)}
+.sla-count:hover,.sla-count:focus-visible{background:var(--panel2)}
+.sla-count strong{font-variant-numeric:tabular-nums;color:var(--mute)}
+.sla-count strong.has-items{color:var(--text)}
+@media(max-width:700px){
+  #sla-current{padding:9px 12px;gap:2px}
+  .sla-heading,.sla-actions{width:100%}
+  .sla-actions{display:grid;grid-template-columns:auto auto minmax(0,1fr)}
+  .sla-count{min-height:44px;padding:3px 6px}
+}
+@media(max-width:420px){
+  .sla-actions{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .sla-count{justify-content:space-between}
+  .sla-count:last-child{grid-column:1/-1;border-top:1px solid var(--line);border-radius:0}
+}
+`;
+
 function slaPanel() {
   requestSla();
-  const renderPanel = body => `<section class="panel" id="sla-current"><h2>Сейчас просрочено</h2>${body}</section>`;
+  const renderPanel = (note, controls = "") => `<section class="panel" id="sla-current"><style>${currentSlaStyles}</style><div class="sla-heading"><h2>Сейчас просрочено</h2><p class="note">${note}</p></div>${controls}</section>`;
   const s = currentSlaSnapshot;
-  if (!s) return renderPanel(`<p class="note">${s === undefined ? "Загрузка среза…" : "Свежий срез недоступен."}</p>`);
+  if (!s) return renderPanel(s === undefined ? "Загрузка среза…" : "Свежий срез недоступен.");
   const included = r => {
     if(state.manager !== "all" && Number(r.owner)!==Number(state.manager))return false;
     const card=s.cards?.[r.lead_id];
@@ -703,8 +725,10 @@ function slaPanel() {
     show(name,stamp(s.at),details || empty("По выбранному ответственному записей нет."));
   }
   const info=stamp(s.at)+" МСК"+(s.stale?" · обновление задержано":"");
-  const controls = categories.map(([name, rows]) => metric(name, fmt(rows.length), null, () => rowsView(name, rows))).join("");
-  return renderPanel(`<p class="note">${info}</p><div class="metrics sla-current">${controls}</div>`);
+  const controls = categories.map(([name, rows]) =>
+    `<button type="button" class="sla-count" ${reg(() => rowsView(name, rows))}><span>${name}</span><strong${rows.length ? ' class="has-items"' : ""}>${fmt(rows.length)}</strong></button>`
+  ).join("");
+  return renderPanel(info, `<div class="sla-actions">${controls}</div>`);
 }
 function overdueHistory(picked, period) {
   const matches = owner => state.manager === "all" || owner === state.manager;
