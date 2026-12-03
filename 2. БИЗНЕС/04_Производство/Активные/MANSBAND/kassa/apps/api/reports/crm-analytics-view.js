@@ -872,7 +872,7 @@ function dailyQueueChart(trail) {
     <div><span>Изменение к ${esc(shortDate(first.at))}</span><strong>${queueSigned(change)}<small>${baseline}</small></strong></div>
     <div><span>Максимум</span><strong>${fmt(maximum.ids.length)} <small>${esc(shortDate(maximum.at))}</small></strong></div>
   </div>` : "";
-  return `<section class="panel qd" aria-labelledby="qd-title"><style>${queueDayStyles}</style>
+  return `<section class="panel qd" aria-labelledby="qd-title">
     <h2 id="qd-title">Очередь по дням</h2>
     ${summary}
     <div class="qd-scroll"><div class="qd-series" style="min-width:${trail.length * (scrollable ? 22 : 13) + 33}px">
@@ -946,7 +946,26 @@ document.addEventListener("keydown", event => {
   if (next !== i || bars[i].getAttribute("aria-pressed") !== "true") bars[next].click();
 });
 
-const queueDayStyles = `
+const queueStyles = `
+#live-queue{gap:8px;padding:12px 16px}
+.queue-live-head{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:4px 12px}
+.queue-live-total{display:inline-flex;align-items:center;gap:6px;min-height:36px;padding:4px 10px;white-space:nowrap;justify-self:end}
+.queue-live-total strong{font-variant-numeric:tabular-nums}
+#live-queue .stack{gap:4px}
+#live-queue .bar-row{grid-template-columns:minmax(0,1fr) minmax(48px,24%) auto;min-height:36px;padding:6px 10px;gap:4px 12px}
+#live-queue .bar-row .track{grid-column:2;grid-row:1;height:4px}
+#live-queue .bar-row .alignr{grid-column:3;grid-row:1;flex-direction:row;align-items:baseline;justify-content:flex-end;gap:6px;white-space:nowrap;text-align:right}
+#live-queue .bar-row .alignr b{min-width:3ch}
+#live-queue .bar-row .alignr small{min-width:5ch}
+@media(max-width:560px){
+  #live-queue{padding-inline:12px}
+  .queue-live-head{grid-template-columns:minmax(0,1fr) auto;column-gap:8px}
+  .queue-live-head .note{grid-column:1/-1;grid-row:2}
+  .queue-live-total{grid-column:2;grid-row:1;min-height:44px}
+  #live-queue .bar-row{grid-template-columns:minmax(0,1fr) auto;min-height:44px;padding-inline:8px;column-gap:8px}
+  #live-queue .bar-row .track{grid-column:1/-1;grid-row:2}
+  #live-queue .bar-row .alignr{grid-column:2}
+}
 .qd-head{display:flex;align-items:center;justify-content:space-between;gap:8px 14px;flex-wrap:wrap}
 .qd-head h2,.qd-head h3,.qd h4{margin:0}
 .qd-head p.note{margin:2px 0 0}
@@ -1007,7 +1026,7 @@ const queueDayStyles = `
 `;
 
 function queueReport() {
-  const current = liveQueue();
+  const current = `<style>${queueStyles}</style>` + liveQueue();
   if (!meta.queueComplete) return current + empty("История очереди прочитана не полностью.");
   const period = bounds();
   if (period.from >= period.cut) return current + uncovered();
@@ -1040,9 +1059,17 @@ function liveQueue() {
   if (!rows) return '<section id="live-queue" class="panel"><h2>Открытые сделки</h2><p class="note">Срез недоступен.</p></section>';
   const label = live ? "Данные на" : "Последний годовой срез на";
   const byStage = queueGroups(rows, deal => deal.stage || "Этап не установлен");
-  return `<section id="live-queue" class="panel"><h2>Открытые сделки</h2><p class="note">${label} ${stamp(at)} МСК${snapshot?.stale ? " · обновление задержано" : ""}</p>
-    <div class="metrics">${metric("Всего",fmt(rows.length),null,() => rowsDialog("Открытые сделки",rows))}</div>
-    <div class="stack">${byStage.map(([name,records]) => barRow(name,records.length,rows.length,() => rowsDialog(name,records))).join("")}</div></section>`;
+  return `<section id="live-queue" class="panel">
+    <div class="queue-live-head">
+      <h2>Открытые сделки</h2>
+      <p class="note">${label} ${stamp(at)} МСК${snapshot?.stale ? " · обновление задержано" : ""}</p>
+      <button type="button" class="link queue-live-total" ${reg(() => rowsDialog("Открытые сделки", rows))}>
+        <span>Всего</span><strong>${fmt(rows.length)}</strong>
+      </button>
+    </div>
+    ${byStage.length ? `<div class="stack">${byStage.map(([name, records]) =>
+      barRow(name, records.length, rows.length, () => rowsDialog(name, records))).join("")}</div>` : ""}
+  </section>`;
 }
 function kassaLine() {
   const cases = meta.kassaCases ?? { onlyKassa: [], closedOpen: [], amoMissing: [] };
