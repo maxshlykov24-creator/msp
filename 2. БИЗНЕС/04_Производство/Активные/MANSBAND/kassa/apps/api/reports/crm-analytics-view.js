@@ -4,9 +4,7 @@ const tz = meta.timeZone;
 const deals = window.SNAPSHOT.deals;
 const byId = new Map(deals.map((deal) => [deal.id, deal]));
 const builtAt = Date.parse(meta.builtAt);
-const badge = document.querySelector(".demo");
-if (badge && meta.accepted) badge.remove();
-else if (badge) badge.textContent = "Сверка не закрыта";
+document.querySelector(".demo")?.remove();
 const fmt = (value) => new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 1 }).format(value);
 const plural = (count, one, few, many) => { const n = Math.abs(count) % 100; const n1 = n % 10; if (n > 10 && n < 20) return many; if (n1 === 1) return one; if (n1 > 1 && n1 < 5) return few; return many; };
 const percent = (part, whole) => whole ? fmt(100 * part / whole) + "%" : "—";
@@ -118,8 +116,10 @@ const empty = (text) => `<div class="empty"><strong>Нет записей</stron
 const coveragePeriod = meta.range ?? meta.week;
 const presetBounds = (kind, date) => periodBounds(kind, date, builtAt, tz, meta.weekStartsOn);
 const queuePeriod = { kind: "week", date: builtAt - 1, range: null };
+const logisticsDefaultLane = "on";
+const logisticsState = { kind: "week", date: builtAt - 1, range: null, lane: logisticsDefaultLane, selection: "presence" };
 const queueFrom = meta.queueArchiveFrom ?? coveragePeriod.from;
-const periodState = () => page === "queue" ? queuePeriod : state;
+const periodState = () => page === "queue" ? queuePeriod : page === "log" ? logisticsState : state;
 function bounds() {
   const { kind, date, range } = periodState();
   const period = range ?? presetBounds(kind, date);
@@ -127,7 +127,6 @@ function bounds() {
 }
 const modeOf = () => page === "general" && state.mode === "created" ? "sources" : "results";
 const ready = () => periodCovered(modeOf(), bounds(), meta.coverage);
-let logisticsSelection = "closed";
 let callbackFinal = false;
 function replyListMeta(row, cutoff) {
   if (!row) return null;
@@ -239,14 +238,18 @@ function home() {
   const period = { from, to, cut: Math.min(to, builtAt) };
   const covered = periodCovered("results", period, meta.coverage);
   const closed = covered ? cohort(deals, "results", period, {}) : [];
-  const logistics = chain("logistics", state.lane, new Set(meta.liveStages));
-  const logReport = logisticsFunnel(deals, state.lane, logistics, period);
-  const goal = logReport.goal;
-  const delivered = logReport.analysis.find(row => row.stage === goal)?.visited;
+  const logPeriod = presetBounds("week", builtAt - 1);
+  const logCovered = periodCovered("results", logPeriod, meta.coverage);
+  const logistics = chain("logistics", logisticsDefaultLane, new Set(meta.liveStages));
+  const shipped = logCovered && logisticsFunnel(deals, logisticsDefaultLane, logistics, logPeriod)
+    .analysis.find(row => row.stage === "Отправлен");
+  const logCaption = !logCovered ? "Неделя вне среза" : shipped
+    ? `На этапе «Отправлен» за неделю с ${dateFmt(logPeriod.from)}`
+    : "Этап «Отправлен» отсутствует";
   const queue = meta.queueComplete ? queueAt(deals, builtAt) : [];
   const trail = archivedQueue();
   const crm = openButton("general", "entry hero", `<h2>CRM</h2><div class="cardfoot"><div><div class="big">${covered ? fmt(closed.length) : "—"}</div><div class="caption">${covered ? "завершено за прошлую неделю" : "период вне среза"}</div></div></div>`);
-  const log = openButton("log", "entry log", `<h2>Логистика</h2><div class="cardfoot"><div><div class="big">${covered && delivered ? fmt(delivered.length) : "—"}</div><div class="caption">${esc(CHANNEL[state.lane] + " · " + (goal || "цель не найдена в живой воронке"))}</div></div></div>`);
+  const log = openButton("log", "entry log", `<h2>Логистика</h2><div class="cardfoot"><div><div class="big">${shipped ? fmt(shipped.visited.length) : "—"}</div><div class="caption">${esc(logCaption)}</div></div></div>`);
   const sent = mailingOverview.sent == null ? "—" : fmt(mailingOverview.sent);
   const mailingCard = `<h2>Рассылки</h2><div class="cardfoot"><div><div class="big" id="mailing-overview-value">${sent}</div><div class="caption" id="mailing-overview-caption">${mailingOverviewCaption()}</div></div></div>`;
   const mailings = embedded
@@ -255,13 +258,13 @@ function home() {
   return `<div class="cards overview-cards">${crm}${log}${mailings}</div>` +
     openButton("queue", "entry wide", `<h2>Сейчас в работе</h2><div class="flex">${spark(trail.map((point) => point.ids.length))}<strong class="big">${meta.queueComplete ? fmt(queue.length) : "—"}</strong></div>`);
 }
-function segment(key, options) {
+function segment(key, options, target = state) {
   return `<div class="seg">${options.map(([value, label]) => {
-    const target = key === "kind" ? periodState() : state;
     const active = target[key] === value && (key !== "kind" || !target.range);
     return `<button type="button" aria-pressed="${active}" ${reg(() => {
       if (key === "kind") {
         if (target === state && (state.range || value === "year")) state.date = builtAt;
+        if (target === logisticsState && (target.range || value === "year")) target.date = builtAt - 1;
         target.range = null;
       }
       target[key] = value;
@@ -285,18 +288,19 @@ function shift(dir) {
   }
   render();
 }
-function laneFilter() {
-  return segment("lane", [["off", "Офлайн"], ["on", "Онлайн"]]);
+function laneFilter(target = state) {
+  return segment("lane", [["off", "Офлайн"], ["on", "Онлайн"]], target);
 }
 function toolbar() {
   const period = bounds();
+  const target = periodState();
   const queue = page === "queue";
   const min = dayKey(queue ? queueFrom : coveragePeriod.from);
   const max = dayKey((queue ? builtAt : Math.min(builtAt, coveragePeriod.to)) - 1);
   const current = { from: dayKey(period.from), to: dayKey(Math.max(period.from, period.cut - 1)) };
-  const backDisabled = (!queue && state.range) || period.from <= (queue ? queueFrom : coveragePeriod.from) ? "disabled" : "";
-  const forwardDisabled = (!queue && state.range) || period.to >= builtAt ? "disabled" : "";
-  const presets = segment("kind", [["day", "День"], ["week", "Неделя"], ["month", "Месяц"], ["year", "Год"]]);
+  const backDisabled = (!queue && target.range) || period.from <= (queue ? queueFrom : coveragePeriod.from) ? "disabled" : "";
+  const forwardDisabled = (!queue && target.range) || period.to >= builtAt ? "disabled" : "";
+  const presets = segment("kind", [["day", "День"], ["week", "Неделя"], ["month", "Месяц"], ["year", "Год"]], target);
   const fields = [["from", "От"], ["to", "До"]].map(([key, label]) =>
     `<label class="range-date"><span>${label}</span><input class="date" type="date" name="${key}" min="${min}" max="${max}" value="${esc(current[key])}" required></label>`
   ).join("");
@@ -310,7 +314,7 @@ function toolbar() {
         <div class="range-dates">${fields}</div>
       </div>
     </div>
-    ${page === "log" ? laneFilter() : ""}
+    ${page === "log" ? laneFilter(logisticsState) : ""}
   </div>`;
 }
 function dateBounds(value) {
@@ -721,12 +725,12 @@ function dealCount(rows) {
 function funnelReport(logistics) {
   const period = bounds();
   if (!periodCovered("results", period, meta.coverage)) return uncovered();
-  const stages = chain(logistics ? "logistics" : "effect", state.lane, new Set(meta.liveStages));
+  const lane = logistics ? logisticsState.lane : state.lane;
+  const stages = chain(logistics ? "logistics" : "effect", lane, new Set(meta.liveStages));
   let filters = "", aside = [], report;
   if (logistics) {
-    filters = `<div class="seg">${[["closed","По дате завершения"],["presence","Находились на этапе"]].map(([value,label]) =>
-      `<button aria-pressed="${logisticsSelection === value}" ${reg(() => { logisticsSelection = value; render(); })}>${label}</button>`).join("")}</div>`;
-    report = logisticsFunnel(deals, state.lane, stages, period, logisticsSelection);
+    filters = segment("selection", [["presence", "Находились на этапе"], ["closed", "По дате завершения"]], logisticsState);
+    report = logisticsFunnel(deals, lane, stages, period, logisticsState.selection);
   } else {
     const selection = crmSelection(laneFilter());
     filters = selection.filters;
@@ -1090,7 +1094,7 @@ function render() {
     (inCrm ? `<nav class="subnav" aria-label="Отчёты CRM">${[["general", "Общая статистика"], ["quality", "Качество"], ["effect", "Эффективность"]].map(([key, label]) => `<button data-page="${key}" ${page === key ? 'aria-current="page"' : ""}>${label}</button>`).join("")}</nav>` : "") +
     (report ? toolbar() : "") + content() + `<footer class="footer"><div class="flex">
       <button type="button" class="link" id="reading-guide" ${reg(showReadingGuide)}>Как читать</button>
-      <button type="button" class="link" data-page="review">${meta.accepted ? "Границы среза" : "Сверка не закрыта"}</button>
+      <button type="button" class="link" data-page="review">Границы среза</button>
     </div><span>${stamp(builtAt)} МСК</span></footer>`;
   if (page === "queue") {
     const chart = app.querySelector(".qd-scroll");
