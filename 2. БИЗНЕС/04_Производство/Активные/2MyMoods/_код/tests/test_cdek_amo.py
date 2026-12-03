@@ -194,6 +194,74 @@ class TestCdekAmo(unittest.TestCase):
             self.lead()['custom_fields_values'][0]['values'][0]['value']='0000099'
             m.route(h,'GET');self.assertEqual(h.code,404)
 
+    def test_existing_links_migrate_once_without_moving_a_historical_sale(self):
+        self.car.data = order('DELIVERED', [1])
+        m.put('hold:100', TRACK)
+        self.batch()
+        state = m.get(100)
+        for kind, fid in m.DOCUMENT_FIELDS.items():
+            old = f'{m.BASE}{m.PREFIX}/doc/100/{UID}/{kind}'
+            state['owned'][str(fid)] = old
+            row = next(r for r in self.lead()['custom_fields_values'] if r['field_id'] == fid)
+            row['values'][0]['value'] = old
+        m.put(100, state)
+        m.enqueue([100])
+        self.assertEqual(self.batch(False)['actions'], {'fields': 1})
+        patch_body = self.api.writes[-1]
+        self.assertEqual(set(patch_body), {'custom_fields_values'})
+        self.assertEqual({r['field_id'] for r in patch_body['custom_fields_values']}, {m.INVOICE, m.BARCODE})
+        self.assertEqual(self.batch()['actions'], {'unchanged': 1})
+        self.assertEqual(self.lead()['status_id'], SENT)
+
+    def test_forwarded_links_work_only_for_the_current_number_field_and_document(self):
+        self.batch()
+        urls = m.fields(self.lead())
+        class Guest:
+            headers = {'Host': m.DOCUMENT_HOST}
+            def _send(h, code, body, *args): h.code, h.body = code, body
+            def _json(h, code, body): h.code, h.body = code, body
+        guest = Guest()
+        def open_link(url):
+            guest.path = m.PREFIX + m.urllib.parse.urlsplit(url).path
+            self.assertTrue(m.route(guest, 'GET'))
+            return guest.code
+        with patch.object(m, 'amo_client', return_value=self.api) as crm_client, patch.object(m, 'printed', return_value=b'%PDF-fixture'):
+            self.assertEqual(open_link(urls[m.INVOICE].replace('invoice.pdf', 'barcode.pdf')), 404)
+            crm_client.assert_not_called()
+            for fid in (m.INVOICE, m.BARCODE):
+                self.assertEqual(open_link(urls[fid]), 200)
+                self.assertEqual(guest.body, b'%PDF-fixture')
+            self.assertEqual(len(self.api.writes), 1)
+            self.lead()['status_id'] = m.WON
+            self.assertEqual(open_link(urls[m.INVOICE]), 200)
+            self.lead()['status_id'] = SENT
+            self.lead()['custom_fields_values'][0]['values'][0]['value'] = '0014444444'
+            self.assertEqual(open_link(urls[m.INVOICE]), 404)
+            self.car.data['cdek_number'] = '0014444444'
+            self.car.data['uuid'] = '73d278aa-a8dc-4fb8-bf1a-211677387550'
+            self.batch()
+            self.assertEqual(open_link(urls[m.BARCODE]), 404)
+            new_link = m.fields(self.lead())[m.BARCODE]
+            self.assertEqual(open_link(new_link), 200)
+            row = next(r for r in self.lead()['custom_fields_values'] if r['field_id'] == m.BARCODE)
+            row['values'].clear()
+            self.assertEqual(open_link(new_link), 404)
+
+    def test_pending_print_is_reused_and_pdf_is_not_written_to_disk(self):
+        from unittest.mock import Mock
+        carrier = Mock()
+        carrier.fetch.side_effect = [
+            {'entity': {'uuid': UID}}, {'entity': {'statuses': [{'code': 'PROCESSING'}]}},
+            {'entity': {'statuses': [{'code': 'READY'}]}}, b'%PDF-body', b'%PDF-body',
+            m.SyncError('cdek_http_404'),
+        ]
+        self.assertIsNone(m.printed(carrier, UID, 'invoice'))
+        self.assertEqual(m.printed(carrier, UID, 'invoice'), b'%PDF-body')
+        self.assertEqual(m.printed(carrier, UID, 'invoice'), b'%PDF-body')
+        self.assertIsNone(m.printed(carrier, UID, 'invoice'))
+        self.assertFalse(m.get('print:' + UID + ':invoice'))
+        self.assertEqual(list(m.ROOT.glob('*.pdf')), [])
+
 
 if __name__ == '__main__':
     unittest.main()

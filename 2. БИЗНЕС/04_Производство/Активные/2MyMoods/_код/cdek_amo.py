@@ -15,7 +15,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
 from pathlib import Path
 
 from cdek_sync import SyncError, carrier_result
@@ -29,19 +28,15 @@ FIELD_TYPES = {TRACK: ('Трек-номер', 'text'),
                DATE: ('Дата доставки', 'date')}
 BASE = 'https://d-2my.ru'
 PREFIX = '/integrations/cdek/amo'
+DOCUMENT_HOST = '201.51.29.229.sslip.io'
+DOCUMENT_BASE = f'https://{DOCUMENT_HOST}/cdek'
+DOCUMENT_FIELDS = {'invoice': INVOICE, 'barcode': BARCODE}
+DOCUMENT_TOKEN = r'[A-Za-z0-9_-]{32}'
 MSK = dt.timezone(dt.timedelta(hours=3))
 ROOT = Path(os.environ.get('CDEK_AMO_STATE', '/var/lib/2my-cdek/amo'))
 UID = r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
 CRM_GATE = threading.Lock()
 next_crm_request = 0.0
-
-
-def atomic(path, data):
-    tmp = path.with_name(path.name + '.' + uuid.uuid4().hex)
-    with tmp.open('xb') as f:
-        os.chmod(tmp, 0o600)
-        f.write(data)
-    tmp.replace(path)
 
 
 @contextlib.contextmanager
@@ -264,13 +259,24 @@ def normalized(key, val):
     return str(val or '')
 
 
-def desired(carrier, lid, number):
+def document_links(lid, owned):
+    links = {}
+    for kind, fid in DOCUMENT_FIELDS.items():
+        prefix = f'{DOCUMENT_BASE}/{lid}/'
+        suffix = f'/{kind}.pdf'
+        current = owned.get(fid, '')
+        if re.fullmatch(re.escape(prefix) + DOCUMENT_TOKEN + re.escape(suffix), current):
+            links[fid] = current
+        else:
+            links[fid] = prefix + secrets.token_urlsafe(24) + suffix
+    return links
+
+
+def desired(carrier, lid, number, owned):
     entity = carrier.order(number)
     status, day, handed = delivery(entity)
-    prefix = f"{BASE}{PREFIX}/doc/{lid}/{entity['uuid']}/"
     point = carrier.pickup(entity.get('delivery_point'))
-    return entity['uuid'], handed, {INVOICE: prefix + 'invoice', BARCODE: prefix + 'barcode',
-                                    STATUS: status, POINT: point, DATE: day}
+    return entity['uuid'], handed, {**document_links(lid, owned), STATUS: status, POINT: point, DATE: day}
 
 
 def fresh(api, lid):
@@ -340,7 +346,7 @@ def sync_one(api, carrier, lead, duplicates, apply):
         return 'empty'
     if not re.fullmatch(r'[0-9]{5,20}', number) or number in duplicates:
         raise SyncError('duplicate_or_invalid_track')
-    uid, handed, target = desired(carrier, lid, number)
+    uid, handed, target = desired(carrier, lid, number, owned)
     if state.get('uuid') and state['uuid'] != uid:
         raise SyncError('shipment_identity_changed')
     changes = {}
@@ -401,7 +407,8 @@ def batch(api, carrier, stages, hourly, apply):
                     vals = fields(lead)
                 except SyncError:
                     continue
-                if all(normalized(k, vals.get(k)) == v for k, v in managed_values(saved.get('owned', {})).items()):
+                if (all(vals.get(fid, '').startswith(DOCUMENT_BASE + '/') for fid in DOCUMENT_FIELDS.values())
+                        and all(normalized(k, vals.get(k)) == v for k, v in managed_values(saved.get('owned', {})).items())):
                     settled.add(lid)
     needs_index = hourly or any(lid not in settled and active(l) and source(l) for lid, l in candidates.items())
     indexed = open_shipments(api, stages) if needs_index else {}
@@ -451,19 +458,13 @@ def batch(api, carrier, stages, hourly, apply):
     return result
 
 def printed(carrier, uid, kind):
-    """Reuse the print job across requests. Refresh on the next access after an hour."""
+    """Keep only the carrier job reference. Serve PDF bytes from CDEK on demand."""
     key = 'print:' + uid + ':' + kind
-    pdf = ROOT / (uid + '-' + kind + '.pdf')
     with (ROOT / (uid + '-' + kind + '.lock')).open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if pdf.is_file() and time.time() - pdf.stat().st_mtime < 3600:
-            with pdf.open('rb') as f:
-                data = f.read()
-            if data.startswith(b'%PDF-'):
-                return data
         endpoint = '/print/' + ('orders' if kind == 'invoice' else 'barcodes')
         job = get(key, {})
-        if not job or time.time() - job['at'] > 900:
+        if not job or time.time() - job['at'] > (3600 if job.get('ready') else 900):
             body = {'orders': [{'order_uuid': uid}], 'copy_count': 1}
             if kind == 'barcode':
                 body['format'] = 'A4'
@@ -474,22 +475,24 @@ def printed(carrier, uid, kind):
             job = {'id': jid, 'at': time.time()}
             put(key, job)
         try:
-            status = carrier.fetch(endpoint + '/' + job['id'])
-            stages = {s['code'] for s in (status.get('entity') or {}).get('statuses') or []}
-            if 'INVALID' in stages or any(r.get('errors') for r in status.get('requests') or []):
-                put(key, {})
-                raise SyncError('print_rejected')
-            if not stages.intersection({'READY', 'FORMED'}):
-                return None
+            if not job.get('ready'):
+                status = carrier.fetch(endpoint + '/' + job['id'])
+                stages = {s['code'] for s in (status.get('entity') or {}).get('statuses') or []}
+                if 'INVALID' in stages or any(r.get('errors') for r in status.get('requests') or []):
+                    put(key, {})
+                    raise SyncError('print_rejected')
+                if not stages.intersection({'READY', 'FORMED'}):
+                    return None
             data = carrier.fetch(endpoint + '/' + job['id'] + '.pdf', pdf=True)
         except SyncError as e:
-            if e.code == 'cdek_http_404':
+            if e.code in ('cdek_http_404', 'cdek_http_410'):
                 put(key, {})
+                return None
             raise
         if not data.startswith(b'%PDF-'):
             raise SyncError('invalid_pdf')
-        atomic(pdf, data)
-        put(key, {})
+        if not job.get('ready'):
+            put(key, dict(job, ready=True))
         return data
 
 
@@ -518,10 +521,53 @@ def hook_secret():
     return (ROOT / 'hook.key').read_text().strip()
 
 
+def send_print(handler, uid, kind):
+    data = printed(Carrier(), uid, kind)
+    headers = [('Referrer-Policy', 'no-referrer'), ('X-Robots-Tag', 'noindex, nofollow, noarchive')]
+    if data is None:
+        page = '<meta charset=utf-8><meta http-equiv=refresh content=3><title>Документ СДЭК</title>СДЭК готовит PDF…'
+        handler._send(202, page.encode(), 'text/html; charset=utf-8', headers + [('Retry-After', '3')])
+    else:
+        handler._send(200, data, 'application/pdf', headers + [('Content-Disposition', f'inline; filename="cdek-{kind}.pdf"')])
+
+
+def shared_document(handler, method, path):
+    # Caddy forwards only /cdek/* on the existing HTTPS host to this route.
+    match = re.fullmatch(re.escape(PREFIX) + r'/cdek/([1-9][0-9]{0,14})/(' + DOCUMENT_TOKEN + r')/(invoice|barcode)\.pdf', path)
+    if method != 'GET' or not match or handler.headers.get('Host', '').lower() != DOCUMENT_HOST:
+        handler._json(404, {})
+        return
+    lid, token, kind = match.groups()
+    link = f'{DOCUMENT_BASE}/{lid}/{token}/{kind}.pdf'
+    fid = DOCUMENT_FIELDS[kind]
+    try:
+        state = get(lid, {})
+        issued = [state.get(k, {}).get(str(fid), '') for k in ('owned', 'pending')]
+        if (not any(hmac.compare_digest(link.encode(), v.encode()) for v in issued)
+                or not state.get('uuid') or not state.get('number')
+                or state.get('error') in ('duplicate_or_invalid_track', 'existing_waybill_conflict', 'shipment_identity_changed')):
+            handler._json(404, {})
+            return
+        # A forwarded URL stops here as soon as the CRM number or document field changes,
+        # including before the worker consumes the webhook. A closed sale can still print.
+        lead = fresh(amo_client(), int(lid))
+        vals = fields(lead)
+        if (lead.get('pipeline_id') != SALES or lead.get('is_deleted') or vals.get(TRACK) != state['number']
+                or vals.get(fid) != link):
+            handler._json(404, {})
+            return
+        send_print(handler, state['uuid'], kind)
+    except (SyncError, OSError, ValueError, sqlite3.Error):
+        handler._json(503, {'error': 'document_temporarily_unavailable'})
+
+
 def route(handler, method):
     path = urllib.parse.urlsplit(handler.path).path
     if not path.startswith(PREFIX + '/'):
         return False
+    if path.startswith(PREFIX + '/cdek/'):
+        shared_document(handler, method, path)
+        return True
     if path.startswith(PREFIX + '/hook/'):
         supplied = path.removeprefix(PREFIX + '/hook/')
         if method != 'POST' or not hmac.compare_digest(supplied.encode(), hook_secret().encode()):
@@ -569,12 +615,7 @@ def route(handler, method):
         if lead.get('pipeline_id') != SALES or lead.get('is_deleted') or fields(lead).get(TRACK) != state.get('number'):
             handler._json(404, {})
             return True
-        data = printed(Carrier(), uid, kind)
-        if data is None:
-            handler._send(202, '<meta charset=utf-8><meta http-equiv=refresh content=3>СДЭК готовит PDF…'.encode(),
-                          'text/html; charset=utf-8', [('Retry-After', '3')])
-        else:
-            handler._send(200, data, 'application/pdf', [('Content-Disposition', f'inline; filename="cdek-{kind}.pdf"')])
+        send_print(handler, uid, kind)
     except (SyncError, OSError, ValueError, sqlite3.Error):
         handler._json(503, {'error': 'document_temporarily_unavailable'})
     return True

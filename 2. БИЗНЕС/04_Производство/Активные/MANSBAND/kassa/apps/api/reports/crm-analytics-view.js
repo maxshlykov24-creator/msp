@@ -476,7 +476,7 @@ function crmSelection(extraFilter = "") {
   const filters = outcomeBar(candidates, mode, period, crmFilters(rows, mode), extraFilter);
   return { mode, period, picked, filters };
 }
-function metric(name, value, sub, fn, tone = "") { return `<button class="metric" ${reg(fn)}><span>${name}</span><strong class="${tone}">${value}</strong><small>${sub}</small></button>`; }
+function metric(name, value, sub, fn, tone = "") { return `<button class="metric" ${reg(fn)}><span>${name}</span><strong class="${tone}">${value}</strong>${sub == null ? "" : `<small>${sub}</small>`}</button>`; }
 const closedPanels = new Set();
 function collapsiblePanel(id, title, body, className = "") {
   return `<details class="panel report-panel ${className}" data-panel="${id}" ${closedPanels.has(id) ? "" : "open"}><summary><h2>${title}</h2></summary><div class="report-panel-body">${body}</div></details>`;
@@ -628,8 +628,8 @@ function slaPanel(day){
   }
   const manager=state.manager==="all"?"все ответственные":qualityManagers.find(([id])=>id===state.manager)?.[1];
   const info=stamp(s.at)+" · 7 воронок · "+esc(manager||"ответственный")+(s.stale?" · обновление задержано":"");
-  const controls=categories.map(([name,rows])=>metric(name,fmt(rows.length),"",()=>rowsView(name,rows))).join("");
-  return panel(title,"",'<p class="note">'+info+'</p><div class="metrics">'+controls+'</div>');
+  const controls=categories.map(([name,rows])=>metric(name,fmt(rows.length),day?"":null,()=>rowsView(name,rows))).join("");
+  return panel(title,"",`<p class="note">${info}</p><div class="metrics${day?"":" sla-current"}">${controls}</div>`);
 }
 function qualityReport() {
   const consultantControl = selectFilter("manager", "Консультант", qualityOptions);
