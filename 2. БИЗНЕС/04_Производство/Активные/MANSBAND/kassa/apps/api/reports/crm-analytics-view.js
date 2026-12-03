@@ -14,7 +14,7 @@ const dateFmt = (ms, month = "short") => new Intl.DateTimeFormat("ru-RU", { time
 const stamp = (ms) => `${dateFmt(ms)} · ${new Intl.DateTimeFormat("ru-RU", { timeZone: tz, hour: "2-digit", minute: "2-digit" }).format(ms)}`;
 const CHANNEL = { off: "Офлайн", on: "Онлайн", unknown: "Канал не определён" };
 const touchText = { yes: "С касанием", no: "Без касания", unknown: "Касание не определено" };
-const titles = { home: "Статистика", quality: "Качество работы", general: "Общая статистика", effect: "Эффективность", log: "Логистика", queue: "Сейчас в работе", review: "Границы среза" };
+const titles = { home: "Статистика", quality: "Качество работы", general: "Общая статистика", effect: "Эффективность", log: "Логистика", queue: "Сейчас в работе" };
 const icons = { crm: '<path d="M4 19V5m0 14h16M8 15v-4m5 4V7m5 8v-6"/>', log: '<path d="M3 6h11v10H3zM14 10h4l3 4v2h-7z"/><circle cx="7" cy="18" r="2"/><circle cx="18" cy="18" r="2"/>', queue: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 4v16m4-11h5m-5 4h3"/>', right: '<path d="m9 5 7 7-7 7"/>', left: '<path d="m15 5-7 7 7 7"/>', goods: '<path d="m3 8 9-5 9 5v9l-9 5-9-5zM3 8l9 5 9-5m-9 5v9"/>', users: '<circle cx="10" cy="8" r="3"/><path d="M3 20v-2a7 7 0 0 1 14 0v2m-1-15a3 3 0 0 1 0 6m3 3c1 .8 2 2.5 2 5"/>', quality: '<path d="m3 12 4 0 3-7 4 14 3-7h4"/>', general: '<path d="M3 5h18l-7 8v5l-4 2v-7z"/>', effect: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="4"/><path d="m12 12 8-8"/>' };
 const ic = (name) => `<svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${icons[name] ?? ""}</svg>`;
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
@@ -54,6 +54,11 @@ addEventListener("hashchange", () => { if (!embedded) nav(standalonePage(), fals
 addEventListener("message", event => {
   if (!embedded || event.source !== parent || event.data?.type !== "kassa-report-set-page" ||
       typeof event.data.page !== "string") return;
+  if (event.data.page === "review") {
+    nav("home", false);
+    parent.postMessage({ type: "kassa-report-page", page: "home" }, "*");
+    return;
+  }
   nav(event.data.page, false);
   if (event.data.page === "home" && event.data.mailingOverview === true) requestMailingOverview();
 });
@@ -1092,23 +1097,6 @@ function liveQueue() {
       barRow(name, records.length, rows.length, () => rowsDialog(name, records))).join("")}</div>` : ""}
   </section>`;
 }
-function kassaLine() {
-  const cases = meta.kassaCases ?? { onlyKassa: [], closedOpen: [], amoMissing: [] };
-  if (meta.kassa === "checked") return "Продажи кассы за период среза сверены.";
-  if (meta.kassa === "mismatch") return `Касса расходится с amo: только в кассе ${fmt(cases.onlyKassa.length)}, сделка вне среза amo ${fmt(cases.amoMissing.length)}, касса закрыта при открытой сделке ${fmt(cases.closedOpen.length)}, при провале в amo ${cases.closedLost ? fmt(cases.closedLost.length) : "не проверено"}.`;
-  return "Продажи кассы за период среза недоступны для сверки.";
-}
-function review() {
-  const digest = meta.digest?.complete
-    ? `<p class="note">Сейчас просрочено: задачи ${fmt(meta.digest.tasks)}, этапы ${fmt(meta.digest.stages)}.</p>`
-    : `<p class="note">Сейчас просрочено в этот срез не вошло. Список открытых задач собран не полностью.</p>`;
-  const blockers = meta.blockers?.length ? `<ul class="reasonlist">${meta.blockers.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>` : `<p class="note">Список расхождений среза пуст.</p>`;
-  const fields = meta.fieldProblems?.length ? `<p class="note">${meta.fieldProblems.map((item) => esc(item)).join("<br>")}</p>` : "";
-  return panel("Статус сверки", meta.reopen?.note ?? "", blockers + fields + digest) +
-    panel("Время ответа", "", meta.chat === "wazzup" ? `<p class="note aside">Сообщения Wazzup. Звонки не входят.</p>` : `<p class="note">${QUALITY_SOURCES.response.reason}</p>`) +
-    panel("Касса", "", `<p class="note">${kassaLine()}</p>`) +
-    `<p class="note">Период среза: ${esc(coveragePeriod.label)}. Закрыто ${fmt(coveragePeriod.closed)}, создано ${fmt(coveragePeriod.created)}. Расхождений с фильтром amo: ${fmt(coveragePeriod.discrepancies)}. Расхождений чекбокса «Целевой»: ${fmt(coveragePeriod.checkbox)}. Сдвоенных карточек: ${fmt(coveragePeriod.duplicates)}.</p>`;
-}
 function uncovered() { return `<div class="empty"><strong>Этот период в срезе не собран</strong>Доступен период ${esc(coveragePeriod.label)}.</div>`; }
 function render() {
   for (const panel of app.querySelectorAll("details[data-panel]")) {
@@ -1121,12 +1109,11 @@ function render() {
   const inCrm = ["quality", "general", "effect"].includes(page);
   const report = inCrm || ["log", "queue"].includes(page);
   const crumbs = embedded ? "" : `<nav class="crumbs" aria-label="Путь раздела"><span>Касса</span>${ic("right")}${page === "home" ? "<b>Статистика</b>" : `<button data-page="home">Статистика</button>${ic("right")}<b>${titles[page]}</b>`}</nav>`;
-  const content = { home, quality: qualityReport, general: generalReport, effect: () => funnelReport(false), log: () => funnelReport(true), queue: queueReport, review }[page];
+  const content = { home, quality: qualityReport, general: generalReport, effect: () => funnelReport(false), log: () => funnelReport(true), queue: queueReport }[page];
   app.innerHTML = crumbs + `<header class="intro"><h1>${titles[page]}</h1></header>` +
     (inCrm ? `<nav class="subnav" aria-label="Отчёты CRM">${[["general", "Общая статистика"], ["quality", "Качество"], ["effect", "Эффективность"]].map(([key, label]) => `<button data-page="${key}" ${page === key ? 'aria-current="page"' : ""}>${label}</button>`).join("")}</nav>` : "") +
     (report ? toolbar() : "") + content() + `<footer class="footer"><div class="flex">
       <button type="button" class="link" id="reading-guide" ${reg(showReadingGuide)}>Как читать</button>
-      <button type="button" class="link" data-page="review">Границы среза</button>
     </div><span>${stamp(builtAt)} МСК</span></footer>`;
   if (page === "queue") {
     const chart = app.querySelector(".qd-scroll");

@@ -87,7 +87,7 @@ function connectReportCalendar(html: string): string {
   </script></body>`);
 }
 
-const reportPages = ["home", "general", "quality", "effect", "log", "queue", "review"] as const;
+const reportPages = ["home", "general", "quality", "effect", "log", "queue"] as const;
 type ReportPage = typeof reportPages[number];
 export type AnalyticsPage = ReportPage | "mailings";
 function isReportPage(value: unknown): value is ReportPage {
@@ -223,7 +223,7 @@ function CrmReport({ page }: { page: ReportPage | null }) {
     if (html) showPage();
   }, [html, showPage]);
 
-  const datedPage = page && page !== "home" && page !== "review";
+  const datedPage = page && page !== "home";
   return <section className="analytics-screen">
     {datedPage && date && <DatePicker
       key={date.field}
