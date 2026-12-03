@@ -584,6 +584,7 @@ async function run(){
       }
       ledger.through = now;
       write(file, ledger);
+      write("crm-queue-day-" + ymd(now) + ".json", {at:now, queue});
       write("stage-sla-current.json",snapshot);
       write("stage-sla-day-"+ymd(now)+".json",snapshot);
     }

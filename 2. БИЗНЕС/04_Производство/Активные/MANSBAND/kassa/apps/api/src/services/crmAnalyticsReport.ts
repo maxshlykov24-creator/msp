@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 export type CrmAnalyticsMode = "demo" | "review" | "live";
@@ -50,5 +50,12 @@ export function readCrmAnalytics(file = snapshotPath()): { mode: CrmAnalyticsMod
     try { extra[key] = JSON.parse(readFileSync(path.join(path.dirname(file), name), "utf8")); }
     catch { extra[key] = null; }
   }
+  const folder = path.dirname(file);
+  const queueDays: Record<string, unknown> = {};
+  for (const name of readdirSync(folder).filter(name => /^crm-queue-day-\d{4}-\d{2}-\d{2}\.json$/.test(name)).sort().slice(-366)) {
+    try { queueDays[name.slice(14, -5)] = JSON.parse(readFileSync(path.join(folder, name), "utf8")); }
+    catch { continue; }
+  }
+  extra.queueDays = queueDays;
   return renderCrmAnalytics({ ...snapshot, meta: { ...snapshot.meta, ...extra } }, files);
 }

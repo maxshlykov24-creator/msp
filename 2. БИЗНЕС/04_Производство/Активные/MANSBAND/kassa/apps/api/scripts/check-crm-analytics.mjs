@@ -6,6 +6,8 @@ import {
   overdueTasks, periodBounds, periodCovered, qualOutsideTarget, queueArchiveStart, queueAt, queueHistory, stageAt, zonedParts, zonedTimeToUtc,
 } from "../reports/crm-analytics-calc.mjs";
 import { collectTouch } from "./crm-analytics-touch.mjs";
+import { makeCallSnapshot } from "./crm-analytics-calls.mjs";
+import { callbackMetrics } from "../reports/crm-analytics-calc.mjs";
 
 const TZ = "Europe/Moscow";
 const users = new Map([[1, "Менеджер"]]);
@@ -469,3 +471,26 @@ assert.equal(overdueTasks([openTask],TZ,atMsk("01","23:59:59")).length,0);
 assert.equal(overdueTasks([openTask],TZ,atMsk("02","00:00:00")).length,1);
 
 assert.equal(overdueTasks([openTask],TZ,atMsk("01","23:59:59")+999).length,0);
+
+const callDay = Date.parse("2026-12-02T00:00:00+03:00");
+const callHour = 3600000;
+const note = (id, hours, inbound, status, kind = "contacts", entity = 1) => ({ kind, note: {
+  id, entity_id: entity, note_type: inbound ? "call_in" : "call_out",
+  created_at: (callDay + hours * callHour) / 1000, created_by: 2, responsible_user_id: 1,
+  params: { uniq: id, source: "Телфин", call_status: status, phone: "+79990000001", duration: 12 },
+} });
+const calls = makeCallSnapshot([note("a",22,true,6),note("a",22,true,6,"leads",4),note("b",23,true,6),
+  note("first",23.5,false,6),note("second",32,false,4),note("retry",33,false,4),
+  note("no-link",36,true,4),note("test",38,true,6,"leads",9)],
+{from:callDay,through:callDay + 50*callHour,testLeadIds:new Set([9])});
+const callPeriod = {from:callDay,cut:callDay + 24*callHour};
+const sameDay = callbackMetrics(calls,callPeriod,"all");
+assert.deepEqual(sameDay.missed.map(row => row.id),["in:a","in:b"]);
+assert.equal(sameDay.attempted.length,1);
+assert.equal(sameDay.reached.length,0);
+assert.equal(sameDay.pending.length,1);
+const finalCalls = callbackMetrics(calls,callPeriod,1,true);
+assert.equal(finalCalls.attempted.length,2);
+assert.equal(finalCalls.reached.length,2);
+assert.equal(finalCalls.missed[0].due,callDay+47*callHour);
+assert.equal(new Set(finalCalls.missed.flatMap(row=>row.history.map(event=>event.id))).size,4);

@@ -359,7 +359,8 @@ def details(db, key, view='all', page=1, segment=0, lead=0):
             conditions.append('Один раз на сделку. Промокод до '+templates.FRIDAY_UNTIL.strftime('%d.%m.%Y'))
     return dict(item=item,at=stamp,stats=stats,segments=list(segments.values()),conditions=conditions,
                 purchase_at=last,purchase_known=purchase_known,reply_partial=kind=="promo",
-                **({'stale':stale,'people_rows':outcomes,'payment_at':payment_at} if collection else {}),
+                **({'stale':stale,'people_rows':outcomes,'payment_at':payment_at,
+                    'sent_people':snapshot.get('sent_people', {}).get('collection')} if collection else {}),
                 source_at=vk.instant(vk_snapshot.get("through")) if is_vk else snapshot.get('at') or stamp,
                 purchase_rule=mailing_outcomes.PURCHASE_RULE if collection else ('Заказ создан и оплачен по данным кассы и МойСклад, отгрузка проведена. Заказ и отгрузка после сообщения. '
                                + ('Связь по сделке или однозначному покупателю.' if audience else 'Связь по той же сделке amoCRM.')

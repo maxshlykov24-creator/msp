@@ -221,18 +221,19 @@ export function FridayReport({ report: latest }: { report: FridaySnapshot }) {
     {tab === "overview" ? <div className="mail-content">
       <div className="mail-metrics" aria-label="Результаты FRIDAY">
         <button className="mail-metric" onClick={() => go("won")}><span>Успех в CRM</span>
-          <strong>{percent(count("won"), count("all"))}</strong><small>{count("won")} из {count("all")} рабочих заявок</small></button>
+          <strong>{count("won")}</strong><small>{percent(count("won"), count("all"))} от {count("all")} рабочих заявок</small></button>
         {["received", "reply", "buyer", "paid_buyer"].map(key => <button className="mail-metric" key={key} disabled={key === "paid_buyer" && report.stats[key] == null} onClick={() => go(key)}>
           <span>{titles[key]}</span><strong>{report.stats[key] ?? "—"}</strong>
-          <small>{key === "reply" ? "уникальных получателей с ответом" :
-            key === "buyer" ? "по этапам amoCRM, без подтверждения оплаты" :
-            key === "paid_buyer" ? report.stats[key] == null ? "Сверка оплаты недоступна" : "по документам кассы и МоегоСклада" : "по данным Wazzup"}</small>
+          <small>{(key === "reply" || key === "buyer") && report.stats[key] != null
+            ? percent(count(key), report.sent_people ?? 0) + " от отправленных" :
+            key === "paid_buyer" && report.stats[key] == null ? "Сверка оплаты недоступна" :
+            key === "paid_buyer" ? "Касса и МойСклад" : "Wazzup"}</small>
         </button>)}
       </div>
       <section className="mail-panel"><h3>Успех по воронкам</h3>
         {report.pipelines.length ? group(report.pipelines.map(p => p.view)) : <p>Успешных сделок пока нет.</p>}</section>
       <section className="mail-panel"><h3>Доставка промокода</h3>
-        {report.sent_people != null && <p>Подтверждена отправка {report.sent_people} уникальным получателям.</p>}{group(["received", "sent_only", "failed", "uncertain", "missing", "pending", "before_launch", "after_end"].filter(k => count(k) > 0))}</section>
+        {report.sent_people != null && <p>Уникальных получателей с отправкой: {report.sent_people}</p>}{group(["received", "sent_only", "failed", "uncertain", "missing", "pending", "before_launch", "after_end"].filter(k => count(k) > 0))}</section>
       <section className="mail-panel"><h3>Требуют внимания</h3>{group(attention.slice(1), "attention")}</section>
     </div> : <div className="mail-content">
       <div className="mail-list-filters"><label>{tab === "attention" ? "Причина проверки" : "Показатель"}

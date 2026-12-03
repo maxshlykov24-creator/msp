@@ -91,9 +91,11 @@ function CampaignOverview({ report, openList }: { report: Report; openList: (res
         const value = report.stats[key];
         let foot = value == null ? "Нет данных" : "";
         if (key === "sent") foot = "из " + count.format(report.stats.all ?? 0);
-        else if (value != null && report.stats.sent) foot = ratio.format(value / report.stats.sent) + " от отправленных";
-        if (key === "buyer" && isCollection(report) && value != null) foot = "по этапам amoCRM, без подтверждения оплаты";
-        if (key === "paid_buyer") foot = value == null ? "Сверка оплаты недоступна" : "по документам кассы и МоегоСклада";
+        else if (value != null) {
+          const basis = isCollection(report) ? report.sent_people : report.stats.sent;
+          foot = basis ? ratio.format(value / basis) + " от отправленных" : "—";
+        }
+        if (key === "paid_buyer") foot = value == null ? "Сверка оплаты недоступна" : "Касса и МойСклад";
         return <button key={key} type="button" className="mail-metric" disabled={value == null} onClick={() => openList(key)}>
           <span>{resultLabel(key, report)}</span>
           <strong>{value == null ? "—" : count.format(value)}</strong>

@@ -17,15 +17,6 @@ const stamp = (ms) => `${dateFmt(ms)} · ${new Intl.DateTimeFormat("ru-RU", { ti
 const CHANNEL = { off: "Офлайн", on: "Онлайн", unknown: "Канал не определён" };
 const touchText = { yes: "С касанием", no: "Без касания", unknown: "Касание не определено" };
 const titles = { home: "Статистика", quality: "Качество работы", general: "Общая статистика", effect: "Эффективность", log: "Логистика", queue: "Сейчас в работе", review: "Границы среза" };
-const intro = {
-  home: "Цифры этого среза из amoCRM.",
-  quality: "",
-  general: "",
-  effect: "",
-  log: "",
-  queue: "",
-  review: "",
-};
 const icons = { crm: '<path d="M4 19V5m0 14h16M8 15v-4m5 4V7m5 8v-6"/>', log: '<path d="M3 6h11v10H3zM14 10h4l3 4v2h-7z"/><circle cx="7" cy="18" r="2"/><circle cx="18" cy="18" r="2"/>', queue: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 4v16m4-11h5m-5 4h3"/>', right: '<path d="m9 5 7 7-7 7"/>', left: '<path d="m15 5-7 7 7 7"/>', goods: '<path d="m3 8 9-5 9 5v9l-9 5-9-5zM3 8l9 5 9-5m-9 5v9"/>', users: '<circle cx="10" cy="8" r="3"/><path d="M3 20v-2a7 7 0 0 1 14 0v2m-1-15a3 3 0 0 1 0 6m3 3c1 .8 2 2.5 2 5"/>', quality: '<path d="m3 12 4 0 3-7 4 14 3-7h4"/>', general: '<path d="M3 5h18l-7 8v5l-4 2v-7z"/>', effect: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="4"/><path d="m12 12 8-8"/>' };
 const ic = (name) => `<svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${icons[name] ?? ""}</svg>`;
 const esc = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char]));
@@ -248,8 +239,7 @@ function home() {
     ? `<button type="button" class="entry mailings" ${reg(() => parent.postMessage({ type: "kassa-report-mailings" }, "*"))}>${mailingCard}</button>`
     : `<a class="entry mailings" href="https://mansband-kassa.ru/#crm-analytics/mailings">${mailingCard}</a>`;
   return `<div class="cards overview-cards">${crm}${log}${mailings}</div>` +
-    openButton("queue", "entry wide", `<div class="cardtitle"><div><h2>Сейчас в работе</h2></div></div><div class="flex">${spark(trail.map((point) => point.ids.length))}<strong class="big">${meta.queueComplete ? fmt(queue.length) : "—"}</strong></div>`) +
-    `<h2 class="sectiontitle">Следующие разделы</h2><div class="futuregrid">${["Товары", "Консультанты"].map((label) => `<div class="future"><h3>${label}</h3><span class="chip">В планах</span></div>`).join("")}</div>`;
+    openButton("queue", "entry wide", `<h2>Сейчас в работе</h2><div class="flex">${spark(trail.map((point) => point.ids.length))}<strong class="big">${meta.queueComplete ? fmt(queue.length) : "—"}</strong></div>`);
 }
 function segment(key, options) {
   return `<div class="seg">${options.map(([value, label]) => {
@@ -306,7 +296,7 @@ function toolbar() {
         <div class="range-dates">${fields}</div>
       </div>
     </div>
-    ${page === "log" ? laneFilter() + '<span class="periodlabel">На этапе за период</span>' : ""}
+    ${page === "log" ? laneFilter() : ""}
   </div>`;
 }
 function dateBounds(value) {
@@ -682,8 +672,7 @@ function slaPanel(day){
     }).join("");
     show(name,stamp(s.at),details || empty("По выбранному ответственному записей нет."));
   }
-  const manager=state.manager==="all"?"все ответственные":qualityManagers.find(([id])=>id===state.manager)?.[1];
-  const info=stamp(s.at)+" · 7 воронок · "+esc(manager||"ответственный")+(s.stale?" · обновление задержано":"");
+  const info=stamp(s.at)+" МСК"+(s.stale?" · обновление задержано":"");
   const controls=categories.map(([name,rows])=>metric(name,fmt(rows.length),day?"":null,()=>rowsView(name,rows))).join("");
   return renderPanel(`<p class="note">${info}</p><div class="metrics${day?"":" sla-current"}">${controls}</div>`);
 }
@@ -697,60 +686,23 @@ function qualityReport() {
   const manager = qualityScope(period.from);
   const group = picked.map(deal => ({
     ...deal,
-    tasks: deal.tasks.filter(task => manager.ids.has(task.responsibleId)),
     messages: deal.messages?.filter(message => message.at < period.cut) ?? null,
   }));
-  const tasks = overdueTasks(group, tz, period.cut);
-  const stages = overdueStages(group.filter(deal => manager.ids.has(deal.ownerId)), period.cut);
   const replies = responseSummary(group, tz, manager);
   const audit = replyAudit(group, tz, manager);
-  const tasksReady = meta.tasksAvailable !== false && group.every(deal => deal.tasksComplete !== false);
   const missingChats = group.filter(deal => !Array.isArray(deal.messages)).length;
   const chatReady = meta.chat === "wazzup" && !missingChats;
   const chatGap = missingChats ? `Нет журнала Wazzup у сделок: ${fmt(missingChats)}` : QUALITY_SOURCES.response.reason;
-  const taskDeals = tasks.map(row => row.deal);
-  const stageDeals = stages.overdue.map(row => row.deal);
   const cards = [
     metric("Ответы клиентам", chatReady ? fmt(replies.count) : "—", chatReady ? dealCount(replies.deals) : chatGap, () => chatReady ? openReplyList("Ответы клиентам", audit) : missingSource("Ответы клиентам", chatGap)),
     metric("Среднее время ответа", chatReady ? (replies.mean == null ? "—" : fmt(replies.mean) + " мин") : "нет источника", chatReady ? (replies.count ? fmt(replies.count) + " " + plural(replies.count, "ответ", "ответа", "ответов") + " · 10–23 МСК" : "нет ответов") : chatGap, () => chatReady ? openReplyList("Ответы Wazzup", audit) : missingSource("Среднее время ответа", chatGap)),
     metric("Долгие ответы", chatReady ? fmt(audit.slow.length) : "—", chatReady ? (audit.slow.length ? `от ${fmt(Math.ceil(audit.cutoff))} мин или без ответа` : "все ответы короче порога") : chatGap, () => chatReady ? openReplyList("Долгие ответы", audit, true) : missingSource("Долгие ответы", chatGap), audit.slow.length ? "bad" : ""),
-    metric("Просроченные задачи", tasksReady ? fmt(tasks.length) : "—", tasksReady ? dealCount(taskDeals) : "история недоступна", () => tasksReady ? occurrenceList("Просроченные задачи", taskDeals, "задача", "задачи", "задач") : missingSource("Просроченные задачи", "История задач неполная.")),
-    metric("Просроченные этапы", fmt(stages.overdue.length), dealCount(stageDeals), () => occurrenceList("Просроченные этапы", stageDeals, "этап", "этапа", "этапов")),
   ];
-  const quiet = [];
-  if (stages.missing.length) quiet.push(`без сохранённого срока ${fmt(stages.missing.length)}`);
-  if (chatReady && replies.pending) quiet.push(`серий без ответа ${fmt(replies.pending)}`);
-  return sections + panel("Ответы в Wazzup", "", `<div class="metrics">${cards.slice(0,3).join("")}</div>${chatReady && replies.pending ? `<p class="note">Серий без ответа ${fmt(replies.pending)}</p>` : ""}`);
+  return sections + panel("Ответы в Wazzup", "", `<div class="metrics">${cards.join("")}</div>${chatReady && replies.pending ? `<p class="note">Серий без ответа ${fmt(replies.pending)}</p>` : ""}`);
 }
 function dealCount(rows) {
   const n = new Set(rows.map(deal => deal.id)).size;
   return fmt(n) + " " + plural(n, "сделка", "сделки", "сделок");
-}
-function occurrenceList(title, records, one, few, many) {
-  const counts = new Map();
-  for (const deal of records) counts.set(deal, (counts.get(deal) ?? 0) + 1);
-  list(title, [...counts.keys()], "", deal => {
-    const count = counts.get(deal);
-    return { html: fmt(count) + " " + plural(count, one, few, many) };
-  });
-}
-function groupPanel(title, rows, tasks = false) {
-  const groups = new Map();
-  for (const row of rows) {
-    const name = tasks ? row.task.name : row.stage;
-    const stage = tasks ? taskStage(row.deal, row.task) : null;
-    const key = JSON.stringify([name, stage]);
-    if (!groups.has(key)) groups.set(key, { name, stage, deals: [] });
-    groups.get(key).deals.push(row.deal);
-  }
-  const entries = [...groups.values()].sort((a, b) => b.deals.length - a.deals.length);
-  const buttons = entries.map(({ name, stage, deals }) => {
-    const open = stage
-      ? () => occurrenceList(name + " · " + stage.name, deals, "задача", "задачи", "задач")
-      : () => occurrenceList(name, deals, "этап", "этапа", "этапов");
-    return barRow(name, deals.length, rows.length, open, stage ? "" : dealCount(deals), stage);
-  });
-  return collapsiblePanel(tasks ? "overdue-tasks" : "overdue-stages", title, buttons.length ? `<div class="stack">${buttons.join("")}</div>` : empty("Таких записей нет."));
 }
 function funnelReport(logistics) {
   const period = bounds();
@@ -801,10 +753,12 @@ const queueAgeBands = [
   ["30 дней и больше", Infinity],
 ];
 const queueSigned = value => value === 0 ? "0" : (value > 0 ? "+" : "−") + fmt(Math.abs(value));
-const queueRows = point => point.ids.map(id => byId.get(id)).filter(Boolean);
+const queueRows = point => point.queue
+  ? point.queue.map(row => ({...byId.get(row.id),...row,savedStage:row.stage}))
+  : point.ids.map(id => byId.get(id)).filter(Boolean);
 const queueDayNumber = at => Date.parse(dayKey(at) + "T00:00:00Z") / 86400000;
 const queueAge = (deal, at) => queueDayNumber(at) - queueDayNumber(deal.created);
-const queueStage = (deal, at) => (at === builtAt ? deal.stage : stageAt(deal, at)) || "Этап не восстановлен";
+const queueStage = (deal, at) => deal.savedStage || (at === builtAt ? deal.stage : stageAt(deal, at)) || "Этап не восстановлен";
 const queueDateShort = new Intl.DateTimeFormat("ru-RU", { timeZone: tz, day: "numeric", month: "short" });
 
 function queueGroups(records, labelFor) {
@@ -972,7 +926,7 @@ function queueDayDetail(trail, selected, choose) {
       ${prev ? `<p class="note">${queueSigned(records.length - priorRecords.length)} к концу предыдущего дня${compare ? "" : " по восстановленной истории"}</p>` : ""}</div>
       ${trail.length > 1 ? `<div class="qd-steps"><button type="button" class="step" data-qd-prev aria-label="Предыдущий день" ${index === 0 ? "disabled" : ""} ${reg(() => choose(trail[index - 1], "[data-qd-prev]"))}>${ic("left")}</button>
       <button type="button" class="step" data-qd-next aria-label="Следующий день" ${index === trail.length - 1 ? "disabled" : ""} ${reg(() => choose(trail[index + 1], "[data-qd-next]"))}>${ic("right")}</button></div>` : ""}</div>
-    ${selected.uncertain ? `<p class="note">Состав не восстановлен по ${fmt(selected.uncertain)} заявкам. Они не входят в число на графике.</p>` : ""}
+    <p class="note">${selected.partial ? "Текущий день на " + stamp(selected.at) + " МСК" : selected.queue ? "Сохранённый срез на " + stamp(selected.at) + " МСК" : "Восстановлено по истории CRM"}.${selected.uncertain ? ` Не удалось подтвердить ${fmt(selected.uncertain)} заявок.` : ""}</p>
     ${flow}
     ${records.length ? `<div class="qd-breakdown"><div><h4>По этапам${compare ? " · изменение за день" : ""}</h4>
       ${stages.slice(0, model.expanded ? stages.length : 5).map(([name, group]) => groupButton(name, group, compare ? group.length - (priorStages.get(name)?.length ?? 0) : null)).join("")}
@@ -1057,8 +1011,13 @@ function queueReport() {
   if (period.from >= period.cut) return current + uncovered();
   const key = `${period.from}/${period.cut}`;
   if (dailyQueueState.key !== key) {
-    const trail = meta.yearCoverage ? dailyQueueHistory(deals, period, tz, builtAt)
+    const history = meta.yearCoverage ? dailyQueueHistory(deals, period, tz, builtAt)
       : archivedQueue().filter(point => point.at >= period.from && point.at < period.cut);
+    const trail = history.map(point => {
+      const saved = meta.queueDays?.[dayKey(point.at)];
+      if (point.partial || !Array.isArray(saved?.queue) || saved.at > point.at || point.at - saved.at > 10 * 60000) return point;
+      return {...point,at:saved.at,queue:saved.queue,ids:saved.queue.map(row=>row.id),uncertain:0};
+    });
     if (!meta.yearCoverage && period.cut === builtAt && dayKey(builtAt) === dayKey(builtAt - 1)) {
       trail.push({ at: builtAt, ids: queueAt(deals, builtAt).map(deal => deal.id), partial: true });
     }
@@ -1081,7 +1040,7 @@ function liveQueue() {
   const byStage = queueGroups(rows, deal => deal.stage || "Этап не установлен");
   return `<section id="live-queue" class="panel"><h2>Открытые сделки</h2><p class="note">${label} ${stamp(at)} МСК${snapshot?.stale ? " · обновление задержано" : ""}</p>
     <div class="metrics">${metric("Всего",fmt(rows.length),null,() => rowsDialog("Открытые сделки",rows))}</div>
-    <div class="stack">${byStage.map(({label:name,records}) => barRow(name,records.length,rows.length,() => rowsDialog(name,records))).join("")}</div></section>`;
+    <div class="stack">${byStage.map(([name,records]) => barRow(name,records.length,rows.length,() => rowsDialog(name,records))).join("")}</div></section>`;
 }
 function kassaLine() {
   const cases = meta.kassaCases ?? { onlyKassa: [], closedOpen: [], amoMissing: [] };
@@ -1113,8 +1072,7 @@ function render() {
   const report = inCrm || ["log", "queue"].includes(page);
   const crumbs = embedded ? "" : `<nav class="crumbs" aria-label="Путь раздела"><span>Касса</span>${ic("right")}${page === "home" ? "<b>Статистика</b>" : `<button data-page="home">Статистика</button>${ic("right")}<b>${titles[page]}</b>`}</nav>`;
   const content = { home, quality: qualityReport, general: generalReport, effect: () => funnelReport(false), log: () => funnelReport(true), queue: queueReport, review }[page];
-  const lead = intro[page] ? `<p class="aside">${intro[page]}</p>` : "";
-  app.innerHTML = crumbs + `<header class="intro"><h1>${titles[page]}</h1>${lead}</header>` +
+  app.innerHTML = crumbs + `<header class="intro"><h1>${titles[page]}</h1></header>` +
     (inCrm ? `<nav class="subnav" aria-label="Отчёты CRM">${[["general", "Общая статистика"], ["quality", "Качество"], ["effect", "Эффективность"]].map(([key, label]) => `<button data-page="${key}" ${page === key ? 'aria-current="page"' : ""}>${label}</button>`).join("")}</nav>` : "") +
     (report ? toolbar() : "") + content() + `<footer class="footer"><span>${meta.accepted ? "Боевой срез" : "Сверка не закрыта"} · ${stamp(builtAt)}</span></footer>`;
   if (page === "queue") {
