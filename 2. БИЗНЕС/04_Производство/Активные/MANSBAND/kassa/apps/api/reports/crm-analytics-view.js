@@ -731,6 +731,24 @@ function slaPanel() {
   ).join("");
   return renderPanel(info, `<div class="sla-actions">${controls}</div>`);
 }
+const overdueHistoryStyles = `
+.overdue-columns{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;gap:20px}
+.overdue-group{min-width:0}
+.overdue-group summary{display:flex;align-items:center;gap:8px;min-height:44px;list-style:none;color:var(--text);font-size:16px;font-weight:600}
+.overdue-group summary::-webkit-details-marker{display:none}
+.overdue-group summary::before{content:"";width:7px;height:7px;flex:none;border:solid var(--mute);border-width:0 1.5px 1.5px 0;transform:rotate(-45deg)}
+.overdue-group[open] summary::before{transform:rotate(45deg)}
+.overdue-body{display:grid;gap:6px}
+.overdue-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:start;gap:6px 12px;width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--panel2);text-align:left}
+.overdue-row:hover{border-color:var(--mute)}
+.overdue-label{display:grid;justify-items:start;gap:4px;min-width:0;white-space:pre-line;overflow-wrap:anywhere}
+.overdue-label .task-stage{max-width:100%;padding:2px 6px;border-radius:5px;font-size:12px;line-height:1.4;color:var(--stage-text,var(--mute));background:var(--stage-color,var(--panel))}
+.overdue-values{display:grid;justify-items:end;gap:2px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.overdue-values small{color:var(--mute);font-size:13px}
+.overdue-row .track{grid-column:1/-1;height:3px}
+.overdue-total{justify-self:end;min-height:44px;padding:4px}
+@media(max-width:760px){.overdue-columns{grid-template-columns:minmax(0,1fr);gap:10px}.overdue-group+.overdue-group{border-top:1px solid var(--line)}}
+`;
 function overdueHistory(picked, period) {
   const matches = owner => state.manager === "all" || owner === state.manager;
   const asOf = period.cut - 1;
@@ -756,22 +774,27 @@ function overdueHistory(picked, period) {
       groups.get(key).items.push(row);
     }
     const sorted = [...groups.values()].sort((a, b) => b.items.length - a.items.length || a.name.localeCompare(b.name, "ru"));
-    const buttons = sorted.map(({ name, stage, items }) => barRow(name, items.length, rows.length,
-      () => openRows(stage ? name + " · " + stage.name : name, items), "", stage)).join("");
-    const total = `<button class="link" ${reg(() => openRows(title, rows))}>Всего · ${fmt(rows.length)}</button>`;
-    return collapsiblePanel(isTask ? "overdue-tasks" : "overdue-stages", title, rows.length ? total + `<div class="stack">${buttons}</div>` : empty("Просрочек по выбранным условиям нет."));
+    const buttons = sorted.map(({ name, stage, items }) => `<button class="overdue-row" ${reg(() => openRows(stage ? name + " · " + stage.name : name, items))}>
+      <span class="overdue-label">${stage ? stageBadge(stage) : ""}<span>${esc(name)}</span></span>
+      <span class="overdue-values"><b>${fmt(items.length)}</b><small>${percent(items.length, rows.length)}</small></span>
+      <span class="track" aria-hidden="true"><i style="width:${100 * items.length / rows.length}%"></i></span>
+    </button>`).join("");
+    const total = `<button class="link overdue-total" aria-label="${title}, всего ${fmt(rows.length)}" ${reg(() => openRows(title, rows))}>Всего · ${fmt(rows.length)}</button>`;
+    const id = isTask ? "overdue-tasks" : "overdue-stages";
+    return `<details class="overdue-group" data-panel="${id}" ${closedPanels.has(id) ? "" : "open"}><summary>${title}</summary><div class="overdue-body">${rows.length ? buttons + total : empty("Просрочек по выбранным условиям нет.")}</div></details>`;
   }
-  const taskPanel = tasksReady ? breakdown("Просроченные задачи", tasks, true) : panel("Просроченные задачи", "", '<p class="note">История задач неполная.</p>');
-  return panel("Просрочки по закрытым за период сделкам", "", `<div class="double">${taskPanel}${breakdown("Просроченные этапы", stages.overdue, false)}</div>${stageGap ? `<p class="note">${stageGap}</p>` : ""}`);
+  const taskPanel = tasksReady ? breakdown("Просроченные задачи", tasks, true) : '<div class="overdue-group"><h3>Просроченные задачи</h3><p class="note">История задач неполная.</p></div>';
+  return panel("Просрочки по закрытым за период сделкам", "", `<style>${overdueHistoryStyles}</style><div class="overdue-columns">${taskPanel}${breakdown("Просроченные этапы", stages.overdue, false)}</div>${stageGap ? `<p class="note">${stageGap}</p>` : ""}`);
 }
 function qualityReport() {
   const responseTitle = "Ответы в мессенджерах";
   const consultantControl = selectFilter("manager", "Консультант", qualityOptions);
   if (!ready()) return `<div class="filterbar">${consultantControl}</div>` + slaPanel() + callHistory(bounds()) + uncovered();
   const { period, picked, filters } = crmSelection(consultantControl);
-  const sections = filters + slaPanel() + (state.outcomes.size ? overdueHistory(picked, period) : "") + callHistory(period);
+  const sections = filters + slaPanel() + callHistory(period);
   if (!state.outcomes.size) return sections;
-  if (!meta.qualityAuthors) return sections + panel(responseTitle, "", '<p class="note">Нет данных об авторах ответов.</p>');
+  const history = overdueHistory(picked, period);
+  if (!meta.qualityAuthors) return sections + panel(responseTitle, "", '<p class="note">Нет данных об авторах ответов.</p>') + history;
   const manager = qualityScope(period.from);
   const group = picked.map(deal => ({
     ...deal,
@@ -789,7 +812,7 @@ function qualityReport() {
     metric("Среднее время ответа", chatReady && replies.mean != null ? fmt(replies.mean) + " мин" : "—", chatReady && replies.count ? "10–23 МСК" : null, () => chatReady ? openReplyList("Ответы в мессенджерах", audit) : missingSource("Среднее время ответа", chatGap)),
     metric("Долгие ответы", chatReady ? fmt(audit.slow.length) : "—", chatReady && audit.slow.length ? `от ${fmt(Math.ceil(audit.cutoff))} мин или без ответа` : null, () => chatReady ? openReplyList("Долгие ответы", audit, true) : missingSource("Долгие ответы", chatGap), audit.slow.length ? "bad" : ""),
   ];
-  return sections + panel(responseTitle, "", `${chatReady ? "" : `<p class="note">${chatGap}</p>`}<div class="metrics">${cards.join("")}</div>${chatReady && replies.pending ? `<p class="note">Серий без ответа ${fmt(replies.pending)}</p>` : ""}`);
+  return sections + panel(responseTitle, "", `${chatReady ? "" : `<p class="note">${chatGap}</p>`}<div class="metrics">${cards.join("")}</div>${chatReady && replies.pending ? `<p class="note">Серий без ответа ${fmt(replies.pending)}</p>` : ""}`) + history;
 }
 function dealCount(rows) {
   const n = new Set(rows.map(deal => deal.id)).size;
