@@ -296,7 +296,10 @@ function applyReportDate(field) {
   if (value === group.dataset[name]) return;
   const dates = { from: group.dataset.from, to: group.dataset.to, [name]: value };
   // When the bounds cross, keep the day the user picked as a one-day range.
-  if (dates.from > dates.to) dates.from = dates.to = value;
+  if (dates.from > dates.to) {
+    dates.from = value;
+    dates.to = value;
+  }
   const keepFocus = document.activeElement === field;
   setReportRange(periodState(), dates.from, dates.to);
   render();
@@ -541,15 +544,22 @@ function stageBadge({ name, color }) {
   return `<span class="task-stage"${style}>${esc(name)}</span>`;
 }
 const slaRequests=new Map(), slaSnapshots=new Map();
+const slaPanelId = day => `sla-${day || "current"}`;
 function requestSla(day) {
   if(Date.now()-(slaRequests.get(day)||0)<60000)return;
   slaRequests.set(day,Date.now());
   if(window.parent!==window)window.parent.postMessage({type:"kassa-report-sla",day},"*");
 }
-window.addEventListener("message",event=>{
-  if(event.source!==window.parent || event.data?.type!=="kassa-report-sla-data" || !slaRequests.has(event.data.day))return;
-  slaSnapshots.set(event.data.day,event.data.snapshot);
-  if(page==="quality" && !drawer.open)render();
+window.addEventListener("message", event => {
+  if (event.source !== window.parent || event.data?.type !== "kassa-report-sla-data") return;
+  const { day, snapshot } = event.data;
+  if (!slaRequests.has(day)) return;
+  slaSnapshots.set(day, snapshot);
+  if (page !== "quality" || drawer.open) return;
+  const current = document.getElementById(slaPanelId(day));
+  if (!current) return;
+  for (const control of current.querySelectorAll("[data-act]")) actions.delete(control.dataset.act);
+  current.outerHTML = slaPanel(day);
 });
 setInterval(()=>{if(page==="quality" && !document.hidden)requestSla("");},60000);
 function operationalSla(period){
@@ -559,8 +569,9 @@ function operationalSla(period){
 function slaPanel(day){
   requestSla(day);
   const title=day?"Открытые обязательства по последнему срезу дня":"Сейчас просрочено";
+  const renderPanel = body => `<section class="panel" id="${slaPanelId(day)}"><h2>${title}</h2>${body}</section>`;
   const s=slaSnapshots.get(day);
-  if(!s)return panel(title,"",'<p class="note">'+(day?esc(day)+" · ":"")+
+  if(!s)return renderPanel('<p class="note">'+(day?esc(day)+" · ":"")+
     (s===undefined?"Загрузка среза…":day?"Подтверждённый срез за эту дату отсутствует.":"Свежий срез недоступен.")+'</p>');
   const included = r => {
     if(state.manager !== "all" && Number(r.owner)!==Number(state.manager))return false;
@@ -593,7 +604,7 @@ function slaPanel(day){
   const manager=state.manager==="all"?"все ответственные":qualityManagers.find(([id])=>id===state.manager)?.[1];
   const info=stamp(s.at)+" · 7 воронок · "+esc(manager||"ответственный")+(s.stale?" · обновление задержано":"");
   const controls=categories.map(([name,rows])=>metric(name,fmt(rows.length),day?"":null,()=>rowsView(name,rows))).join("");
-  return panel(title,"",`<p class="note">${info}</p><div class="metrics${day?"":" sla-current"}">${controls}</div>`);
+  return renderPanel(`<p class="note">${info}</p><div class="metrics${day?"":" sla-current"}">${controls}</div>`);
 }
 function qualityReport() {
   const consultantControl = selectFilter("manager", "Консультант", qualityOptions);
