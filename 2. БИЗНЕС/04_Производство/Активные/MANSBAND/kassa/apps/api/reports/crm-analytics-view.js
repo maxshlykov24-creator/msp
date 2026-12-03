@@ -101,6 +101,7 @@ function show(title, note, html, scroll = 0, back = null) {
   drawer.querySelector(".sheet").scrollTop = scroll;
 }
 function showReadingGuide() {
+  document.getElementById("reading-guide")?.focus({ preventScroll: true });
   show("Как читать статистику", "", `<div class="stack">
     <p><strong>Результаты.</strong> Сделки, закрытые за период. «В работе» добавляет сделки, открытые на конец периода.</p>
     <p><strong>Источники.</strong> Заявки, созданные за период. Исход смотрим на конец этого периода.</p>
@@ -1088,7 +1089,7 @@ function render() {
   app.innerHTML = crumbs + `<header class="intro"><h1>${titles[page]}</h1></header>` +
     (inCrm ? `<nav class="subnav" aria-label="Отчёты CRM">${[["general", "Общая статистика"], ["quality", "Качество"], ["effect", "Эффективность"]].map(([key, label]) => `<button data-page="${key}" ${page === key ? 'aria-current="page"' : ""}>${label}</button>`).join("")}</nav>` : "") +
     (report ? toolbar() : "") + content() + `<footer class="footer"><div class="flex">
-      <button type="button" class="link" ${reg(showReadingGuide)}>Как читать</button>
+      <button type="button" class="link" id="reading-guide" ${reg(showReadingGuide)}>Как читать</button>
       <button type="button" class="link" data-page="review">${meta.accepted ? "Границы среза" : "Сверка не закрыта"}</button>
     </div><span>${stamp(builtAt)} МСК</span></footer>`;
   if (page === "queue") {
