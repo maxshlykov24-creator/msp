@@ -107,11 +107,12 @@ function showReadingGuide() {
   document.getElementById("reading-guide")?.focus({ preventScroll: true });
   show("Как читать статистику", "", `<div class="stack">
     <p><strong>Результаты.</strong> Сделки, закрытые за период. «В работе» добавляет сделки, открытые на конец периода.</p>
+    <p><strong>Канал продажи</strong> показывает, как продаём: онлайн или офлайн. В amoCRM его определяют воронка и поле «Тип клиента». <strong>Источник обращения</strong> показывает, откуда пришёл клиент. Его берём из поля «Источник».</p>
     <p><strong>Источники.</strong> Заявки, созданные за период. Исход смотрим на конец этого периода.</p>
     <p><strong>Целевые.</strong> Заявки с датой взятия в работу. Чтобы убрать из отчета «Ателье», «Спам», «Сара», «Сдвоенная заявка» и «Не целевой», отметь их в фильтре «Причина провала» и выбери «Исключить».</p>
     <p><strong>КВАЛы.</strong> Заявки с датой квалификации, кроме провалов со «Спамом». Дата ставится на этапах «Встреча назначена», «Передан на сборку» и «Сертификат оплачен». Успех входит и в целевые, и в КВАЛы. Процент КВАЛов считаем от целевых.</p>
     <p><strong>Без касания.</strong> Покупка в магазине, которую касса сразу записала в «Успех», без переписки, звонков и других зафиксированных контактов с клиентом до покупки.</p>
-    <p><strong>Качество.</strong> Время ответа в Wazzup считаем с первого входящего, с 10:00 до 23:00 МСК. Ответ учитываем по автору, просрочку задачи по исполнителю, просрочку этапа по ответственному за сделку.</p>
+    <p><strong>Качество.</strong> Время ответа в мессенджерах считаем по переписке из Wazzup с первого входящего, с 10:00 до 23:00 МСК. Ответ учитываем по автору, просрочку задачи по исполнителю, просрочку этапа по ответственному за сделку.</p>
     <p><strong>Эффективность.</strong> Из заявок, которые побывали на этапе, считаем долю дошедших до цели. Каждую заявку считаем на этапе один раз.</p>
     <p><strong>Очередь.</strong> Заявки, оставшиеся открытыми на конец дня.</p>
     <p><strong>Рассылки.</strong> «Ответили» считаем по получателям, которые написали после отправки. «Успех в продажах» берем из amoCRM. Покупку подтверждаем по документам оплаты.</p>
@@ -188,7 +189,7 @@ function detail(deal, back, replyCutoff) {
   const flags = general([deal], mode, bounds(), { ready: true });
   const target = flags.target.length > 0;
   const qual = flags.qual.length > 0;
-  const props = [["Создана", stamp(deal.created)], ["Канал", CHANNEL[deal.lane] ?? "Канал не определён"], ["Источник", deal.source], ["Касание", touchText[deal.touch] ?? touchText.unknown], ["Ответственный", deal.owner], ["Целевая · квал", `${target ? "Да" : "Нет"} · ${qual ? "Да" : "Нет"}`]];
+  const props = [["Создана", stamp(deal.created)], ["Канал продажи", deal.laneConflict ? "Тип клиента расходится с воронкой" : CHANNEL[deal.lane] ?? CHANNEL.unknown, "Онлайн или офлайн"], ["Источник обращения", deal.source, "Откуда пришёл клиент"], ["Касание", touchText[deal.touch] ?? touchText.unknown], ["Ответственный", deal.owner], ["Целевая · квал", `${target ? "Да" : "Нет"} · ${qual ? "Да" : "Нет"}`]];
   if (deal.closed) props.push(["Завершена", stamp(deal.closed)]);
   if (deal.result === "Провал") props.push(["Причина провала", deal.reason]);
   if (deal.kassaNumber) props.push(["Заявка кассы", String(deal.kassaNumber)]);
@@ -196,7 +197,7 @@ function detail(deal, back, replyCutoff) {
   const tasks = (deal.tasks ?? []).map((task) => `<div class="dlgrow"><span class="taskname">${page === "quality" ? stageBadge(taskStage(deal, task)) + "<br>" : ""}${esc(task.name)}</span><strong>Срок ${stamp(task.due)}<br><small class="tiny">${task.done ? "Обновлена " + stamp(task.done) : "Ещё открыта"}</small></strong></div>`).join("");
   const audit = replyAudit([deal], tz, page === "quality" ? qualityScope(bounds().from) : null);
   const backButton = typeof back === "function" ? `<p class="actions"><button class="back" ${reg(() => back(), true)}>К списку</button></p>` : "";
-  show("Заявка " + deal.id, deal.result ?? "В работе", backButton + `<p><a class="link" href="https://mansband.amocrm.ru/leads/detail/${deal.id}" target="_blank" rel="noreferrer">Открыть в amoCRM</a>${deal.kassaNumber ? ` · <a class="link" href="https://mansband-kassa.ru/#board/all/all/${deal.kassaNumber}" target="_blank" rel="noreferrer">Заявка кассы ${deal.kassaNumber}</a>` : ""}</p>` + props.map(([key, value]) => `<div class="dlgrow"><span>${esc(key)}</span><strong>${esc(value)}</strong></div>`).join("") + replyRows(deal, replyCutoff ?? audit.cutoff) + `<h3 class="sectiontitle">История этапов</h3>${history ? `<ol class="timeline">${history}</ol>` : empty(deal.historyComplete ? "Смен этапа нет." : "История этапа неполная.")}` + (tasks ? `<h3>Задачи</h3>${tasks}` : ""), 0, typeof back === "function" ? back : null);
+  show("Заявка " + deal.id, deal.result ?? "В работе", backButton + `<p><a class="link" href="https://mansband.amocrm.ru/leads/detail/${deal.id}" target="_blank" rel="noreferrer">Открыть в amoCRM</a>${deal.kassaNumber ? ` · <a class="link" href="https://mansband-kassa.ru/#board/all/all/${deal.kassaNumber}" target="_blank" rel="noreferrer">Заявка кассы ${deal.kassaNumber}</a>` : ""}</p>` + props.map(([key, value, hint]) => `<div class="dlgrow"><span>${esc(key)}${hint ? `<br><small class="tiny">${esc(hint)}</small>` : ""}</span><strong>${esc(value)}</strong></div>`).join("") + replyRows(deal, replyCutoff ?? audit.cutoff) + `<h3 class="sectiontitle">История этапов</h3>${history ? `<ol class="timeline">${history}</ol>` : empty(deal.historyComplete ? "Смен этапа нет." : "История этапа неполная.")}` + (tasks ? `<h3>Задачи</h3>${tasks}` : ""), 0, typeof back === "function" ? back : null);
 }
 const openButton = (target, cls, body) => `<button class="${cls}" data-page="${target}">${body}</button>`;
 function spark(values) {
@@ -690,21 +691,34 @@ function overdueHistory(picked, period) {
   const tasks = overdueTasks(picked, tz, asOf).filter(({ task }) => matches(task.responsibleId));
   const stages = overdueStages(picked.filter(deal => matches(deal.ownerId)), asOf);
   const stageGap = stages.missing.length ? `Для ${fmt(stages.missing.length)} записей этапа нет подтверждённого срока или полной истории.` : "";
-  function card(title, rows, available = true) {
-    function openRows() {
-      if (!available) return missingSource(title, "История задач неполная.");
-      dialogActions.clear();
-      const buttons = rows.map(({ deal, task, stage, due }) =>
-        `<button class="item" ${reg(() => detail(deal, openRows), true)}><span><strong>${esc(task ? task.name : stage)}</strong><small>Сделка №${esc(deal.id)}</small></span><span>${stamp(task ? task.due : due)}</span></button>`
-      ).join("");
-      show(title, "Срок по данным amoCRM", buttons ? `<div class="stack">${buttons}</div>` : empty("По выбранным условиям записей нет."));
-    }
-    return metric(title, available ? fmt(rows.length) : "—", available ? dealCount(rows.map(row => row.deal)) : "История задач неполная", openRows);
+  function openRows(title, rows) {
+    dialogActions.clear();
+    const back = () => openRows(title, rows);
+    const buttons = rows.map(({ deal, task, stage, due }) =>
+      `<button class="item" ${reg(() => detail(deal, back), true)}><span><strong>${esc(task ? task.name : stage)}</strong><small>Сделка №${esc(deal.id)}</small></span><span>${stamp(task ? task.due : due)}</span></button>`
+    ).join("");
+    show(title, "Срок по данным amoCRM", buttons ? `<div class="stack">${buttons}</div>` : empty("По выбранным условиям записей нет."));
   }
-  return panel("Просрочки по закрытым за период сделкам", "", `<div class="metrics">${card("Просроченные задачи", tasks, tasksReady)}${card("Просроченные этапы", stages.overdue)}</div>${stageGap ? `<p class="note">${stageGap}</p>` : ""}`);
+  function breakdown(title, rows, isTask) {
+    const groups = new Map();
+    for (const row of rows) {
+      const name = isTask ? row.task.name || "Без названия" : row.stage;
+      const stage = isTask ? taskStage(row.deal, row.task) : null;
+      const key = JSON.stringify([name, stage?.name]);
+      if (!groups.has(key)) groups.set(key, { name, stage, items: [] });
+      groups.get(key).items.push(row);
+    }
+    const sorted = [...groups.values()].sort((a, b) => b.items.length - a.items.length || a.name.localeCompare(b.name, "ru"));
+    const buttons = sorted.map(({ name, stage, items }) => barRow(name, items.length, rows.length,
+      () => openRows(stage ? name + " · " + stage.name : name, items), "", stage)).join("");
+    const total = `<button class="link" ${reg(() => openRows(title, rows))}>Всего · ${fmt(rows.length)}</button>`;
+    return collapsiblePanel(isTask ? "overdue-tasks" : "overdue-stages", title, rows.length ? total + `<div class="stack">${buttons}</div>` : empty("Просрочек по выбранным условиям нет."));
+  }
+  const taskPanel = tasksReady ? breakdown("Просроченные задачи", tasks, true) : panel("Просроченные задачи", "", '<p class="note">История задач неполная.</p>');
+  return panel("Просрочки по закрытым за период сделкам", "", `<div class="double">${taskPanel}${breakdown("Просроченные этапы", stages.overdue, false)}</div>${stageGap ? `<p class="note">${stageGap}</p>` : ""}`);
 }
 function qualityReport() {
-  const responseTitle = "Ответы в Wazzup";
+  const responseTitle = "Ответы в мессенджерах";
   const consultantControl = selectFilter("manager", "Консультант", qualityOptions);
   if (!ready()) return `<div class="filterbar">${consultantControl}</div>` + slaPanel() + callHistory(bounds()) + uncovered();
   const { period, picked, filters } = crmSelection(consultantControl);
@@ -725,7 +739,7 @@ function qualityReport() {
     : "Нет данных об ответах.";
   const cards = [
     metric("Ответы клиентам", chatReady ? fmt(replies.count) : "—", chatReady ? dealCount(replies.deals) : null, () => chatReady ? openReplyList("Ответы клиентам", audit) : missingSource("Ответы клиентам", chatGap)),
-    metric("Среднее время ответа", chatReady && replies.mean != null ? fmt(replies.mean) + " мин" : "—", chatReady && replies.count ? "10–23 МСК" : null, () => chatReady ? openReplyList("Ответы Wazzup", audit) : missingSource("Среднее время ответа", chatGap)),
+    metric("Среднее время ответа", chatReady && replies.mean != null ? fmt(replies.mean) + " мин" : "—", chatReady && replies.count ? "10–23 МСК" : null, () => chatReady ? openReplyList("Ответы в мессенджерах", audit) : missingSource("Среднее время ответа", chatGap)),
     metric("Долгие ответы", chatReady ? fmt(audit.slow.length) : "—", chatReady && audit.slow.length ? `от ${fmt(Math.ceil(audit.cutoff))} мин или без ответа` : null, () => chatReady ? openReplyList("Долгие ответы", audit, true) : missingSource("Долгие ответы", chatGap), audit.slow.length ? "bad" : ""),
   ];
   return sections + panel(responseTitle, "", `${chatReady ? "" : `<p class="note">${chatGap}</p>`}<div class="metrics">${cards.join("")}</div>${chatReady && replies.pending ? `<p class="note">Серий без ответа ${fmt(replies.pending)}</p>` : ""}`);
