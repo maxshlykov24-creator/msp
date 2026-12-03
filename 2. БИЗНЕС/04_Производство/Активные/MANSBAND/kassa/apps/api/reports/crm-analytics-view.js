@@ -670,12 +670,13 @@ function callHistory(period) {
 }
 
 const currentSlaStyles = `
-#sla-current{display:flex;flex-wrap:wrap;align-items:center;gap:4px 20px;padding:7px 14px}
+#sla-current{display:flex;flex-flow:row wrap;align-items:center;justify-content:space-between;gap:4px 20px;padding:7px 14px}
 .sla-heading{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 10px}
 #sla-current .note{margin:0}
-.sla-actions{display:flex;align-items:center;flex-wrap:wrap}
+.sla-actions{display:flex;align-items:center;flex-wrap:wrap;border:1px solid var(--line);border-radius:8px;background:var(--panel2)}
 .sla-count{display:inline-flex;align-items:center;gap:8px;min-height:40px;padding:4px 11px;border-radius:6px;font-size:14px;color:var(--text)}
-.sla-count:hover,.sla-count:focus-visible{background:var(--panel2)}
+.sla-count+.sla-count{border-inline-start:1px solid var(--line)}
+.sla-count:hover,.sla-count:focus-visible{background:var(--line)}
 .sla-count strong{font-variant-numeric:tabular-nums;color:var(--mute)}
 .sla-count strong.has-items{color:var(--text)}
 @media(max-width:700px){
@@ -687,7 +688,7 @@ const currentSlaStyles = `
 @media(max-width:420px){
   .sla-actions{grid-template-columns:repeat(2,minmax(0,1fr))}
   .sla-count{justify-content:space-between}
-  .sla-count:last-child{grid-column:1/-1;border-top:1px solid var(--line);border-radius:0}
+  .sla-count:last-child{grid-column:1/-1;border-inline-start:0;border-top:1px solid var(--line);border-radius:0}
 }
 `;
 
