@@ -576,37 +576,36 @@ function stageBadge({ name, color }) {
   }
   return `<span class="task-stage"${style}>${esc(name)}</span>`;
 }
-const slaRequests=new Map(), slaSnapshots=new Map();
-const slaPanelId = day => `sla-${day || "current"}`;
-function requestSla(day) {
-  if(Date.now()-(slaRequests.get(day)||0)<60000)return;
-  slaRequests.set(day,Date.now());
-  if(window.parent!==window)window.parent.postMessage({type:"kassa-report-sla",day},"*");
+let slaRequestedAt = 0;
+let currentSlaSnapshot;
+function requestSla() {
+  const now = Date.now();
+  if (now - slaRequestedAt < 60000) return;
+  slaRequestedAt = now;
+  if (embedded) parent.postMessage({ type: "kassa-report-sla", day: "" }, "*");
 }
 window.addEventListener("message", event => {
   if (event.source !== window.parent || event.data?.type !== "kassa-report-sla-data") return;
   const { day, snapshot } = event.data;
-  if (!slaRequests.has(day)) return;
-  slaSnapshots.set(day, snapshot);
+  if (day !== "" || !slaRequestedAt) return;
+  currentSlaSnapshot = snapshot;
   if (page !== "quality" && page !== "queue" || drawer.open) return;
   if (page === "queue") {
     const queue = document.getElementById("live-queue");
-    if (!day && queue && !queue.contains(document.activeElement)) {
+    if (queue && !queue.contains(document.activeElement)) {
       for (const control of queue.querySelectorAll("[data-act]")) actions.delete(control.dataset.act);
       queue.outerHTML = liveQueue();
     }
     return;
   }
-  const current = document.getElementById(slaPanelId(day));
+  const current = document.getElementById("sla-current");
   if (!current) return;
   for (const control of current.querySelectorAll("[data-act]")) actions.delete(control.dataset.act);
-  current.outerHTML = slaPanel(day);
+  current.outerHTML = slaPanel();
 });
-setInterval(()=>{if(["quality","queue"].includes(page) && !document.hidden)requestSla("");},60000);
-function operationalSla(period){
-  const lastDay=dayKey(period.to-1);
-  return slaPanel("")+(lastDay<dayKey(Date.now())?slaPanel(lastDay):"");
-}
+setInterval(() => {
+  if (["quality", "queue"].includes(page) && !document.hidden) requestSla();
+}, 60000);
 function callHistory(period) {
   const snapshot = meta.calls;
   if (!snapshot) return panel("Пропущенные звонки и перезвоны", "", '<p class="note">Журнал Телфин ещё не загружен.</p>');
@@ -637,31 +636,11 @@ function callHistory(period) {
     metric(name,fmt(stats[key].length),ratio ? percent(stats[key].length,stats.missed.length) + " от пропущенных" : null, () => showCalls(name, stats[key]))).join("")}</div>`);
 }
 
-function incidentsPanel(period) {
-  const ledger = meta.slaIncidents;
-  if (!ledger || period.cut <= ledger.from) return panel("Просрочки, возникшие за период", "", '<p class="note">За этот период журнал возникновения просрочек отсутствует.</p>');
-  const rows = Object.values(ledger.rows ?? {}).filter(row => row.due >= period.from && row.due < period.cut &&
-    (state.manager === "all" || row.owner === state.manager) &&
-    state.outcomes.has(row.outcome ?? "open") &&
-    (!state.reasons.size || state.reasons.has(row.reasonAtObservation ?? "Причина не указана") === (state.reasonMode !== "exclude")));
-  const partial = period.from < ledger.from || period.cut > ledger.through || ledger.gaps.some(([from,to]) => from < period.cut && to > period.from);
-  const note = `Журнал с ${stamp(ledger.from)} по ${stamp(ledger.through)} МСК.${partial ? " Период покрыт частично." : ""}`;
-  return panel("Просрочки, возникшие за период", "", `<p class="note">${note}</p><div class="metrics">${[["Этапы", "stage"], ["Задачи", "task"]].map(([name,kind]) => {
-    const items = rows.filter(row => row.kind === kind);
-    return metric(name,fmt(items.length),null,() => show(name,note,items.map(row => {
-      const link = row.lead_id ? `<a href="https://mansband.amocrm.ru/leads/detail/${Number(row.lead_id)}" target="_blank" rel="noopener">Сделка №${Number(row.lead_id)}</a>` : "";
-      const cash = row.source === "cash" && row.role && row.id ? ` <a href="https://mansband-kassa.ru/#tasks/${encodeURIComponent(row.role)}/pending/${encodeURIComponent(row.id)}">Задача кассы</a>` : "";
-      return `<div class="dlgrow" data-incident-id="${esc(row.key)}"><span>${link}${cash}<br>${esc(row.stage)}</span><strong>${stamp(row.due)}</strong></div>`;
-    }).join("") || empty("В доступной части журнала событий нет.")));
-  }).join("")}</div>`);
-}
-function slaPanel(day){
-  requestSla(day);
-  const title=day?"Открытые обязательства по последнему срезу дня":"Сейчас просрочено";
-  const renderPanel = body => `<section class="panel" id="${slaPanelId(day)}"><h2>${title}</h2>${body}</section>`;
-  const s=slaSnapshots.get(day);
-  if(!s)return renderPanel('<p class="note">'+(day?esc(day)+" · ":"")+
-    (s===undefined?"Загрузка среза…":day?"Подтверждённый срез за эту дату отсутствует.":"Свежий срез недоступен.")+'</p>');
+function slaPanel() {
+  requestSla();
+  const renderPanel = body => `<section class="panel" id="sla-current"><h2>Сейчас просрочено</h2>${body}</section>`;
+  const s = currentSlaSnapshot;
+  if (!s) return renderPanel(`<p class="note">${s === undefined ? "Загрузка среза…" : "Свежий срез недоступен."}</p>`);
   const included = r => {
     if(state.manager !== "all" && Number(r.owner)!==Number(state.manager))return false;
     const card=s.cards?.[r.lead_id];
@@ -691,14 +670,14 @@ function slaPanel(day){
     show(name,stamp(s.at),details || empty("По выбранному ответственному записей нет."));
   }
   const info=stamp(s.at)+" МСК"+(s.stale?" · обновление задержано":"");
-  const controls=categories.map(([name,rows])=>metric(name,fmt(rows.length),day?"":null,()=>rowsView(name,rows))).join("");
-  return renderPanel(`<p class="note">${info}</p><div class="metrics${day?"":" sla-current"}">${controls}</div>`);
+  const controls = categories.map(([name, rows]) => metric(name, fmt(rows.length), null, () => rowsView(name, rows))).join("");
+  return renderPanel(`<p class="note">${info}</p><div class="metrics sla-current">${controls}</div>`);
 }
 function qualityReport() {
   const consultantControl = selectFilter("manager", "Консультант", qualityOptions);
-  if (!ready()) return `<div class="filterbar">${consultantControl}</div>` + operationalSla(bounds()) + incidentsPanel(bounds()) + callHistory(bounds()) + uncovered();
+  if (!ready()) return `<div class="filterbar">${consultantControl}</div>` + slaPanel() + callHistory(bounds()) + uncovered();
   const { period, picked, filters } = crmSelection(consultantControl);
-  const sections = filters + operationalSla(period) + incidentsPanel(period) + callHistory(period);
+  const sections = filters + slaPanel() + callHistory(period);
   if (!state.outcomes.size) return sections;
   if (!meta.qualityAuthors) return sections + empty("Сведения об авторах ответов ещё не загружены.");
   const manager = qualityScope(period.from);
@@ -1045,8 +1024,8 @@ function queueReport() {
   return current + (trail.length ? dailyQueueChart(trail) : empty("За выбранные даты нет срезов очереди."));
 }
 function liveQueue() {
-  requestSla("");
-  const snapshot = slaSnapshots.get("");
+  requestSla();
+  const snapshot = currentSlaSnapshot;
   const live = Array.isArray(snapshot?.queue);
   const at = live ? snapshot.at : builtAt;
   const rows = live ? snapshot.queue : meta.queueComplete ? queueAt(deals,builtAt) : null;
