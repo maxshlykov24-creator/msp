@@ -1547,11 +1547,28 @@ html.theme-light .mail-layout { --mail-panel: rgb(var(--ink-900)); --mail-row: r
 
 .mail-panel { min-width: 0; padding: 16px; border: 1px solid var(--mail-border); border-radius: 16px; background: var(--mail-panel); }
 .mail-panel h3 { font-size: 16px; font-weight: 600; }
+.mail-content:has(> .mail-metrics[aria-label="Результаты FRIDAY"]) > .mail-panel > p {
+  margin-top: 4px;
+  color: rgb(var(--mute-soft));
+  font-size: 13px;
+}
+
+@container (min-width: 46rem) {
+  .mail-content:has(> .mail-metrics[aria-label="Результаты FRIDAY"]) {
+    grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
+    align-items: start;
+  }
+  .mail-metrics[aria-label="Результаты FRIDAY"] { grid-column: 1 / -1; }
+  .mail-metrics[aria-label="Результаты FRIDAY"] + .mail-panel + .mail-panel {
+    grid-column: 2;
+    grid-row: 2 / span 2;
+  }
+}
+
 .mail-conditions { display: flex; flex-wrap: wrap; gap: 4px 16px; margin-top: 6px; color: rgb(var(--mute-soft)); font-size: 13px; }
 .mail-segments { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 24px; margin-top: 16px; }
 .mail-segment { display: grid; justify-items: start; gap: 6px; text-align: left; min-height: 44px; min-width: 0; }
-.mail-segment span, .mail-result { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; }
-.mail-segment span { font-size: 13px; }
+.mail-segment span { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; font-size: 13px; }
 .mail-segment strong, .mail-result strong { font-size: 13px; font-weight: 650; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .mail-segment progress {
   appearance: none;
@@ -1566,8 +1583,21 @@ html.theme-light .mail-layout { --mail-panel: rgb(var(--ink-900)); --mail-row: r
 .mail-segment progress::-webkit-progress-bar { background: rgb(var(--ink-700)); }
 .mail-segment progress::-webkit-progress-value { background: rgb(var(--mute-soft)); }
 .mail-segment progress::-moz-progress-bar { background: rgb(var(--mute-soft)); }
-.mail-result { min-height: 40px; width: fit-content; text-align: left; font-size: 14px; }
-.mail-result svg { align-self: center; color: rgb(var(--mute-soft)); }
+.mail-result {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 40px;
+  padding-block: 8px;
+  border-top: 1px solid var(--mail-border);
+  text-align: left;
+  font-size: 14px;
+}
+.mail-panel > .mail-result:first-of-type { margin-top: 8px; }
+.mail-result > span { flex: 1; min-width: 0; }
+.mail-result > strong, .mail-result > svg { flex: none; }
+.mail-result svg { color: rgb(var(--mute-soft)); }
 .mail-segment:hover strong, .mail-result:hover span { text-decoration: underline; }
 .mail-updated, .mail-feedback { color: rgb(var(--mute-soft)); font-size: 13px; padding: 12px 24px; }
 .mail-feedback[role="alert"] { border: 1px solid var(--mail-border); border-radius: 12px; margin-bottom: 12px; }
@@ -1629,6 +1659,7 @@ html.theme-light .mail-layout { --mail-panel: rgb(var(--ink-900)); --mail-row: r
   .mail-metric { min-height: 90px; padding: 10px; }
   .mail-metric span, .mail-metric small { font-size: 12px; }
   .mail-panel { padding: 12px; }
+  .mail-result { min-height: 44px; }
   .mail-segments { grid-template-columns: 1fr; gap: 6px; }
   .mail-updated, .mail-feedback { padding-inline: 12px; }
 }
