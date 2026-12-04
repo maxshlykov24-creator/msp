@@ -19,6 +19,9 @@
 import re
 import json
 import logging
+import uuid
+
+import wb_kiz_control as wb_marks
 
 log = logging.getLogger(__name__)
 
@@ -36,7 +39,7 @@ WB_SGTIN = WB_BASE + "/api/v3/orders/%s/meta/sgtin"
 
 # decision у WB: маркировка уже принята площадкой. sgtinIntroduced в описании
 # метода не значится, но живые задания отдают именно его — код введён в оборот
-WB_DONE = ("filled", "deadlineExceeded", "sgtinIntroduced")
+WB_DONE = ("filled", "deadlineExceeded", "sgtinIntroduced", "sgtinSoldB2B")
 # decision у WB: код нужен либо не прошёл проверку
 WB_WANT = (
     "required",
@@ -516,51 +519,63 @@ def _wb_meta_many(cab, ext_ids):
     return found
 
 
-def wb_dispatch_gap(rows):
-    """Почему поставку нельзя передать в доставку. Пусто, если WB зачёл КиЗ.
+def _wb_audit(row, stage, **details):
+    try:
+        wb_marks.audit(row, stage, **details)
+    except OSError as exc:
+        log.error("WB marking audit unavailable order=%s errno=%s", row["ext_id"], exc.errno)
+        raise KizError("Не удалось записать проверку КиЗ в журнал. Повтори проверку.") from exc
 
-    Сохранённый у нас код ещё не значит, что площадка его приняла. Пока
-    decision не из принятых, deliver отвечает 409 и сырой текст WB.
-    """
+
+def wb_dispatch_gap(rows, stage="preflight"):
     grouped = {}
     for row in rows:
-        keys = row.keys() if hasattr(row, "keys") else ()
-        if "marketplace" in keys and str(row["marketplace"] or "") not in ("", "wb"):
-            continue
-        if "kind" in keys and str(row["kind"] or "") != "fbs":
-            continue
-        grouped.setdefault(row["cabinet_id"], []).append(row)
+        if row["marketplace"] == "wb" and row["kind"] == "fbs":
+            grouped.setdefault(row["cabinet_id"], []).append(row)
     problems = []
     for cab_id, group in grouped.items():
-        cab = get_cabinet(cab_id)
-        if not cab or not cab["token"]:
-            raise KizError("у кабинета нет токена")
+        cab = _cab(group[0])
         orders = _wb_meta_many(cab, [row["ext_id"] for row in group])
+        observed = {ext: wb_marks.values(_wb_sgtin(o)) for ext, o in orders.items()}
+        codes = [v for marks in observed.values() for v in marks]
+        checks = None
+        if codes:
+            checks = wb_marks.Checks(cab_id, codes, normalize_wb_code)
+        # Capture the decision and the value from the SAME response, before any
+        # secondary request (which could time out or observe a later decision).
         for row in group:
             ext = str(row["ext_id"])
-            order = orders.get(ext)
-            if order is None:
-                problems.append("%s: WB не отдал данные по заданию." % ext)
+            item = _wb_sgtin(orders.get(ext, {}))
+            if item or product_marked(row):
+                _wb_audit(row, stage, item=item or {})
+        if checks:
+            issue = checks.verify_owners(cab, dict(observed), _wb_meta_many, _wb_sgtin, normalize_wb_code)
+            if issue:
+                problems.append(issue)
+        for row in group:
+            ext = str(row["ext_id"])
+            who = "%s (%s)" % (ext, row["article"] or "")
+            if ext not in orders:
+                problems.append("%s: WB не отдал данные по заданию." % who)
                 continue
-            item = _wb_sgtin(order)
-            if not item:
-                continue
+            item = _wb_sgtin(orders[ext]) or {}
             decision = str(item.get("decision") or "")
-            if decision in WB_DONE or decision == "optional":
-                continue
-            label = ""
-            if "article" in (row.keys() if hasattr(row, "keys") else ()):
-                label = str(row["article"] or "")
-            who = "%s (%s)" % (ext, label) if label else ext
-            if decision == "pending":
-                problems.append("%s: WB ещё проверяет КиЗ. Повтори отгрузку, когда проверка пройдёт." % who)
+            marks = [normalize_wb_code(v) for v in observed[ext]]
+            if decision in WB_DONE or decision == "optional" or not item:
+                issue = checks.issue(row, marks) if checks and marks else ""
+                if not issue and (product_marked(row) or decision in WB_DONE):
+                    if len(marks) != max(1, int(row["qty"] or 1)):
+                        issue = "Количество КиЗ у WB не совпадает с количеством товара. Сверь упаковки."
+                if issue:
+                    problems.append("%s: %s" % (who, issue))
+            elif decision == "pending":
+                problems.append("%s: WB ещё проверяет КиЗ. Обнови статус перед отгрузкой." % who)
             elif decision == "required":
-                problems.append("%s: WB ещё не принял КиЗ. Отсканируй код и дождись, пока площадка его зачтёт." % who)
-            elif decision in WB_WANT:
-                why = WB_DECISION_RU.get(decision, decision)
-                problems.append("%s: WB не принял КиЗ (%s). Отсканируй код заново." % (who, why))
+                problems.append(("%s: WB ещё не зачёл КиЗ. Обнови статус задания." if marks else
+                                 "%s: товар без КиЗ. Отсканируй код с упаковки.") % who)
             else:
-                problems.append("%s: WB не подтвердил КиЗ. Отгрузку не отправляю." % who)
+                why = WB_DECISION_RU.get(decision, decision or "статус неизвестен")
+                problems.append("%s: WB не принял КиЗ (%s). Сверь маркировку упаковки." % (who, why))
     if not problems:
         return ""
     shown = " ".join(problems[:6])
@@ -648,9 +663,28 @@ def missing_mark_note(rows, moved=None):
     return " ".join(parts)
 
 
+def _wb_status(row, cab):
+    # A previous PUT may have succeeded before the reply or local commit was lost.
+    with run_lock(name="wb-kiz-cab-%d" % row["cabinet_id"]):
+        item = _wb_sgtin(_wb_meta(cab, row["ext_id"])) or {}
+        _wb_audit(row, "status", item=item)
+        pending = wb_marks.outstanding(row)
+        values = wb_marks.values(item)
+        units = {wb_marks.identity(normalize_wb_code(v)) for v in values}
+        decision = item.get("decision")
+        if pending and values and (units == pending or decision in WB_DONE):
+            if decision in (*WB_DONE, "pending", "optional", "required"):
+                replace_shipment_marks(row["id"], [
+                    {"code": v, "gtin": gtin_of(v), "article": row["article"]} for v in values
+                ])
+                wb_marks.release(row)
+            elif decision in WB_WANT:
+                wb_marks.release(row)
+        return item
+
+
 def _wb_plan(row, cab):
-    order = _wb_meta(cab, row["ext_id"])
-    item = _wb_sgtin(order)
+    item = _wb_status(row, cab)
     marked = product_marked(row)
     if not item:
         # слота sgtin нет: WB код не примет. Маркированную карточку всё равно не прячем.
@@ -665,13 +699,16 @@ def _wb_plan(row, cab):
             }
         return {"need": 0, "have": 0, "products": [], "can_submit": False, "note": "WB не запрашивает коды по этому заданию."}
     decision = str(item.get("decision") or "")
-    value = item.get("value")
-    have = len(value) if isinstance(value, list) else (1 if value else 0)
+    remote_codes = wb_marks.values(item)
+    have = len(remote_codes)
     qty = max(1, int(float(row["qty"] or 1)))
     need = qty if decision in WB_WANT else 0
     note = WB_DECISION_RU.get(decision, decision)
     if decision in WB_DONE:
         note = "WB уже принял коды: %s." % note
+    elif decision in ("optional", "required") and have:
+        note = "WB сохранил КиЗ. Обнови статус перед отгрузкой."
+        need = 0
     elif decision == "pending":
         note = "WB проверяет ранее отправленные коды."
     elif decision == "optional" and marked:
@@ -683,38 +720,62 @@ def _wb_plan(row, cab):
     else:
         note = "WB: %s." % note
     return {"need": need, "have": have, "products": [], "note": note, "decision": decision,
-            "can_submit": decision not in (*WB_DONE, "pending")}
+            "wb_codes": remote_codes,
+            "can_submit": decision not in (*WB_DONE, "pending") and not (have and decision in ("optional", "required"))}
 
 
 def _wb_submit(row, cab, codes):
-    order = _wb_meta(cab, row["ext_id"])
-    item = _wb_sgtin(order)
+    attempt = uuid.uuid4().hex
+    item = _wb_sgtin(_wb_meta(cab, row["ext_id"]))
+    _wb_audit(row, "scan", sent=codes, item=item or {}, attempt=attempt)
     if not item:
         raise KizError("WB не принимает коды по этому заданию: в метаданных нет sgtin")
     decision = str(item.get("decision") or "")
-    if decision in WB_DONE or decision == "pending":
-        raise KizError("WB уже принял код или проверяет его. Повторная отправка затрёт существующий код")
+    remote = wb_marks.values(item)
+    if decision in WB_DONE or decision == "pending" or (remote and decision in ("required", "optional")):
+        raise KizError("WB уже принял код или проверяет его. Обнови статус задания.")
     for code in codes:
         # У длинного КиЗ серийный номер переменной длины. Без живых GS перед
         # группами 91 и 92 WB получает строку, но затем отвергает её формат.
         if not (re.fullmatch(r"01\d{14}21[^\x1d]+\x1d91[^\x1d]+\x1d92[^\x1d]+", code) or
                 re.fullmatch(r"01\d{14}21[^\x1d]{6}\x1d93[^\x1d]{4}", code)):
             raise KizError("Не удалось распознать полный КиЗ. Отсканируй заново: нужны серийный номер и криптохвост целиком")
-    r = req("PUT", WB_SGTIN % row["ext_id"], headers=wb_headers(cab["token"]), json={"sgtins": codes})
+    if len(codes) != max(1, int(row["qty"] or 1)):
+        raise KizError("Количество КиЗ не совпадает с количеством товара в задании.")
+    checks = wb_marks.Checks(row["cabinet_id"], codes, normalize_wb_code)
+    issue = checks.verify_owners(cab, {str(row["ext_id"]): remote}, _wb_meta_many, _wb_sgtin, normalize_wb_code)
+    issue = issue or checks.issue(row, codes)
+    if issue:
+        raise KizError(issue)
+    pending = wb_marks.outstanding(row)
+    if pending and pending != {wb_marks.identity(code) for code in codes}:
+        raise KizError("Есть неподтверждённая отправка другого КиЗ. Обнови статус и сверь задание в WB.")
+    _wb_audit(row, "submit", sent=codes, attempt=attempt)
+    wb_marks.reserve(row, codes)
+    try:
+        r = req("PUT", WB_SGTIN % row["ext_id"], headers=wb_headers(cab["token"]),
+                json={"sgtins": codes}, retry_safe=False)
+    except Exception:
+        _wb_audit(row, "put_unknown", attempt=attempt)
+        raise KizError("Нет подтверждения передачи. Обнови статус КиЗ перед повтором.") from None
+    _wb_audit(row, "put_response", status=r.status_code, attempt=attempt)
     if r.status_code not in (200, 204):
-        _fail(r, "WB не принял коды маркировки")
-    notes = []
+        if not pending and 400 <= r.status_code < 500 and r.status_code != 408:
+            wb_marks.release(row)
+        raise KizError("WB не подтвердил передачу КиЗ (HTTP %s). Обнови статус." % r.status_code)
     item = _wb_sgtin(_wb_meta(cab, row["ext_id"])) or {}
+    _wb_audit(row, "after_submit", item=item, sent=codes, attempt=attempt)
     decision = str(item.get("decision") or "")
-    if decision not in (*WB_DONE, "pending", *WB_WANT, "optional"):
-        raise KizError("WB получил запрос, но не подтвердил результат. Обнови задание перед повтором.")
-    if decision in ("required", "optional") and set(item.get("value") or []) != set(codes):
-        raise KizError("WB пока не подтвердил переданные КиЗ. Обнови задание перед повтором.")
+    matches = set(wb_marks.values(item)) == set(codes)
     if decision in WB_WANT and decision != "required":
-        raise KizError("WB не подтвердил код: %s. Проверь маркировку; задание остаётся без принятого КиЗ." % WB_DECISION_RU.get(decision, decision))
-    if decision:
-        notes.append("WB: %s." % WB_DECISION_RU.get(decision, decision))
-    return {"sent": len(codes), "state": decision, "notes": notes}
+        wb_marks.release(row)
+        raise KizError("WB не подтвердил код: %s. Проверь маркировку упаковки." % WB_DECISION_RU.get(decision, decision))
+    if decision not in (*WB_DONE, "pending", "optional", "required") or not matches:
+        raise KizError("WB пока не подтвердил переданные КиЗ. Обнови статус задания.")
+    note = "WB сохранил КиЗ. Обнови статус перед отгрузкой."
+    if decision in WB_DONE:
+        note = "WB: %s." % WB_DECISION_RU.get(decision, decision)
+    return {"sent": len(codes), "state": decision, "notes": [note]}
 
 
 # --- наружу -------------------------------------------------------------
@@ -742,6 +803,9 @@ def plan(ship_id):
             for r in remote_marks
         ])
     saved = [r["code"] for r in list_shipment_marks([row["id"]])]
+    if "wb_codes" in out:
+        remote_codes = out.pop("wb_codes")
+        saved = remote_codes if not out["can_submit"] else []
     assignments = []
     if row['marketplace'] == 'ozon':
         for mark in list_shipment_marks([row['id']]):
@@ -838,8 +902,14 @@ def _submit(ship_id, raw_codes, assignments=None):
     if row["marketplace"] == "ozon":
         res = _ozon_submit(row, cab, codes, assignments)
     elif row["marketplace"] == "wb":
-        codes = clean_codes([normalize_wb_code(code) for code in codes])
-        res = _wb_submit(row, cab, codes)
+        # Serialize check, PUT, readback and local persistence across workstations.
+        with run_lock(name="wb-kiz-cab-%d" % row["cabinet_id"]):
+            res = _wb_submit(row, cab, codes)
+            replace_shipment_marks(row["id"], [
+                {"code": code, "gtin": gtin_of(code), "article": row["article"] or ""} for code in codes
+            ])
+            wb_marks.release(row)
+            return res
     else:
         raise KizError("неизвестная площадка %s" % row["marketplace"])
     replace_shipment_marks(

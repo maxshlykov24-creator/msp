@@ -1041,6 +1041,17 @@ def drop_box(box_id):
     return {"ok": True}
 
 
+def _wb_mark_check(supply, rows, stage):
+    import kiz
+    try:
+        members = wb_supply.order_ids(_cab_of_supply(supply), supply["ext_id"])
+    except wb_supply.SupplyError as exc:
+        raise ValueError("WB не подтвердил состав поставки. Обнови проверку.") from exc
+    if set(members) != {str(row["ext_id"]) for row in rows}:
+        return "Состав поставки изменился в WB. Обнови поставку и повтори проверку КиЗ."
+    return kiz.wb_dispatch_gap(rows, stage)
+
+
 def deliver(supply_id, confirm=False, force=False):
     """Передать поставку в доставку.
 
@@ -1052,25 +1063,21 @@ def deliver(supply_id, confirm=False, force=False):
     Перед отправкой перечитываем точку сдачи с площадки: после закрытия её уже
     не поменять, а выбирают её в ЛК, мимо нас.
     """
-    import statuses
-
     supply = _supply(supply_id)
+    if not confirm:
+        raise ValueError("нужно подтверждение: шаг необратимый")
+    with run_lock(name="wb-kiz-cab-%d" % supply["cabinet_id"]):
+        return _deliver_checked(_supply(supply_id))
+
+
+def _deliver_checked(supply):
+    import statuses
     if supply["state"] != "open":
         raise ValueError("поставка уже передана в доставку")
     rows = list_supply_shipments(supply["cabinet_id"], supply["ext_id"])
     if not rows:
         raise ValueError("в поставке нет заданий")
-    if not confirm:
-        raise ValueError("нужно подтверждение: шаг необратимый")
-    import kiz
-
-    gap = kiz.missing_mark_note(rows)
-    if gap:
-        raise ValueError(gap)
-    try:
-        gap = kiz.wb_dispatch_gap(rows)
-    except kiz.KizError as exc:
-        raise ValueError(str(exc))
+    gap = _wb_mark_check(supply, rows, "dispatch")
     if gap:
         raise ValueError(gap)
     flag, _cargo, point = _sync_dropoff(supply)
@@ -1112,11 +1119,10 @@ def preflight(supply_id):
     rows = list_supply_shipments(supply["cabinet_id"], supply["ext_id"])
     kiz_note = ""
     if supply["state"] == "open" and rows:
-        import kiz
 
         try:
-            kiz_note = kiz.wb_dispatch_gap(rows)
-        except kiz.KizError as exc:
+            kiz_note = _wb_mark_check(supply, rows, "preflight")
+        except ValueError as exc:
             kiz_note = str(exc)
     boxes = list_wb_boxes(supply["id"])
     pickup = statuses.to_pickup(cargo, flag, point)

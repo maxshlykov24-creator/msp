@@ -2572,11 +2572,13 @@ async function loadKizStep() {
   const id = kizState.ids[kizState.index];
   kizState.id = id;
   kizState.need = 0;
+  kizState.marketplace = "";
   kizState.canSubmit = false;
   kizState.codes = [];
   kizState.products = [];
   kizState.assignments = {};
   $("kizRemoveRemote").hidden = true;
+  $("kizRefresh").hidden = true;
   const total = kizState.ids.length;
   $("kizStep").textContent = total > 1 ? (kizState.index + 1) + " из " + total : "";
   $("kizSkip").hidden = total < 2;
@@ -2598,7 +2600,9 @@ async function loadKizStep() {
       await loadAsm();
       return;
     }
+    kizState.marketplace = res.marketplace;
     kizState.canSubmit = res.can_submit !== false;
+    $("kizRefresh").hidden = res.marketplace !== "wb" || kizState.canSubmit;
     $("kizRemoveRemote").hidden = res.marketplace !== "ozon" || !res.have || !res.can_submit;
     kizState.need = res.need || 0;
     const allowedIds = new Set((res.products || []).filter((p) => p.required || (kizState.manual && p.marked)).map((p) => String(p.product_id)));
@@ -2618,6 +2622,7 @@ async function loadKizStep() {
     if (mine !== kizLoad) return;
     $("kizSub").textContent = identity;
     say($("kizMsg"), e.message, "bad");
+    $("kizRefresh").hidden = localRow?.marketplace !== "wb";
   }
 }
 
@@ -2737,6 +2742,7 @@ $("kizList").onclick = (e) => {
   $("kizInput").focus();
 };
 
+$("kizRefresh").onclick = () => { if (!kizBusy) loadKizStep(); };
 $("kizSkip").onclick = async () => {
   if (kizBusy) return;
   if (kizState.index < kizState.ids.length - 1) {
@@ -2777,6 +2783,13 @@ $("kizSend").onclick = async () => {
       btn.classList.add("is-on");
     }
     const notes = (res.notes || []).join(" ");
+    if (kizState.marketplace === "wb" && ["pending", "required", "optional"].includes(res.state)) {
+      kizState.canSubmit = false;
+      kizState.refreshOnClose = true;
+      $("kizRefresh").hidden = false;
+      say($("kizMsg"), notes);
+      return;
+    }
     const more = kizState.index < kizState.ids.length - 1;
     if (more) {
       say($("kizMsg"), "Коды отправлены." + (notes ? " " + notes : "") + " Следующее задание.", "ok");
@@ -2789,7 +2802,10 @@ $("kizSend").onclick = async () => {
     await loadAsm();
   } catch (e) {
     say($("kizMsg"), e.message, "bad");
-    $("kizSend").disabled = false;
+    if (kizState.marketplace === "wb") {
+      $("kizRefresh").hidden = false;
+      if (/обнови статус/i.test(e.message)) kizState.canSubmit = false;
+    }
   } finally {
     kizBusy = false;
     ["kizInput", "kizSkip", "kizClear", "kizClose", "kizProduct"].forEach((id) => $(id).disabled = false);

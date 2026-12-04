@@ -25,6 +25,7 @@ OZON_SHIPPED = set()
 CALLS = []
 WB_SENT = {}
 SUPPLY_SEQ = []
+WB_MEMBERS = {}
 # точки сдачи, которые «приняла» площадка: {supplyId: тело запроса}
 POINT_SET = {}
 # поставки, отсканированные в пункте отгрузки: точку у них менять поздно
@@ -237,6 +238,8 @@ def fake_req(method, url, headers=None, **kw):
     if url.endswith("/trbx") and method in ("PATCH", "DELETE"):
         return Fake(204)
     if "/supplies/" in url and url.endswith("/orders") and method == "PATCH":
+        supply = url.rsplit("/", 2)[1]
+        WB_MEMBERS.setdefault(supply, set()).update(kw["json"]["orders"])
         return Fake(204)
     if url.endswith("/deliver"):
         return Fake(204)
@@ -319,7 +322,7 @@ def fake_req(method, url, headers=None, **kw):
         ids = (kw.get("json") or {}).get("orders") or []
         return Fake(200, {"orders": [{"id": i, "supplierStatus": "confirm", "wbStatus": "waiting"} for i in ids]})
     if method == "GET" and path.endswith("/order-ids"):
-        return Fake(200, {"orderIds": []})
+        return Fake(200, {"orderIds": sorted(WB_MEMBERS.get(path.rsplit("/", 2)[1], ()))})
     if method == "GET" and path.endswith("/trbx"):
         return Fake(200, {"trbxes": []})
     if method == "GET" and path.endswith("/api/v3/supplies"):
@@ -650,6 +653,7 @@ mark_ship = db.upsert_shipment(
     extra={"status_group": "assembling", "accepted_at": "2026-09-20 10:12"},
 )
 db.set_shipment_supply([mark_ship], "WB-GI-MARK")
+WB_MEMBERS["WB-GI-MARK"] = {778}
 real = kiz._wb_meta
 kiz._wb_meta = lambda cab, ext: {"id": ext, "metaDetails": [{"key": "sgtin", "value": None, "decision": "optional"}]}
 try:
