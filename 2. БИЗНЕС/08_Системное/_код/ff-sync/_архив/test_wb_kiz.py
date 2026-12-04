@@ -14,6 +14,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import db
 import kiz
 import supply_flow
+import wb_supply
+import net
+import requests
 
 
 def mark(gtin, serial):
@@ -48,7 +51,9 @@ class Warehouse(unittest.TestCase):
         self.after = "optional"
         self.fail_put = False
         stack.enter_context(patch.object(kiz, "req", side_effect=self.market))
-        self.wb_deliver = stack.enter_context(patch.object(supply_flow.wb_supply, "deliver"))
+        self.original_deliver = wb_supply.deliver
+        self.card = stack.enter_context(patch.object(supply_flow.wb_supply, "info", return_value={"id":"s1","done":False}))
+        self.wb_deliver = stack.enter_context(patch.object(supply_flow.wb_supply, "deliver", return_value=204))
         self.members = stack.enter_context(patch.object(supply_flow.wb_supply, "order_ids", return_value=["101"]))
         self.a = mark(self.gtin, "123456789012A")
         self.b = mark(self.gtin, "123456789012B")
@@ -156,6 +161,164 @@ class Warehouse(unittest.TestCase):
         with self.assertRaisesRegex(kiz.KizError, "101"):
             kiz.submit(3,[self.a])
         self.assertEqual(self.puts,["101"])
+
+    def test_lost_put_and_old_filled_never_release_or_dispatch(self):
+        self.fail_put = True
+        with self.assertRaises(kiz.KizError):
+            kiz.submit(1, [self.b])
+        self.assertIsInstance(json.loads(kiz.wb_marks.pending_path(kiz._row(1)).read_text()), list)
+        for value in (self.a, self.b[:-1] + "X", [self.b,self.a], None):
+            self.state["101"] = ("filled", value)
+            kiz.plan(1)
+            self.assertTrue(kiz.wb_marks.outstanding(kiz._row(1)))
+            with self.assertRaisesRegex(ValueError, "неподтверждённая"):
+                supply_flow.deliver(1,confirm=True)
+        self.wb_deliver.assert_not_called()
+        self.state["101"] = ("filled", [self.b])
+        kiz.plan(1)
+        self.assertFalse(kiz.wb_marks.outstanding(kiz._row(1)))
+        self.assertTrue(supply_flow.deliver(1,confirm=True)["ok"])
+        self.assertEqual(self.wb_deliver.call_count,1)
+
+    def test_manual_gtin_checked_before_any_put(self):
+        with db.connect() as c:
+            c.execute("UPDATE catalog_cache SET gtin='' WHERE ext_article='326'")
+        self.assertTrue(kiz.plan(1)["manual_gtin_check"])
+        with self.assertRaisesRegex(kiz.KizError,"подтверди"):
+            kiz.submit(1,[self.a])
+        self.assertFalse(self.puts)
+        self.assertEqual(kiz.submit(1,[self.a],gtin_checked=True)["sent"],1)
+        self.assertIn("manual_gtin_checked",self.file.read_text())
+
+    def foreign_order(self, mp, ext):
+        with db.connect() as c:
+            c.execute("INSERT INTO cabinets (id,client_id,marketplace,token) VALUES (2,1,?,'test')",(mp,))
+            c.execute("INSERT INTO shipments (id,cabinet_id,client_id,marketplace,kind,ext_id,article,status_group) "
+                      "VALUES (9,2,1,?,'fbs',?,'326','new')",(mp,ext))
+        return kiz._row(9)
+
+    def test_foreign_market_block_and_both_orders_in_review(self):
+        self.foreign_order("ozon","oz-101")
+        db.replace_shipment_marks(9,[{"code":self.a,"article":"326"}])
+        with self.assertRaisesRegex(kiz.KizError,"OZON oz-101"):
+            kiz.submit(1,[self.a])
+        self.assertFalse(self.puts)
+        self.state['101']=('filled',self.a)
+        with self.assertRaisesRegex(ValueError,"OZON oz-101"):
+            supply_flow.deliver(1,confirm=True)
+        self.wb_deliver.assert_not_called()
+        db.replace_shipment_marks(1,[{"code":self.a,"article":"326"}])
+        groups = kiz.wb_marks.review_conflicts(kiz.normalize_wb_code)
+        self.assertEqual({o["order"] for o in groups[0]},{"101","oz-101"})
+        self.assertNotIn(self.a,json.dumps(groups))
+        with self.assertRaisesRegex(kiz.KizError,"WB 101"):
+            kiz.submit(9,[self.a])
+
+    def test_pending_in_other_cabinet_blocks_same_serial(self):
+        self.foreign_order("wb","108")
+        self.fail_put = True
+        with self.assertRaises(kiz.KizError):
+            kiz.submit(1,[self.a])
+        with self.assertRaisesRegex(kiz.KizError,"WB 101"):
+            kiz.submit(9,[self.a])
+        self.assertEqual(self.puts,["101"])
+
+    def test_dispatch_rejection_records_result_and_new_wb_observation(self):
+        self.state["101"]=("sgtinIntroduced",self.a)
+        def rejection(*args):
+            self.state["101"]=("sgtinNotFound",self.b)
+            raise wb_supply.DispatchError("Отказ WB",409,"marking denied")
+        self.wb_deliver.side_effect=rejection
+        with self.assertRaisesRegex(ValueError,"открыта"):
+            supply_flow.deliver(1,confirm=True)
+        events=[json.loads(line) for line in self.file.read_text().splitlines()]
+        before,after=events[-2:]
+        self.assertEqual((before["wb_value"],after["wb_value"],after["decision"]),(self.a,self.b,"sgtinNotFound"))
+        self.assertEqual(before["attempt"],after["attempt"])
+        eventfile=kiz.wb_marks.dispatch_log(supply_flow._supply(1))
+        events=[json.loads(x) for x in eventfile.read_text().splitlines()]
+        self.assertEqual([x["stage"] for x in events],["requested","response","open_rechecked"])
+        self.assertEqual((events[1]["http"],events[1]["attempt"]),(409,after["attempt"]))
+        self.assertEqual(stat.S_IMODE(eventfile.stat().st_mode),0o600)
+        self.assertEqual(db.get_wb_supply(1)["state"],"open")
+
+    def test_lost_dispatch_reply_reconciles_closed_without_repeat(self):
+        self.state["101"]=("filled",self.a)
+        self.wb_deliver.side_effect=wb_supply.DispatchError("нет ответа")
+        self.card.side_effect=[{"id":"s1","done":False},{"id":"s1","done":True}]
+        self.assertTrue(supply_flow.deliver(1,confirm=True)["ok"])
+        self.assertEqual(self.wb_deliver.call_count,1)
+        self.assertEqual(db.get_wb_supply(1)["state"],"ready")
+
+    def test_crash_before_commit_does_not_repeat_dispatch(self):
+        s=supply_flow._supply(1)
+        kiz.wb_marks.dispatch_event(s,[kiz._row(1)],"old","requested")
+        with self.assertRaisesRegex(ValueError,"подтверди передачу заново"):
+            supply_flow.deliver(1,confirm=True)
+        self.wb_deliver.assert_not_called()
+        kiz.wb_marks.dispatch_event(s,[kiz._row(1)],"sent","accepted",http=204)
+        with self.assertRaisesRegex(ValueError,"ранее подтвердил"):
+            supply_flow.deliver(1,confirm=True)
+        self.wb_deliver.assert_not_called()
+
+    def test_two_cabinets_scanning_one_unit_at_once(self):
+        self.foreign_order("wb", "108")
+        self.state["108"] = ("required", None)
+        def scan(order):
+            try:
+                return kiz.submit(order, [self.a], gtin_checked=True)["sent"]
+            except kiz.KizError as exc:
+                return str(exc)
+        with ThreadPoolExecutor(2) as pool:
+            outcomes = list(pool.map(scan, (1, 9)))
+        self.assertIn(1, outcomes)
+        self.assertEqual(len(self.puts), 1)
+        self.assertIn("другом кабинете", str(outcomes))
+
+    def test_closed_and_scanned_settles_without_second_dispatch(self):
+        self.card.return_value = {"id": "s1", "done": True, "scanDt": "2026-12-01T10:00:00Z"}
+        self.assertTrue(supply_flow.deliver(1, confirm=True)["ok"])
+        self.assertEqual(db.get_wb_supply(1)["state"], "delivered")
+        self.assertEqual(kiz._row(1)["status_group"], "shipped")
+        self.wb_deliver.assert_not_called()
+
+    def test_ozon_ambiguous_request_releases_only_after_exact_readback(self):
+        row = self.foreign_order("ozon", "oz-a")
+        kiz.wb_marks.reserve(row, [self.a], set())
+        with patch.object(kiz, "_ozon_edit_note", return_value=""), \
+                patch.object(kiz, "_ozon_create", return_value={"products": []}), \
+                patch.object(kiz, "_ozon_product_info", return_value=[]):
+            with self.assertRaisesRegex(kiz.KizError, "не подтвердил"):
+                kiz.clear_ozon_marks(9)
+        for observed in (self.b, self.a):
+            remote = {"products": [], "_remote_marks": [{"code": observed, "gtin": self.gtin, "article": "326"}]}
+            with patch.object(kiz, "_ozon_plan", return_value=remote):
+                kiz.plan(9)
+            self.assertEqual(bool(kiz.wb_marks.outstanding(row)), observed != self.a)
+        self.assertEqual([r["code"] for r in db.list_shipment_marks([9])], [self.a])
+
+    def test_server_error_keeps_http_status_without_retry(self):
+        response = requests.Response()
+        response.status_code = 503
+        response._content = b"unavailable"
+        session = Mock()
+        session.request.return_value = response
+        with patch.object(net, "session", return_value=session), patch.object(net, "pause"):
+            with self.assertRaises(wb_supply.DispatchError) as err:
+                self.original_deliver({"token": "test"}, "s1")
+        self.assertEqual((err.exception.status, err.exception.detail), (503, "unavailable"))
+        self.assertIs(session.request.call_args.kwargs["allow_redirects"], False)
+        self.assertEqual(session.request.call_count, 1)
+
+    def test_transport_timeout_makes_one_request(self):
+        # Exercise the actual transport policy without a network connection.
+        session=Mock()
+        session.request.side_effect=requests.Timeout("lost")
+        with patch.object(net,"session",return_value=session), patch.object(net,"drop_session"), patch.object(net,"pause"):
+            with patch.object(wb_supply,"deliver",self.original_deliver):
+                with self.assertRaises(wb_supply.DispatchError):
+                    wb_supply.deliver({"token":"test"},"s1")
+        self.assertEqual(session.request.call_count,1)
 
     def test_audit_failure_blocks_put(self):
         with patch.object(kiz.wb_marks,'audit',side_effect=OSError(28,'full')):

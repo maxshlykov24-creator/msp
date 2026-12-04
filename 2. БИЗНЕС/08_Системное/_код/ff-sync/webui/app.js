@@ -2372,6 +2372,21 @@ $("aDone").onclick = asmDone;
 
 // коды маркировки: склад пикает сканером, отправляем на площадку набором
 
+if ($("markConflicts")) $("markConflicts").ontoggle = async () => {
+  if (!$("markConflicts").open) return;
+  const list = $("markConflictList");
+  list.textContent = "Проверяю складские записи…";
+  try {
+    const { groups } = await api("/api/marking/conflicts");
+    list.textContent = groups.length ? "Сверь эти задания по упаковкам и документам возврата." : "Совпадений в складском учёте нет.";
+    for (const orders of groups) {
+      const item = document.createElement("p");
+      item.textContent = orders.map(o => [o.marketplace.toUpperCase(), o.order, o.article, o.date].filter(Boolean).join(" · ")).join(" ↔ ");
+      list.append(item);
+    }
+  } catch (e) { list.textContent = e.message; }
+};
+
 let kizState = { ids: [], index: 0, id: 0, need: 0, codes: [], products: [], assignments: {} };
 
 const kizLayoutMessage = "В коде есть русские буквы. Переключи клавиатуру на ENG, очисти этот ввод и отсканируй код заново. Отправка заблокирована.";
@@ -2602,6 +2617,8 @@ async function loadKizStep() {
       return;
     }
     kizState.marketplace = res.marketplace;
+    kizState.manualGtin = res.manual_gtin_check === true;
+    kizState.article = res.article || res.name || res.ext_id;
     kizState.canSubmit = res.can_submit !== false;
     $("kizRefresh").hidden = res.marketplace !== "wb" || kizState.canSubmit;
     $("kizRemoveRemote").hidden = res.marketplace !== "ozon" || !res.have || !res.can_submit;
@@ -2773,6 +2790,8 @@ $("kizSend").onclick = async () => {
     $("kizInput").focus();
     return;
   }
+  const manualGtin = kizState.marketplace === "wb" && kizState.manualGtin;
+  if (manualGtin && !confirm("В карточке WB нет товарного GTIN. Артикул на упаковке совпадает с заданием «" + kizState.article + "»?")) return;
   kizBusy = true;
   ["kizInput", "kizSkip", "kizClear", "kizClose", "kizProduct"].forEach((id) => $(id).disabled = true);
   $("kizSend").disabled = true;
@@ -2780,7 +2799,7 @@ $("kizSend").onclick = async () => {
   try {
     const res = await api("/api/assembly/" + kizState.id + "/kiz", {
       method: "POST",
-      body: JSON.stringify({ scan_trace: { version: 146, events: kizTrace }, codes: kizState.codes, assignments: kizState.codes.filter((code) => kizState.assignments[code] != null).map((code) => ({ code, product_id: kizState.assignments[code] })) }),
+      body: JSON.stringify({ gtin_checked: manualGtin, scan_trace: { version: 146, events: kizTrace }, codes: kizState.codes, assignments: kizState.codes.filter((code) => kizState.assignments[code] != null).map((code) => ({ code, product_id: kizState.assignments[code] })) }),
     });
     const row = state.asm.find((r) => r.id === kizState.id);
     if (row) row.marks = res.sent;

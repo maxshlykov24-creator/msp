@@ -6,6 +6,10 @@ WB не принял задание в поставку, у нас не долж
 """
 
 import time
+import uuid
+
+import requests
+import wb_kiz_control as wb_marks
 from datetime import datetime, timedelta, timezone
 
 import pack
@@ -333,15 +337,15 @@ def statuses_cargo(cargo_type):
     return statuses.cargo_kind(cargo_type)
 
 
-def _sync_dropoff(supply):
+def _sync_dropoff(supply, info=None):
     """Перечитать точку сдачи с карточки WB и записать к себе.
 
     Точку ставим мы, но подтверждает её только карточка: пока `shippingPointId`
     пустой, поставка уйдёт в СЦ, и оператор должен видеть это, а не надпись
     «ПВЗ», выведенную из габарита.
     """
-    cab = _cab_of_supply(supply)
-    info = wb_supply.info(cab, supply["ext_id"]) or {}
+    if info is None:
+        info = wb_supply.info(_cab_of_supply(supply), supply["ext_id"]) or {}
     cargo, flag, point = _dropoff_from_card(info)
     cargo = cargo or str(_col(supply, "cargo_type") or "")
     _apply_dropoff(supply, flag, cargo, point)
@@ -1041,7 +1045,7 @@ def drop_box(box_id):
     return {"ok": True}
 
 
-def _wb_mark_check(supply, rows, stage):
+def _wb_mark_check(supply, rows, stage, attempt=None):
     import kiz
     try:
         members = wb_supply.order_ids(_cab_of_supply(supply), supply["ext_id"])
@@ -1049,7 +1053,7 @@ def _wb_mark_check(supply, rows, stage):
         raise ValueError("WB не подтвердил состав поставки. Обнови проверку.") from exc
     if set(members) != {str(row["ext_id"]) for row in rows}:
         return "Состав поставки изменился в WB. Обнови поставку и повтори проверку КиЗ."
-    return kiz.wb_dispatch_gap(rows, stage)
+    return kiz.wb_dispatch_gap(rows, stage, attempt)
 
 
 def deliver(supply_id, confirm=False, force=False):
@@ -1070,6 +1074,28 @@ def deliver(supply_id, confirm=False, force=False):
         return _deliver_checked(_supply(supply_id))
 
 
+def _dispatch_card(cab, ext):
+    try:
+        card = wb_supply.info(cab, ext, strict=True)
+    except (wb_supply.SupplyError, requests.RequestException) as exc:
+        raise ValueError("WB не подтвердил состояние поставки. Обнови проверку.") from exc
+    if not isinstance(card, dict) or card.get("id") != ext or type(card.get("done")) is not bool:
+        raise ValueError("Неполный ответ WB по поставке. Обнови проверку.")
+    return card
+
+
+def _dispatch_readback(cab, supply, rows, attempt):
+    import kiz
+    try:
+        orders = kiz._wb_meta_many(cab, [r["ext_id"] for r in rows])
+    except (kiz.KizError, requests.RequestException):
+        wb_marks.dispatch_event(supply, rows, attempt, "metadata_unavailable")
+        return
+    for row in rows:
+        item = kiz._wb_sgtin(orders.get(str(row["ext_id"]), {}))
+        kiz._wb_audit(row, "dispatch_readback", item=item or {}, attempt=attempt)
+
+
 def _deliver_checked(supply):
     import statuses
     if supply["state"] != "open":
@@ -1077,16 +1103,54 @@ def _deliver_checked(supply):
     rows = list_supply_shipments(supply["cabinet_id"], supply["ext_id"])
     if not rows:
         raise ValueError("в поставке нет заданий")
-    gap = _wb_mark_check(supply, rows, "dispatch")
-    if gap:
-        raise ValueError(gap)
-    flag, _cargo, point = _sync_dropoff(supply)
+    cab = _cab_of_supply(supply)
+    card = _dispatch_card(cab, supply["ext_id"])
+    previous = wb_marks.last_dispatch(supply)
+    attempt = uuid.uuid4().hex
+    if previous.get("stage") in ("accepted", "closed", "already_closed") and not card["done"]:
+        raise ValueError("WB ранее подтвердил передачу, но карточка ещё открыта. Повторная передача остановлена.")
+    if previous.get("stage") in ("requested", "response", "metadata_unavailable", "unknown"):
+        attempt = previous["attempt"]
+        wb_marks.dispatch_event(supply, rows, attempt, "closed" if card["done"] else "open_rechecked")
+        if not card["done"]:
+            raise ValueError("WB подтвердил, что поставка открыта. Проверь КиЗ и подтверди передачу заново.")
+    flag, _cargo, point = _sync_dropoff(supply, card)
+    if not card["done"]:
+        gap = _wb_mark_check(supply, rows, "dispatch", attempt)
+        if gap:
+            raise ValueError(gap)
+        wb_marks.dispatch_event(supply, rows, attempt, "requested")
+        try:
+            http = wb_supply.deliver(cab, supply["ext_id"])
+        except wb_supply.DispatchError as exc:
+            wb_marks.dispatch_event(supply, rows, attempt, "response", http=exc.status, detail=exc.detail)
+            _dispatch_readback(cab, supply, rows, attempt)
+            try:
+                card = _dispatch_card(cab, supply["ext_id"])
+            except ValueError:
+                wb_marks.dispatch_event(supply, rows, attempt, "unknown")
+                raise ValueError("Результат передачи пока неизвестен. Обнови состояние поставки в WB.") from exc
+            wb_marks.dispatch_event(supply, rows, attempt, "closed" if card["done"] else "open_rechecked")
+            if not card["done"]:
+                raise ValueError(str(exc) + " По свежему ответу WB поставка открыта. Проверь КиЗ.") from exc
+        else:
+            wb_marks.dispatch_event(supply, rows, attempt, "accepted", http=http)
+    else:
+        wb_marks.dispatch_event(supply, rows, attempt, "already_closed")
+    # One commit: a failed/retried local update cannot strand half of the orders.
+    scanned = bool(card.get("scanDt"))
+    with connect() as db:
+        changed = db.execute("UPDATE wb_supplies SET state=?, delivered_at=? WHERE id=? AND state='open'",
+                   ("delivered" if scanned else "ready", _wb_stamp(card.get("scanDt") or card.get("closedAt")) or now_iso(), supply["id"]))
+        if changed.rowcount:
+            db.execute("UPDATE shipments SET work_state=?, "
+                       "status_group=CASE WHEN ? THEN 'shipped' ELSE status_group END, "
+                       "status=CASE WHEN ? THEN 'передано в доставку / в работе' ELSE status END "
+                       "WHERE cabinet_id=? AND supply_ext=? "
+                       "AND coalesce(status_group,'') NOT IN ('shipped','pickup','delivered','cancelled')",
+                       ("" if scanned else "ready", scanned, scanned, supply["cabinet_id"], supply["ext_id"]))
     pickup = statuses.to_pickup("", flag, point)
     loose = [r for r in rows if not (r["trbx_ext"] or "")] if pickup else []
-    cab = _cab_of_supply(supply)
-    wb_supply.deliver(cab, supply["ext_id"])
-    set_wb_supply_state(supply["id"], "ready", now_iso())
-    set_work_state([r["id"] for r in rows], "ready")
     return {
         "ok": True,
         "orders": len(rows),

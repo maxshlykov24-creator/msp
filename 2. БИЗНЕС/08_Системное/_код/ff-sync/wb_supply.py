@@ -251,16 +251,26 @@ def supply_qr(cab, supply_ext, kind="png"):
     return {"barcode": str(data.get("barcode") or supply_ext), "png": png}, []
 
 
+class DispatchError(SupplyError):
+    def __init__(self, message, status=None, detail=None):
+        super().__init__(message)
+        self.status = status
+        self.detail = detail
+
+
 def deliver(cab, supply_ext):
     """Передать поставку в доставку. Необратимо."""
-    r = req(
-        "PATCH",
-        "%s/api/v3/supplies/%s/deliver" % (WB_BASE, supply_ext),
-        headers=wb_headers(cab["token"]),
-    )
+    try:
+        r = req("PATCH", "%s/api/v3/supplies/%s/deliver" % (WB_BASE, supply_ext),
+                headers=wb_headers(cab["token"]), retry_safe=False, allow_redirects=False)
+    except requests.RequestException as exc:
+        response = exc.response
+        raise DispatchError("Нет подтверждения передачи от WB.", getattr(response, "status_code", None),
+                            response.text[:1500] if response is not None else None) from exc
     if r.status_code not in (200, 204):
-        raise _fail(r, "не передал поставку в доставку")
-    return True
+        raise DispatchError("WB не подтвердил передачу поставки (HTTP %s)." % r.status_code,
+                            r.status_code, (r.text or "")[:1500])
+    return r.status_code
 
 
 SUPPLIES_CHUNK = 1000  # предел выдачи списка поставок за запрос

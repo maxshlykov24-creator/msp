@@ -452,6 +452,7 @@ def _ozon_submit(row, cab, codes, assignments=None):
             body["rnpt"] = ex["rnpt"]
         item["exemplars"].append(body)
 
+    wb_marks.reserve(row, codes, wb_marks.outstanding(row))
     r = req(
         "POST",
         OZON_SET,
@@ -460,6 +461,8 @@ def _ozon_submit(row, cab, codes, assignments=None):
         retry_safe=False,
     )
     if r.status_code != 200:
+        if 400 <= r.status_code < 500 and r.status_code != 408:
+            wb_marks.release(row)
         _fail(r, "Ozon не принял коды маркировки")
 
     # set асинхронный: 200 значит «задачу приняли», результат смотрим в status
@@ -473,6 +476,7 @@ def _ozon_submit(row, cab, codes, assignments=None):
     if state == "validation_in_process":
         notes.append("Ozon ещё проверяет коды. Жми «Собрано», когда проверка пройдёт.")
     elif state == "ship_not_available":
+        wb_marks.release(row)
         raise KizError('Ozon отклонил маркировку: сборка недоступна. Проверь коды в кабинете.')
     elif state == "ship_available":
         notes.append("Ozon проверил коды: сборка доступна.")
@@ -537,7 +541,7 @@ def _wb_audit(row, stage, **details):
         raise KizError("Не удалось записать проверку КиЗ в журнал. Повтори проверку.") from exc
 
 
-def wb_dispatch_gap(rows, stage="preflight"):
+def wb_dispatch_gap(rows, stage="preflight", attempt=None):
     grouped = {}
     for row in rows:
         if row["marketplace"] == "wb" and row["kind"] == "fbs":
@@ -554,7 +558,7 @@ def wb_dispatch_gap(rows, stage="preflight"):
         local_codes = defaultdict(list)
         for mark in list_shipment_marks([r["id"] for r in group]):
             local_codes[mark["shipment_id"]].append(mark["code"])
-        batch = uuid.uuid4().hex
+        batch = attempt or uuid.uuid4().hex
         # Capture the decision and the value from the SAME response, before any
         # secondary request (which could time out or observe a later decision).
         for row in group:
@@ -569,6 +573,9 @@ def wb_dispatch_gap(rows, stage="preflight"):
         for row in group:
             ext = str(row["ext_id"])
             who = "%s (%s)" % (ext, row["article"] or "")
+            if wb_marks.outstanding(row):
+                problems.append("%s: есть неподтверждённая отправка КиЗ. Обнови статус и сверь точный код." % who)
+                continue
             if ext not in orders:
                 problems.append("%s: WB не отдал данные по заданию." % who)
                 continue
@@ -577,6 +584,7 @@ def wb_dispatch_gap(rows, stage="preflight"):
             marks = [normalize_wb_code(v) for v in observed[ext]]
             if decision in WB_DONE or decision == "optional" or not item:
                 issue = checks.issue(row, marks) if checks and marks else ""
+                issue = issue or wb_marks.other_assignments(row, marks, normalize_wb_code)
                 if not issue and (product_marked(row) or decision in WB_DONE):
                     if len(marks) != max(1, int(row["qty"] or 1)):
                         issue = "Количество КиЗ у WB не совпадает с количеством товара. Сверь упаковки."
@@ -647,6 +655,13 @@ def missing_mark_note(rows, moved=None):
                     pair_code, pair_ext, mark.get('article') or '', mark.get('gtin') or '')
                 if note:
                     wrong.append('%s: %s' % (row['ext_id'], note))
+            codes = [m["code"] for m in remote.get("_remote_marks", [])]
+            issue = wb_marks.other_assignments(row, codes, normalize_wb_code)
+            reserved = wb_marks.reservation(row)
+            if reserved and not wb_marks.matches(reserved, codes):
+                issue = issue or "Обнови КиЗ и сверь отправленные коды Ozon."
+            if issue:
+                wrong.append("%s: %s" % (row["ext_id"], issue))
             for product in remote['products']:
                 if product['required'] and product['filled'] < product['quantity']:
                     missing.append('%s: %s из %s' % (
@@ -684,11 +699,10 @@ def _wb_status(row, cab):
     with run_lock(name="wb-kiz-cab-%d" % row["cabinet_id"]):
         item = _wb_sgtin(_wb_meta(cab, row["ext_id"])) or {}
         _wb_audit(row, "status", item=item)
-        pending = wb_marks.outstanding(row)
+        saved = wb_marks.reservation(row)
         values = wb_marks.values(item)
-        units = {wb_marks.identity(normalize_wb_code(v)) for v in values}
         decision = item.get("decision")
-        if pending and values and (units <= pending or decision in WB_DONE):
+        if wb_marks.matches(saved, values):
             if decision in (*WB_DONE, "pending", "optional", "required"):
                 replace_shipment_marks(row["id"], [
                     {"code": v, "gtin": gtin_of(v), "article": row["article"]} for v in values
@@ -735,12 +749,17 @@ def _wb_plan(row, cab):
         note = "WB не требует код по этому заданию, но примет его."
     else:
         note = "WB: %s." % note
+    can_submit = decision in (*WB_WANT, "optional") and not (have and decision in ("optional", "required"))
+    if wb_marks.outstanding(row):
+        note += " Осталась неподтверждённая отправка. Сверь КиЗ упаковки и значение у WB."
+    manual = can_submit and not wb_marks.catalog_gtins(row)
+    if manual:
+        note += " В карточке WB нет товарного GTIN. Перед отправкой сверь артикул на упаковке."
     return {"need": need, "have": have, "products": [], "note": note, "decision": decision,
-            "wb_codes": remote_codes,
-            "can_submit": decision in (*WB_WANT, "optional") and not (have and decision in ("optional", "required"))}
+            "wb_codes": remote_codes, "manual_gtin_check": manual, "can_submit": can_submit}
 
 
-def _wb_submit(row, cab, codes):
+def _wb_submit(row, cab, codes, gtin_checked=False):
     attempt = uuid.uuid4().hex
     item = _wb_sgtin(_wb_meta(cab, row["ext_id"]))
     _wb_audit(row, "scan", sent=codes, item=item or {}, attempt=attempt)
@@ -765,15 +784,20 @@ def _wb_submit(row, cab, codes):
     issue = issue or checks.issue(row, codes)
     if issue:
         raise KizError(issue)
-    pending = wb_marks.outstanding(row)
+    if not checks.expected_gtins(row):
+        if gtin_checked is not True:
+            raise KizError("В карточке WB нет товарного GTIN. Обнови окно КиЗ и подтверди сверку артикула с упаковкой.")
+        _wb_audit(row, "manual_gtin_checked", sent=codes, attempt=attempt)
+    reserved = wb_marks.reservation(row)
+    pending = set(reserved["held"]) if reserved else set()
     replacing_rejected = decision in WB_WANT and decision != "required"
-    if pending and not replacing_rejected and not {wb_marks.identity(code) for code in codes} <= pending:
+    if pending and not replacing_rejected and not wb_marks.matches(reserved, codes):
         raise KizError("Есть неподтверждённая отправка другого КиЗ. Обнови статус и сверь задание в WB.")
     _wb_audit(row, "submit", sent=codes, attempt=attempt)
     wb_marks.reserve(row, codes, pending)
     try:
         r = req("PUT", WB_SGTIN % row["ext_id"], headers=wb_headers(cab["token"]),
-                json={"sgtins": codes}, retry_safe=False)
+                json={"sgtins": codes}, retry_safe=False, allow_redirects=False)
     except Exception:
         _wb_audit(row, "put_unknown", attempt=attempt)
         raise KizError("Нет подтверждения передачи. Обнови статус КиЗ перед повтором.") from None
@@ -789,7 +813,7 @@ def _wb_submit(row, cab, codes):
         raise KizError("КиЗ передан, ответ проверки недоступен. Обнови статус задания.") from None
     _wb_audit(row, "after_submit", item=item, sent=codes, attempt=attempt)
     decision = str(item.get("decision") or "")
-    matches = set(wb_marks.values(item)) == set(codes)
+    matches = sorted(wb_marks.values(item)) == sorted(codes)
     if decision in WB_WANT and decision != "required":
         if matches:
             wb_marks.release(row)
@@ -810,6 +834,11 @@ def _wb_submit(row, cab, codes):
 
 
 def plan(ship_id):
+    with run_lock(name="kiz-%s" % int(ship_id)):
+        return _plan_locked(ship_id)
+
+
+def _plan_locked(ship_id):
     """Сколько кодов ждёт площадка по этому отправлению и что уже принято."""
     row = _row(ship_id)
     cab = _cab(row)
@@ -830,6 +859,8 @@ def plan(ship_id):
             {'code': r.get('code') or '', 'gtin': r.get('gtin') or '', 'article': r.get('article') or ''}
             for r in remote_marks
         ])
+    if row["marketplace"] == "ozon" and wb_marks.matches(wb_marks.reservation(row), [r["code"] for r in remote_marks]):
+        wb_marks.release(row)
     saved = [r["code"] for r in list_shipment_marks([row["id"]])]
     if "wb_codes" in out:
         remote_codes = out.pop("wb_codes")
@@ -881,6 +912,8 @@ def clear_ozon_marks(ship_id):
                     examples.append(body)
                 if examples:
                     products.append({'product_id': prod['product_id'], 'exemplars': examples})
+            if wb_marks.outstanding(row) and not products:
+                raise KizError('Ozon ещё не подтвердил отправленные КиЗ. Обнови статус перед удалением.')
             if products:
                 r = req('POST', OZON_SET, headers=ozon_headers(cab['client_id_ext'], cab['token']),
                         json={'posting_number': row['ext_id'], 'products': products}, retry_safe=False)
@@ -892,15 +925,16 @@ def clear_ozon_marks(ship_id):
                     raise KizError('Ozon ещё не подтвердил удаление. Обнови проверку КиЗ; локальные коды пока сохранены.')
                 _ozon_product_info(row, fresh)
             replace_shipment_marks(row['id'], [])
+            wb_marks.release(row)
             return {'removed': True}
     except BlockingIOError:
         raise KizError('Коды этого задания уже изменяются. Дождись результата.')
 
 
-def submit(ship_id, raw_codes, assignments=None):
+def submit(ship_id, raw_codes, assignments=None, gtin_checked=False):
     try:
         with run_lock(name="kiz-%s" % int(ship_id), blocking=False):
-            return _submit(ship_id, raw_codes, assignments)
+            return _submit(ship_id, raw_codes, assignments, gtin_checked)
     except BlockingIOError:
         raise KizError("Код этого задания уже отправляется. Дождись результата.")
     except KizError as exc:
@@ -918,7 +952,7 @@ def submit(ship_id, raw_codes, assignments=None):
         raise
 
 
-def _submit(ship_id, raw_codes, assignments=None):
+def _submit(ship_id, raw_codes, assignments=None, gtin_checked=False):
     """Передать коды на площадку и записать их себе — но только после её «да»."""
     codes = clean_codes([normalize_wb_code(code) for code in raw_codes or []])
     if not codes:
@@ -927,21 +961,23 @@ def _submit(ship_id, raw_codes, assignments=None):
     cab = _cab(row)
     if row["kind"] != "fbs":
         raise KizError("коды маркировки вводим только по FBS")
-    if row["marketplace"] == "ozon":
-        res = _ozon_submit(row, cab, codes, assignments)
-    elif row["marketplace"] == "wb":
-        # Serialize check, PUT, readback and local persistence across workstations.
-        with run_lock(name="wb-kiz-cab-%d" % row["cabinet_id"]):
-            res = _wb_submit(row, cab, codes)
-            replace_shipment_marks(row["id"], [
-                {"code": code, "gtin": gtin_of(code), "article": row["article"] or ""} for code in codes
-            ])
-            wb_marks.release(row)
-            return res
-    else:
-        raise KizError("неизвестная площадка %s" % row["marketplace"])
-    replace_shipment_marks(
-        row["id"],
-        res.pop('_saved', None) or [{"code": code, "gtin": gtin_of(code), "article": row["article"] or ""} for code in codes],
-    )
-    return res
+    with wb_marks.lock_units(codes):
+        issue = wb_marks.other_assignments(row, codes, normalize_wb_code)
+        if issue:
+            raise KizError(issue)
+        if row["marketplace"] == "wb":
+            with run_lock(name="wb-kiz-cab-%d" % row["cabinet_id"]):
+                result = _wb_submit(row, cab, codes, gtin_checked)
+                replace_shipment_marks(row["id"], [
+                    {"code": v, "gtin": gtin_of(v), "article": row["article"]} for v in codes
+                ])
+                wb_marks.release(row)
+                return result
+        if row["marketplace"] != "ozon":
+            raise KizError("неизвестная площадка %s" % row["marketplace"])
+        if wb_marks.outstanding(row):
+            raise KizError("Есть неподтверждённая передача в Ozon. Открой КиЗ и сверь результат перед повтором.")
+        result = _ozon_submit(row, cab, codes, assignments)
+        replace_shipment_marks(row["id"],result.pop("_saved"))
+        wb_marks.release(row)
+        return result

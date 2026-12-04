@@ -339,7 +339,7 @@ def fake_req(method, url, headers=None, **kw):
             # в ЛК точку выбрали: так выглядит поставка, которую примет ПВЗ.
             # cargoType не подставляем — габарит в моке ведёт сама база
             return Fake(200, {
-                "id": tail,
+                "id": tail, "done": False,
                 "isPickupPointShipmentAllowed": True, "shippingPointId": 50095011,
             })
     return Fake(404, {"code": 404, "message": "мок не знает %s" % url})
@@ -605,28 +605,28 @@ assert not [c for c in CALLS if c[1].endswith("/exemplar/set")], "полезли
 assert [r["code"] for r in db.list_shipment_marks([oz_kiz])] == codes, "затёрли принятые коды"
 
 # 17. WB: код уходит в sgtins, экранированный разделитель GS становится символом
-full_code = "0104630568317423215EirD_orEif7X\x1d91EE12\x1d92" + "A" * 44
+full_code = "0104630568317423215EirD_orEif8X\x1d91EE12\x1d92" + "A" * 44
 for scanned in (full_code, full_code.replace("\x1d", ""), full_code.replace("\x1d", "", 1), "]d2" + full_code):
     assert kiz.normalize_wb_code(scanned) == full_code
 assert kiz.normalize_wb_code(full_code.replace("\x1d", "")[:-1]).count("\x1d") == 0
 CALLS.clear()
 before_puts = len([c for c in CALLS if c[1].endswith("/meta/sgtin")])
 try:
-    kiz.submit(wb_kiz, ["0104630568317423215EirD_orEif7X91EE1292ABC123"])
+    kiz.submit(wb_kiz, ["0104630568317423215EirD_orEif8X91EE1292ABC123"], gtin_checked=True)
     raise AssertionError("КиЗ без GS отправлен на WB")
 except kiz.KizError as exc:
     assert "полный КиЗ" in str(exc), exc
 assert len([c for c in CALLS if c[1].endswith("/meta/sgtin")]) == before_puts
-out = kiz.submit(wb_kiz, ["0104630568317423215EirD_orEif7X\\u001d91EE12\\u001d92ABC123"])
+out = kiz.submit(wb_kiz, ["0104630568317423215EirD_orEif8X\\u001d91EE12\\u001d92ABC123"], gtin_checked=True)
 assert out["sent"] == 1, out
 put = [c for c in CALLS if c[1].endswith("/meta/sgtin")][0]
 assert put[0] == "PUT" and put[1].endswith("/api/v3/orders/777/meta/sgtin"), put
-assert put[2]["sgtins"] == ["0104630568317423215EirD_orEif7X\x1d91EE12\x1d92ABC123"], put[2]
+assert put[2]["sgtins"] == ["0104630568317423215EirD_orEif8X\x1d91EE12\x1d92ABC123"], put[2]
 assert out["state"] == "filled", out
 # площадка приняла — теперь код больше не запрашивается
 assert kiz.plan(wb_kiz)["need"] == 0, kiz.plan(wb_kiz)
 try:
-    kiz.submit(wb_kiz, ["0104630568317423215EirD_orEif7X\\u001d91EE12\\u001d92ABC123"])
+    kiz.submit(wb_kiz, ["0104630568317423215EirD_orEif8X\\u001d91EE12\\u001d92ABC123"], gtin_checked=True)
     raise AssertionError("WB принятый КиЗ перезаписан")
 except kiz.KizError as exc:
     assert "уже принял" in str(exc), exc
@@ -677,7 +677,7 @@ try:
     raise AssertionError("отдали поставку с маркированным товаром без КиЗ")
 except ValueError as exc:
     assert "без КиЗ" in str(exc), exc
-db.replace_shipment_marks(mark_ship, [{"code": "0104630568317423215EirD_orEif7X", "gtin": "", "article": "ЮБКА-1"}])
+db.replace_shipment_marks(mark_ship, [{"code": "0104630568317423215EirD_orEif9X", "gtin": "", "article": "ЮБКА-1"}])
 out = supply_flow.assemble([mark_ship])
 assert out["marked"] == 1, out
 db.set_wb_supply_state(mark_sup, "ready", "2026-09-20T10:13:00")

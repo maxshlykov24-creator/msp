@@ -1060,6 +1060,13 @@ def assembly_take(data: dict = Body(...), ff_session: str = Cookie(default="")):
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@app.get("/api/marking/conflicts")
+def marking_conflicts(ff_session: str = Cookie(default="")):
+    who(ff_session)
+    import kiz
+    return {"groups": kiz.wb_marks.review_conflicts(kiz.normalize_wb_code)}
+
+
 @app.get("/api/assembly/{ship_id}/kiz")
 def assembly_kiz_plan(ship_id: int, ff_session: str = Cookie(default="")):
     """Сколько кодов маркировки ждёт площадка по этому отправлению."""
@@ -1137,7 +1144,8 @@ def assembly_kiz_submit(ship_id: int, data: dict = Body(...), ff_session: str = 
     import kiz
 
     try:
-        return {"ok": True, **kiz.submit(ship_id, data.get("codes") or [], data.get('assignments'))}
+        return {"ok": True, **kiz.submit(ship_id, data.get("codes") or [], data.get('assignments'),
+                                         gtin_checked=data.get("gtin_checked") is True)}
     except kiz.KizError as exc:
         diagnostic_id = _kiz_scan_diagnostic(ship_id, data)
         raise HTTPException(status_code=400, detail=str(exc) + " · Диагностика: " + diagnostic_id)

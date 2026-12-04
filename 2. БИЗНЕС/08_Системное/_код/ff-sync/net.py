@@ -163,7 +163,7 @@ def req(method, url, headers=None, retry_safe=True, **kw):
             time.sleep(min(2 ** (attempt - 1), 8))
             continue
         if last.status_code >= 500 and not retry_safe:
-            raise requests.RequestException("Сервис не подтвердил создание (HTTP %s). Операция могла выполниться: обнови данные и проверь результат перед повтором." % last.status_code)
+            raise requests.RequestException("Сервис не подтвердил создание (HTTP %s). Операция могла выполниться: обнови данные и проверь результат перед повтором." % last.status_code, response=last)
         if last.status_code == 429 and "api-seller.ozon.ru" in url:
             # Повтор сразу продлевает отказ. Список после этого молчит полчаса.
             print("%s %s → 429" % (method, url), flush=True)
