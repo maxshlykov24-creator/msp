@@ -20,6 +20,7 @@ import re
 import json
 import logging
 import uuid
+from collections import defaultdict
 
 import wb_kiz_control as wb_marks
 
@@ -53,9 +54,10 @@ WB_WANT = (
     "sgtinAppliedNotPaid",
 )
 WB_DECISION_RU = {
-    "filled": "принято площадкой",
+    "filled": "код закреплён за заданием",
     "deadlineExceeded": "принято, срок проверки истёк",
     "sgtinIntroduced": "код введён в оборот",
+    "sgtinSoldB2B": "код допущен к повторной продаже",
     "optional": "не обязательно",
     "pending": "на проверке у площадки",
     "required": "нужен код",
@@ -541,13 +543,17 @@ def wb_dispatch_gap(rows, stage="preflight"):
         checks = None
         if codes:
             checks = wb_marks.Checks(cab_id, codes, normalize_wb_code)
+        local_codes = defaultdict(list)
+        for mark in list_shipment_marks([r["id"] for r in group]):
+            local_codes[mark["shipment_id"]].append(mark["code"])
+        batch = uuid.uuid4().hex
         # Capture the decision and the value from the SAME response, before any
         # secondary request (which could time out or observe a later decision).
         for row in group:
             ext = str(row["ext_id"])
             item = _wb_sgtin(orders.get(ext, {}))
-            if item or product_marked(row):
-                _wb_audit(row, stage, item=item or {})
+            if item or local_codes[row["id"]] or product_marked(row):
+                _wb_audit(row, stage, item=item or {}, local=local_codes[row["id"]], attempt=batch)
         if checks:
             issue = checks.verify_owners(cab, dict(observed), _wb_meta_many, _wb_sgtin, normalize_wb_code)
             if issue:
@@ -581,7 +587,7 @@ def wb_dispatch_gap(rows, stage="preflight"):
     shown = " ".join(problems[:6])
     if len(problems) > 6:
         shown += " И ещё %s." % (len(problems) - 6)
-    return "WB не закроет поставку, пока не зачтёт КиЗ. " + shown
+    return "Передача поставки остановлена. " + shown
 
 
 def product_marked(row):
@@ -763,18 +769,27 @@ def _wb_submit(row, cab, codes):
         if not pending and 400 <= r.status_code < 500 and r.status_code != 408:
             wb_marks.release(row)
         raise KizError("WB не подтвердил передачу КиЗ (HTTP %s). Обнови статус." % r.status_code)
-    item = _wb_sgtin(_wb_meta(cab, row["ext_id"])) or {}
+    try:
+        item = _wb_sgtin(_wb_meta(cab, row["ext_id"])) or {}
+    except (KizError, OSError):
+        _wb_audit(row, "readback_unavailable", attempt=attempt)
+        raise KizError("КиЗ передан, ответ проверки недоступен. Обнови статус задания.") from None
     _wb_audit(row, "after_submit", item=item, sent=codes, attempt=attempt)
     decision = str(item.get("decision") or "")
     matches = set(wb_marks.values(item)) == set(codes)
     if decision in WB_WANT and decision != "required":
-        wb_marks.release(row)
+        if matches:
+            wb_marks.release(row)
+        elif wb_marks.values(item):
+            raise KizError("WB вернул отказ для другого КиЗ. Обнови статус задания.")
         raise KizError("WB не подтвердил код: %s. Проверь маркировку упаковки." % WB_DECISION_RU.get(decision, decision))
     if decision not in (*WB_DONE, "pending", "optional", "required") or not matches:
         raise KizError("WB пока не подтвердил переданные КиЗ. Обнови статус задания.")
     note = "WB сохранил КиЗ. Обнови статус перед отгрузкой."
     if decision in WB_DONE:
         note = "WB: %s." % WB_DECISION_RU.get(decision, decision)
+    if not checks.expected_gtins(row):
+        note += " В карточке не указан товарный GTIN. Сверь артикул на упаковке."
     return {"sent": len(codes), "state": decision, "notes": [note]}
 
 

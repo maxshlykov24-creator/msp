@@ -2388,15 +2388,16 @@ let kizProductSelection = "";
 function kizRender() {
   const have = kizState.codes.length;
   const need = kizState.need;
-  const matched = need > 0 && have === need;
+  const matched = kizState.canSubmit !== false && need > 0 && have === need;
   $("kizCount").textContent = need
     ? "Нужно кодов: " + need + " · внесено: " + have + (matched ? ". Нажми «Отправить»" : "")
     : kizState.canSubmit === false ? "Ввод КиЗ недоступен" : "Внесено кодов: " + have;
   $("kizCount").classList.toggle("is-ok", matched);
+  $("kizClear").disabled = kizBusy || kizState.canSubmit === false;
   $("kizList").innerHTML = have
     ? kizState.codes.map((code, i) => {
       const product = (kizState.products || []).find((p) => String(p.product_id) === String((kizState.assignments || {})[code]));
-      return `<div class="kiz-item"><span>${i + 1}</span><code>${product ? `<b>${esc(product.article)}</b><br>` : ""}${esc(code)}</code><button type="button" data-kiz-del="${i}">Убрать</button></div>`;
+      return `<div class="kiz-item"><span>${i + 1}</span><code>${product ? `<b>${esc(product.article)}</b><br>` : ""}${esc(code)}</code>${kizState.canSubmit === false ? "" : `<button type="button" data-kiz-del="${i}">Убрать</button>`}</div>`;
     }).join("")
     : `<div class="empty">Пока ничего не просканировано.</div>`;
   const more = kizState.ids.length > 1 && kizState.index < kizState.ids.length - 1;
@@ -2742,6 +2743,12 @@ $("kizList").onclick = (e) => {
   $("kizInput").focus();
 };
 
+// A previously cached page can load the newer script before the next navigation.
+if (!$("kizRefresh")) {
+  const button = document.createElement("button");
+  Object.assign(button, { id: "kizRefresh", type: "button", className: "btn-ghost", hidden: true, textContent: "Обновить статус" });
+  $("kizSkip").before(button);
+}
 $("kizRefresh").onclick = () => { if (!kizBusy) loadKizStep(); };
 $("kizSkip").onclick = async () => {
   if (kizBusy) return;
@@ -2785,6 +2792,7 @@ $("kizSend").onclick = async () => {
     const notes = (res.notes || []).join(" ");
     if (kizState.marketplace === "wb" && ["pending", "required", "optional"].includes(res.state)) {
       kizState.canSubmit = false;
+      kizState.need = 0;
       kizState.refreshOnClose = true;
       $("kizRefresh").hidden = false;
       say($("kizMsg"), notes);

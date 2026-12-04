@@ -181,7 +181,10 @@ def test_fast_refresh():
          patch.object(checks, 'req') as fetch, patch.object(checks, 'set_shipment_status') as save:
         assert checks.check_ozon_live(oz, status_cache={'501': post}) == (1, 1)
         fetch.assert_not_called()
-        assert save.call_args.kwargs['clear_work'] is True and save.call_args.kwargs['track'] == 'TRACK'
+        # delivering сохраняет складскую отметку ready до передачи складом.
+        assert save.call_args.kwargs['clear_work'] is False and save.call_args.kwargs['track'] == 'TRACK'
+        assert checks.check_ozon_live(oz, status_cache={'501': dict(post, status='delivered')}) == (1, 1)
+        assert save.call_args.kwargs['clear_work'] is True
     with patch.object(checks, 'list_open_shipments', return_value=[row]), \
          patch.object(checks, 'req', return_value=Fake(200, {'result': post})) as fetch, \
          patch.object(checks, 'set_shipment_status'), patch('time.sleep'):
@@ -201,7 +204,8 @@ def test_fast_refresh():
         assert kw['fbs_only'] is True
         kw['status_cache'][101] = {'501': delivered}
         return dict(res)
-    with patch.object(ships, 'run', side_effect=pull), \
+    with patch.dict(os.environ, FF_SECRET='local-test-only', FF_USERS='test:local-test-only'), \
+         patch.object(ships, 'run', side_effect=pull), \
          patch.object(checks, 'run_live', return_value={'notes': []}) as live, \
          patch.object(supply_flow, 'sync_open', return_value={'notes': []}):
         result = web.shipments_sync({'client_id': 51}, web.sign('test', 9999999999))

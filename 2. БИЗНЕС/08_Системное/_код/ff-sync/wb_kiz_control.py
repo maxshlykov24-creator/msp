@@ -24,7 +24,7 @@ def identity(code):
     return match[1] if match else ""
 
 
-def audit(row, stage, *, item=None, sent=None, attempt=None, status=None):
+def audit(row, stage, *, item=None, sent=None, local=None, attempt=None, status=None):
     """Exact submitted and remotely observed values stay in the private data volume."""
     folder = Path(db_path()).parent / "wb-kiz-audit"
     folder.mkdir(mode=0o700, exist_ok=True)
@@ -37,6 +37,8 @@ def audit(row, stage, *, item=None, sent=None, attempt=None, status=None):
         event.update(decision=item.get("decision"), wb_value=item.get("value"))
     if sent is not None:
         event["sent"] = sent
+    if local is not None:
+        event["local_codes"] = local
     if status is not None:
         event["http"] = status
     data = (json.dumps(event, ensure_ascii=False) + "\n").encode()
@@ -121,8 +123,11 @@ class Checks:
                 return "WB не вернул все задания на сборке. Обнови проверку КиЗ."
             for ext, order in fresh.items():
                 observed[ext] = values(sgtin(order))
+        # An empty WB read can lag behind a confirmed PUT. Only a positive replacement
+        # supersedes a saved assignment; cancelled orders were excluded above.
+        current = {ext for ext, marks in observed.items() if marks}
         for owners in self.owners.values():
-            owners.difference_update(observed)
+            owners.difference_update(current)
         for ext, marks in observed.items():
             for mark in marks:
                 key = identity(normalize(mark))
@@ -130,11 +135,14 @@ class Checks:
                     self.owners[key].add(ext)
         return ""
 
+    def expected_gtins(self, row):
+        hits = self.catalog[row["article"]]
+        variants = {r["ext_key"] for r in hits if r["ext_barcode"] == row["barcode"]}
+        return {r["gtin"] for r in hits if r["gtin"] and (not variants or r["ext_key"] in variants)}
+
     def issue(self, row, codes):
         ext, article = str(row["ext_id"]), row["article"]
-        hits = self.catalog[article]
-        variants = {r["ext_key"] for r in hits if r["ext_barcode"] == row["barcode"]}
-        expected = {r["gtin"] for r in hits if r["gtin"] and (not variants or r["ext_key"] in variants)}
+        expected = self.expected_gtins(row)
         seen = set()
         for code in codes:
             unit = identity(code)
