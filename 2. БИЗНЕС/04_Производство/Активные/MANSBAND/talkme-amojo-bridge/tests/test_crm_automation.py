@@ -283,6 +283,16 @@ def test_control_tasks_wait_for_sla_without_duplicate_execution():
     assert activate == due == a.stamp(start+timedelta(days=1))
 
 
+def test_meeting_followup_is_due_on_second_calendar_day():
+    from app.crm_automation_rules import RULES, task_times
+    rule = next(r for r in RULES if r.id == "visit_followup")
+    meeting = datetime(2026, 12, 5, 19, 30, tzinfo=a.MSK)
+    card = lead(custom_fields_values=[{"field_id":3382311,"values":[{"value":int(meeting.timestamp())}]}])
+    start, due = task_times(rule, card, meeting - timedelta(days=1))
+    assert start == datetime(2026, 12, 7, 10, tzinfo=a.MSK)
+    assert due == datetime(2026, 12, 7, 23, 59, 59, tzinfo=a.MSK)
+
+
 def test_meeting_time_change_same_day_has_new_identity():
     from app.crm_automation_rules import RULES, semantic_occurrence
     rule = next(r for r in RULES if r.id == "visit_followup")

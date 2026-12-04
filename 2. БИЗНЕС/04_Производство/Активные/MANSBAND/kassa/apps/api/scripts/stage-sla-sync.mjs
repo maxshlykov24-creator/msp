@@ -110,7 +110,7 @@ function issue(id,stage,reason,date_required=false){
   issueKeys.add(key);
   issues.push({lead_id:id,stage,reason,date_required,owner:books.get(id)?.responsible_user_id||0});}
 const types={new:3946566,qualify:3946570,promise:3946574,wants_visit:2,wants_order:3946594,hold:3946586,meeting_reminder:2,visit_followup:2,transfer:3946582,reserve:3946582,assembly:3946594,courier:3946594,shipped:3946594,pickup:3946594,not_purchased:3946578,rental:3946590,certificate:1,agreement_control:1,failure:3946602,review_certificate:1};
-const messages={new:"Ответить клиенту и зафиксировать потребность",qualify:"Обработать потребность и согласовать следующий шаг",promise:"Выполнить согласованное обещание",wants_visit:"Назначить точную дату встречи",wants_order:"Согласовать дату и адрес отправки",hold:"Напомнить об отложке и согласовать дату визита",meeting_reminder:"Проверить напоминание и подтвердить дату встречи",visit_followup:"Проверить результат встречи и согласовать следующий шаг",shipped:"Проверить прибытие отправления и выяснить причину задержки",pickup:"Проверить получение заказа в пункте выдачи",not_purchased:"Обработать причину невыкупа и согласовать повторную отправку",rental:"Проверить возврат аренды",certificate:"Проверить остаток сертификата в последний день действия",agreement_control:"Проверить действующую договорённость с клиентом",failure:"Зафиксировать причину отказа и обратную связь",courier:"Вызвать курьера и согласовать передачу заказа в СДЭК",review_certificate:"Уточнить по документу выпуска срок действия сертификата и заполнить дату в карточке"};
+const messages={new:"Ответить клиенту и зафиксировать потребность",qualify:"Обработать потребность и согласовать следующий шаг",promise:"Выполнить согласованное обещание",wants_visit:"Назначить точную дату встречи",wants_order:"Согласовать дату и адрес отправки",hold:"Напомнить об отложке и согласовать дату визита",meeting_reminder:"Проверить напоминание и подтвердить дату встречи",visit_followup:"Уточнить результат встречи и перевести сделку на актуальный этап",shipped:"Проверить прибытие отправления и выяснить причину задержки",pickup:"Проверить получение заказа в пункте выдачи",not_purchased:"Обработать причину невыкупа и согласовать повторную отправку",rental:"Проверить возврат аренды",certificate:"Проверить остаток сертификата в последний день действия",agreement_control:"Проверить действующую договорённость с клиентом",failure:"Зафиксировать причину отказа и обратную связь",courier:"Вызвать курьера и согласовать передачу заказа в СДЭК",review_certificate:"Уточнить по документу выпуска срок действия сертификата и заполнить дату в карточке"};
 const shopKinds={transfer:["movement","movement_accept"],reserve:["reserve"],assembly:["assemble_cdek"],courier:["call_courier"],promise:["promise_follow"]};
 const normalized = t => String(t||"").replace(/\[MB-(?:AUTO|SLA):[^\]]+\]/g,"").toLowerCase().replace(/ё/g,"е").replace(/[^а-яa-z0-9]+/g," ").trim();
 const signatures=new Map();
@@ -148,6 +148,7 @@ const native = {
     "1. Напоминанить клиенту о сроках отложки 2. Согласовать дату визита 3. Перевести на этап Встреча назначена"
   ],
   "visit_followup": [
+    "Проверить результат встречи и согласовать следующий шаг",
     "1. Выяснить, приехал ли клиент 2. Назначить дату встречи повторно, если не приехал",
     "1. Выяснить: приехал ли клиент на встречу 2. Назначить дату встречи повторно, если не приехал"
   ],
@@ -287,6 +288,15 @@ function calculate(lead) {
   if(lead.status_id===143 && SLA_PIPELINES.includes(lead.pipeline_id) && ["Не было размера","Нет в ассортименте","Много перешивать","Не устроило качество","Не нравится крой","Другое"].includes(field(lead,3134051)))policy.tasks=[{kind:"failure",due:entry.at+day,start:entry.at}];
   for(const a of policy.tasks){
     const k=a.kind;
+    if (k === "visit_followup") {
+      // Digital Pipeline owns this timer in Sales. A second writer can race
+      // amoCRM and can replay old meetings after a stage re-entry.
+      if (lead.pipeline_id === 9601214) continue;
+      // Preserve an existing follow-up and its manually agreed deadline.
+      if (open.some(t => t.task_type_id === types[k] && kindOf(t) === k)) continue;
+      // A missed day must not create an already-overdue task on a later scan.
+      if (a.due < now || a.start < entry.at) continue;
+    }
     const calendarKind=["certificate","rental","visit_followup","meeting_reminder"].includes(k);
     if(a.start>activationAt && !(calendarKind && open.some(t=>t.task_type_id===types[k] && kindOf(t)===k)))continue;
     if(k==="certificate" && (!cert || Number(cert.balance)<=0)){issue(lead.id,stage,"Подтвердить остаток и статус сертификата");continue;}

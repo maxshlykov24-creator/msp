@@ -462,7 +462,11 @@ const leadAt = (stage, at, dateId, value) => stageSla({pipeline_id:SALES,
 assert.equal(leadAt("Новая заявка",atMsk("01","22:59:00")).due,atMsk("01","23:14:00"));
 assert.equal(leadAt("Новая заявка",atMsk("01","23:00:00")).due,atMsk("02","10:15:00"));
 const meet = leadAt("Встреча назначена",entered,3382311,atMsk("08","17:00:00"));
-assert.equal(meet.tasks.find(t=>t.kind==="visit_followup").start,atMsk("09","10:00:00"));
+assert.equal(meet.tasks.find(t=>t.kind==="visit_followup").start,atMsk("10","10:00:00"));
+assert.equal(meet.tasks.find(t=>t.kind==="visit_followup").due,atMsk("10","23:59:59"));
+const decemberFifth = leadAt("Встреча назначена",entered,3382311,atMsk("05","19:30:00"));
+assert.deepEqual(decemberFifth.tasks.find(t=>t.kind==="visit_followup"), {
+  kind:"visit_followup", start:atMsk("07","10:00:00"), due:atMsk("07","23:59:59")});
 assert.equal(meet.due,atMsk("11","23:59:59"));
 assert.equal(leadAt("Сертификат оплачен",entered).due,null);
 assert.equal(leadAt("Сертификат оплачен",entered,3169911,atMsk("08","00:00:00")).tasks[0].start,atMsk("08","10:00:00"));

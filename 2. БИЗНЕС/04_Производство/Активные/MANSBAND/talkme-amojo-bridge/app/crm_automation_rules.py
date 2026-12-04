@@ -57,7 +57,7 @@ RULES = (
              "1. Напомнить о сроках отложки 2. Согласовать дату визита 3. Перевести на этап Встреча назначена", "end_of_day",
              condition_field=3134039, condition_values=("Оффлайн",)),
     TaskRule("visit_followup", "31590571", (SALES, OFFLINE, RENTAL), "Встреча назначена", 2,
-             "1. Выяснить, приехал ли клиент 2. Назначить дату встречи повторно, если не приехал", "end_of_day", delay_hours=24, date_field=3382311),
+             "Уточнить результат встречи и перевести сделку на актуальный этап", "end_of_day", delay_hours=58, date_field=3382311),
     TaskRule("rental_return", "31590341", (SALES, RENTAL), "В аренде", 3946590,
              "1. Проверить возврат аренды 2. Связаться при задержке 3. Отметить подтверждённый возврат в кассе", "end_of_day", delay_hours=10, date_field=3322895),
     TaskRule("assembly_control", "32160949", DELIVERY, "Передан на сборку", 3946594,
@@ -126,8 +126,8 @@ def task_times(rule: TaskRule, lead: dict, entry: datetime) -> tuple[datetime, d
             raise ValueError("missing_required_date")
         due = end(agreed)
     elif rule.id == "visit_followup":
-        starts = stamp(datetime.combine(base.astimezone(MSK).date()+timedelta(days=1), time(10), MSK))
-        due = end(base, 3)
+        starts = stamp(datetime.combine(base.astimezone(MSK).date()+timedelta(days=2), time(10), MSK))
+        due = end(starts)
     elif rule.id == "rental_return":
         starts = stamp(datetime.combine(base.astimezone(MSK).date(), time(10), MSK))
         due = end(base)

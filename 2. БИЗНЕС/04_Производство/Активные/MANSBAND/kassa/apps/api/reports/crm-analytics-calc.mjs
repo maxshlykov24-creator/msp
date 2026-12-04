@@ -115,7 +115,7 @@ export function stageSla(lead, stage, entered, options = {}) {
     const value = dated(3382311);
     out.due = value ? dayEnd(value, 3) : inDays(14);
     action("meeting_reminder", value ? Math.min(dayEnd(value), inDays(14)) : inDays(14));
-    if (value) action("visit_followup", out.due, slaMidnight(value, 1) + 10 * 3600000);
+    if (value) action("visit_followup", dayEnd(value, 2), slaMidnight(value, 2) + 10 * 3600000);
   } else if (key === "rental" || key === "certificate") {
     const value = dated(key === "rental" ? 3322895 : 3169911) ?? options.verifiedDate;
     if (Number.isFinite(value)) {
