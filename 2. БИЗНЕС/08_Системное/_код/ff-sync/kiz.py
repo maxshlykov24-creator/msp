@@ -45,6 +45,10 @@ WB_DONE = ("filled", "deadlineExceeded", "sgtinIntroduced", "sgtinSoldB2B")
 WB_WANT = (
     "required",
     "sgtinInvalidFormat",
+    "sgtinInvalidPattern",
+    "sgtinNoGS",
+    "sgtinHasInvalidSymbols",
+    "sgtinHasNonLatinSymbols",
     "sgtinNotFound",
     "sgtinEmitted",
     "sgtinApplied",
@@ -62,6 +66,10 @@ WB_DECISION_RU = {
     "pending": "на проверке у площадки",
     "required": "нужен код",
     "sgtinInvalidFormat": "неверный формат кода",
+    "sgtinInvalidPattern": "нарушена структура кода",
+    "sgtinNoGS": "в коде отсутствует разделитель",
+    "sgtinHasInvalidSymbols": "в коде недопустимые символы",
+    "sgtinHasNonLatinSymbols": "в коде есть нелатинские символы",
     "sgtinNotFound": "кода нет в Честном знаке",
     "sgtinEmitted": "код только эмитирован",
     "sgtinApplied": "не пройден ввод в оборот",
@@ -596,6 +604,8 @@ def product_marked(row):
     Это сильнее ответа площадки. WB часто пишет optional по заказу, у которого
     в карточке needKiz, и без нашей проверки такой товар уезжает без кода.
     """
+    if "marketplace" in row.keys() and row["marketplace"] == "wb":
+        return wb_marks.marking_required(row)
     from db import find_cache
 
     keys = row.keys() if hasattr(row, "keys") else ()
@@ -678,7 +688,7 @@ def _wb_status(row, cab):
         values = wb_marks.values(item)
         units = {wb_marks.identity(normalize_wb_code(v)) for v in values}
         decision = item.get("decision")
-        if pending and values and (units == pending or decision in WB_DONE):
+        if pending and values and (units <= pending or decision in WB_DONE):
             if decision in (*WB_DONE, "pending", "optional", "required"):
                 replace_shipment_marks(row["id"], [
                     {"code": v, "gtin": gtin_of(v), "article": row["article"]} for v in values
@@ -727,7 +737,7 @@ def _wb_plan(row, cab):
         note = "WB: %s." % note
     return {"need": need, "have": have, "products": [], "note": note, "decision": decision,
             "wb_codes": remote_codes,
-            "can_submit": decision not in (*WB_DONE, "pending") and not (have and decision in ("optional", "required"))}
+            "can_submit": decision in (*WB_WANT, "optional") and not (have and decision in ("optional", "required"))}
 
 
 def _wb_submit(row, cab, codes):
@@ -740,6 +750,8 @@ def _wb_submit(row, cab, codes):
     remote = wb_marks.values(item)
     if decision in WB_DONE or decision == "pending" or (remote and decision in ("required", "optional")):
         raise KizError("WB уже принял код или проверяет его. Обнови статус задания.")
+    if decision not in (*WB_WANT, "optional"):
+        raise KizError("Статус КиЗ у WB неизвестен. Обнови статус задания.")
     for code in codes:
         # У длинного КиЗ серийный номер переменной длины. Без живых GS перед
         # группами 91 и 92 WB получает строку, но затем отвергает её формат.
@@ -754,10 +766,11 @@ def _wb_submit(row, cab, codes):
     if issue:
         raise KizError(issue)
     pending = wb_marks.outstanding(row)
-    if pending and pending != {wb_marks.identity(code) for code in codes}:
+    replacing_rejected = decision in WB_WANT and decision != "required"
+    if pending and not replacing_rejected and not {wb_marks.identity(code) for code in codes} <= pending:
         raise KizError("Есть неподтверждённая отправка другого КиЗ. Обнови статус и сверь задание в WB.")
     _wb_audit(row, "submit", sent=codes, attempt=attempt)
-    wb_marks.reserve(row, codes)
+    wb_marks.reserve(row, codes, pending)
     try:
         r = req("PUT", WB_SGTIN % row["ext_id"], headers=wb_headers(cab["token"]),
                 json={"sgtins": codes}, retry_safe=False)

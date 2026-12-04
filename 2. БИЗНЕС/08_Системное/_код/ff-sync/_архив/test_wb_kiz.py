@@ -140,6 +140,23 @@ class Warehouse(unittest.TestCase):
         self.assertEqual(db.list_shipment_marks([1])[0]["code"],self.a)
         self.assertFalse(kiz.wb_marks.outstanding(kiz._row(1)))
 
+    def test_explicit_rejection_without_value_allows_corrected_scan(self):
+        self.fail_put = True
+        with self.assertRaises(kiz.KizError):
+            kiz.submit(1,[self.a])
+        self.fail_put = False
+        self.state["101"] = ("sgtinNotFound", None)
+        self.assertTrue(kiz.plan(1)["can_submit"])
+        self.assertEqual(kiz.submit(1,[self.b])["sent"],1)
+        self.assertFalse(kiz.wb_marks.outstanding(kiz._row(1)))
+
+    def test_temporary_empty_read_does_not_free_a_confirmed_unit(self):
+        kiz.submit(1,[self.a])
+        self.state["101"] = ("required", None)
+        with self.assertRaisesRegex(kiz.KizError, "101"):
+            kiz.submit(3,[self.a])
+        self.assertEqual(self.puts,["101"])
+
     def test_audit_failure_blocks_put(self):
         with patch.object(kiz.wb_marks,'audit',side_effect=OSError(28,'full')):
             with self.assertRaisesRegex(kiz.KizError,'журнал'):

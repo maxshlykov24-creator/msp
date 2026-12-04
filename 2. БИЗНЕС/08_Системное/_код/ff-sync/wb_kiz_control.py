@@ -63,12 +63,12 @@ def outstanding(row):
         return set()
 
 
-def reserve(row, codes):
+def reserve(row, codes, previous):
     # Caller holds the cabinet lock. Write before PUT so a process exit cannot free a unit.
     path = pending_path(row)
     temporary = path.with_suffix(".tmp")
     with os.fdopen(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-        json.dump([identity(code) for code in codes], f)
+        json.dump(sorted(previous | {identity(code) for code in codes}), f)
         f.flush()
         os.fsync(f.fileno())
     os.replace(temporary, path)
@@ -76,6 +76,15 @@ def reserve(row, codes):
 
 def release(row):
     pending_path(row).unlink(missing_ok=True)
+
+
+def marking_required(row):
+    with closing(connect()) as db:
+        return bool(db.execute(
+            "SELECT 1 FROM catalog_cache WHERE cabinet_id=? AND marketplace='wb' AND need_kiz=1 "
+            "AND ((?<>'' AND ext_barcode=?) OR (?<>'' AND ext_article=?)) LIMIT 1",
+            (row["cabinet_id"], row["barcode"], row["barcode"], row["article"], row["article"]),
+        ).fetchone())
 
 
 class Checks:
@@ -94,7 +103,8 @@ class Checks:
                 if r["gtin"]:
                     self.by_gtin[r["gtin"]].add(r["ext_article"])
             for r in db.execute("SELECT ext_id FROM shipments WHERE cabinet_id=? AND kind='fbs' "
-                                "AND status_group IN ('assembling','ready')", (cabinet,)):
+                                "AND (status_group IN ('assembling','ready') OR "
+                                "(status_group='new' AND coalesce(supply_ext,'')!=''))", (cabinet,)):
                 self.active.add(str(r[0]))
             # Historical assignments and scans saved by the synchronizer. Live reads below
             # supersede stale rows when a code has since been replaced in the seller account.
