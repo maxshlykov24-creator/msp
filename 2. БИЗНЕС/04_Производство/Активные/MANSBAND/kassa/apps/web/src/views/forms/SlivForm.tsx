@@ -40,7 +40,7 @@ export function SlivForm({ onDone, onBack = onDone }: { onDone: () => void; onBa
   const phoneRequired = stage === "Встреча назначена";
   const missingRequired = [
     phoneRequired && !meetingDate && "Дата встречи",
-    phoneRequired && !client.phone && "Телефон",
+    phoneRequired && !client.contactDeclined && !client.phone && "Телефон",
     !comment.trim() && "Комментарий",
   ].filter(Boolean) as string[];
   const baseFilled = missingRequired.length === 0;
@@ -55,8 +55,9 @@ export function SlivForm({ onDone, onBack = onDone }: { onDone: () => void; onBa
         kind: "sliv",
         consultant: consultants.consultant,
         referredBy: consultants.referredBy || undefined,
-        clientName: client.name || "Клиент (слив)",
+        clientName: client.contactDeclined ? client.name : client.name || "Клиент (слив)",
         clientPhone: client.phone,
+        contactDeclined: client.contactDeclined,
         store: activeStore,
         storeAddress: STORE_ADDRESS[activeStore],
         meetingDate: meetingDate || undefined,
@@ -90,7 +91,7 @@ export function SlivForm({ onDone, onBack = onDone }: { onDone: () => void; onBa
       }
     >
       <Hint>
-        «Провал» можно выбрать и с датой, и без неё. «Встреча назначена» сохраняется только с датой и телефоном.
+        «Провал» можно выбрать и с датой, и без неё. «Встреча назначена» требует даты встречи. Если клиент отказался оставить телефон, отметь «Отказался».
       </Hint>
       <Card>
         <SectionTitle>Консультант и клиент</SectionTitle>

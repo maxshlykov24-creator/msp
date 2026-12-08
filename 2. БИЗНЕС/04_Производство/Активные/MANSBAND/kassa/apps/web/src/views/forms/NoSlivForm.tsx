@@ -23,7 +23,7 @@ export function NoSlivForm({ onDone, onBack = onDone }: { onDone: () => void; on
   const [client, setClient] = useState<ClientData>({ name: "", phone: "", channel: "", purpose: "" });
   const [comment, setComment] = useState("");
 
-  const missingRequired = [!client.name.trim() && "Имя клиента", client.phone.replace(/\D/g, "").length < 10 && "Телефон клиента", !comment.trim() && "Комментарий"].filter(Boolean) as string[];
+  const missingRequired = [!client.contactDeclined && !client.name.trim() && "Имя клиента", !client.contactDeclined && client.phone.replace(/\D/g, "").length < 10 && "Телефон клиента", !comment.trim() && "Комментарий"].filter(Boolean) as string[];
   const baseFilled = missingRequired.length === 0;
 
   function save(s: string) {
@@ -36,8 +36,9 @@ export function NoSlivForm({ onDone, onBack = onDone }: { onDone: () => void; on
         kind: "no_sliv",
         consultant: consultants.consultant,
         referredBy: consultants.referredBy || undefined,
-        clientName: client.name || "Клиент (не слив)",
-        clientPhone: client.phone || "—",
+        clientName: client.name,
+        clientPhone: client.phone,
+        contactDeclined: client.contactDeclined,
         store: activeStore,
         storeAddress: STORE_ADDRESS[activeStore],
         items: [],

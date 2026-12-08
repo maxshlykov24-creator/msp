@@ -5,7 +5,7 @@ import { api, apiPath, USE_MOCK } from "../api/client";
 import type { Deal } from "../data/types";
 import { KIND_LABEL } from "../lib/labels";
 import { formatPhone, money, shortDate } from "../lib/format";
-import { Button, Field } from "./ui";
+import { Button, ContactDeclinedField, Field } from "./ui";
 
 function phoneTail(value: string): string {
   const digits = value.replace(/\D/g, "");
@@ -37,6 +37,8 @@ export function SourceDealSearch({
   unlinked,
   clientName,
   onClientName,
+  contactDeclined,
+  onContactDeclined,
   onPhone,
   onPick,
   onUnlinked,
@@ -47,6 +49,8 @@ export function SourceDealSearch({
   unlinked: boolean;
   clientName: string;
   onClientName: (name: string) => void;
+  contactDeclined: boolean;
+  onContactDeclined: (value: boolean) => void;
   onPhone: (phone: string) => void;
   onPick: (deal: Deal) => void;
   onUnlinked: (phone: string, name: string) => void;
@@ -136,9 +140,9 @@ export function SourceDealSearch({
   if (unlinked) {
     return (
       <div className="space-y-3">
-        <div className="text-[13px] text-mute">Без привязки к заявке. Телефон и имя клиента нужны для чека.</div>
+        <div className="text-[13px] text-mute">Без привязки к исходной заявке</div>
         <div className="grid sm:grid-cols-2 gap-3">
-          <Field label="Телефон клиента" required>
+          <Field label="Телефон клиента" required={!contactDeclined}>
             <input
               className="input"
               inputMode="tel"
@@ -151,10 +155,11 @@ export function SourceDealSearch({
               }}
             />
           </Field>
-          <Field label="Имя клиента" required>
+          <Field label="Имя клиента" required={!contactDeclined}>
             <input className="input" value={clientName} onChange={(e) => onClientName(e.target.value)} />
           </Field>
         </div>
+        {!phone && <div><ContactDeclinedField checked={contactDeclined} onChange={onContactDeclined} /></div>}
         <Button variant="subtle" onClick={onClear}>
           Вернуться к поиску
         </Button>

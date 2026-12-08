@@ -570,7 +570,7 @@ async function ensureAmoLead(deal: Deal): Promise<number | null> {
       const existing = await amo.findContactByPhone(deal.clientPhone);
       const contact = existing ?? (await withIdempotency(`amo:${deal.id}:contact`, "amo", () => amo.createContact(deal.clientName, deal.clientPhone, deal.email))).result;
       contactId = contact.id;
-    } else if (deal.clientName && deal.clientName !== "—") {
+    } else if (!deal.contactDeclined && deal.clientName && deal.clientName !== "—") {
       const contact = (await withIdempotency(`amo:${deal.id}:contact`, "amo", () => amo.createContact(deal.clientName))).result;
       contactId = contact.id;
     }
@@ -583,7 +583,8 @@ async function ensureAmoLead(deal: Deal): Promise<number | null> {
     const pipelineId = boundLead?.pipeline_id ?? targetPipeline(deal);
     const statusId = (await getStatusId(pipelineId, deal.stage)) ?? undefined;
     const customFields = await buildLeadCustomFields(deal);
-    const leadName = `${deal.clientName} · #${deal.number}`;
+    const customer = deal.clientName || (deal.contactDeclined ? "Без контактных данных" : "Клиент");
+    const leadName = `${customer} · #${deal.number}`;
 
     // Жалобы / возвраты / обмены — всегда новая сделка.
     if (pipelineId === AMO_PIPELINE_COMPLAINTS) {

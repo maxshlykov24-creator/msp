@@ -470,7 +470,7 @@ export function DealsBoard({
                   </td>
                   <td className="px-2 py-2.5 align-middle min-w-0">
                     <div className="text-white font-medium truncate leading-snug" title={d.clientName}>
-                      {d.clientName}
+                      {d.clientName || (d.contactDeclined && "Без контактных данных")}
                     </div>
                     <div className="text-[11px] text-mute truncate mt-0.5">{d.clientPhone || "—"}</div>
                   </td>

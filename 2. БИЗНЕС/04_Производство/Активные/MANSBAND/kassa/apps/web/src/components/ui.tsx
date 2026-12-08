@@ -38,6 +38,15 @@ export function Card({ className = "", children, ...rest }: HTMLAttributes<HTMLD
   );
 }
 
+export function ContactDeclinedField({ checked, onChange }: { checked: boolean; onChange: (value: boolean) => void }) {
+  return (
+    <label className="inline-flex items-center gap-2 text-sm text-white cursor-pointer">
+      <input type="checkbox" className="h-4 w-4" checked={checked} onChange={(e) => onChange(e.target.checked)} />
+      Отказался
+    </label>
+  );
+}
+
 export function Field({
   label,
   children,

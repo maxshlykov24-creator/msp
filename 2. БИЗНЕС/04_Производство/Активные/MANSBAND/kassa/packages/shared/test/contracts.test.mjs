@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   catalogSearchSchema,
   createDealSchema,
+  updateDealSchema,
   EDWIN_EXPENSE_CATEGORIES,
   expenseSchema,
   MANSBAND_PAYOUT_METHOD,
@@ -58,6 +59,26 @@ const baseDeal = {
   total: 0,
   paid: 0,
 };
+
+test("отказ от контактов сохраняется при пустом телефоне и снимает только требования к покупателю", () => {
+  const sale = {
+    ...baseDeal, clientName: "", clientPhone: "", contactDeclined: true, stage: "Успех",
+    items: [{ productId: "shirt", name: "Фрак сорочка", price: 6800, qty: 1 }],
+    payments: [{ id: "p", methodId: "cash", amount: 6800 }], paid: 6800, total: 6800,
+    channel: "Сайт", purpose: "Работа",
+  };
+  assert.equal(createDealSchema.parse(sale).contactDeclined, true);
+  assert.equal(createDealSchema.parse({ ...sale, clientName: "Анна" }).clientName, "Анна");
+  for (const patch of [
+    { contactDeclined: false }, { contactDeclined: undefined }, { clientPhone: "+7" },
+    { kind: "delivery" }, { channel: "" }, { paid: 0, payments: [] }, { items: [] },
+  ]) assert.equal(createDealSchema.safeParse({ ...sale, ...patch }).success, false);
+  assert.equal(createDealSchema.safeParse({ ...sale, contactDeclined: false, clientName: "Анна", clientPhone: "+79990000000" }).success, true);
+  const noSliv = { ...baseDeal, kind: "no_sliv", stage: "Не слив", clientName: "", contactDeclined: true, comment: "Посмотрел ассортимент" };
+  assert.equal(createDealSchema.safeParse(noSliv).success, true);
+  assert.equal(createDealSchema.safeParse({ ...noSliv, comment: "" }).success, false);
+  for (const value of [true, false]) assert.equal(updateDealSchema.parse({ contactDeclined: value }).contactDeclined, value);
+});
 
 test("POST /deals contract accepts legacy web payload", () => {
   assert.equal(createDealSchema.safeParse(baseDeal).success, true);

@@ -82,6 +82,7 @@ function formFromDeal(live: Deal): {
     client: {
       name: live.clientName,
       phone: live.clientPhone,
+      contactDeclined: !!live.contactDeclined,
       channel: live.channel || "",
       purpose: live.purpose || "",
       saryPhone: live.saryPhone,
@@ -188,6 +189,7 @@ export function DealWorkspace({
   const [client, setClient] = useState<ClientData>({
     name: live.clientName,
     phone: live.clientPhone,
+    contactDeclined: !!live.contactDeclined,
     channel: live.channel || "",
     purpose: live.purpose || "",
     saryPhone: live.saryPhone,
@@ -404,10 +406,11 @@ export function DealWorkspace({
     movementCreated || live.stage === "Ждет товар" || live.stage === "Товар в пути";
   const phone = (client.phone ?? "").trim();
   const clientName = (client.name ?? "").trim();
+  const needsContacts = !client.contactDeclined && (tracksCart || !!live.contactDeclined);
   const fieldGaps = [
     fee.missing && "Доплата",
-    tracksCart && !phone && "Телефон клиента",
-    tracksCart && !clientName && "Имя клиента",
+    needsContacts && !phone && "Телефон клиента",
+    needsContacts && !clientName && "Имя клиента",
     stage === "Дано обещание" && !comment.trim() && "Комментарий к обещанию",
     stage === "Дано обещание" && !actualUntil && "Актуально до",
     isApproxDateStage(stage) && !approxMeetingDate && "Примерная дата встречи или заказа",
@@ -429,8 +432,8 @@ export function DealWorkspace({
   const due = total;
   const successGaps = [
     fee.missing && "Доплата",
-    !phone && "Телефон клиента",
-    !clientName && "Имя клиента",
+    !client.contactDeclined && !phone && "Телефон клиента",
+    !client.contactDeclined && !clientName && "Имя клиента",
     items.length === 0 && (live.kind === "rental" ? "Комплект" : "Товары"),
     paid < due && "Оплата",
     ...sourceMissingForSuccess(client),
@@ -489,6 +492,7 @@ export function DealWorkspace({
         referredBy: consultants.referredBy || undefined,
         clientName: client.name,
         clientPhone: client.phone,
+        ...(live.contactDeclined || client.contactDeclined ? { contactDeclined: !!client.contactDeclined } : {}),
         channel: client.channel || undefined,
         purpose: client.purpose || undefined,
         saryPhone: client.saryPhone,
@@ -743,7 +747,7 @@ export function DealWorkspace({
           <SectionTitle>Консультант и клиент</SectionTitle>
           <fieldset disabled={readOnly} className="space-y-4 disabled:opacity-80">
             <ConsultantFields data={consultants} onChange={setConsultants} />
-            <ClientFields data={client} onChange={setClient} />
+            <ClientFields data={client} onChange={setClient} allowDecline={live.kind !== "delivery"} />
             {live.kind === "cert_digital" && (
               <Field label="Почта клиента">
                 <input className="input" type="email" value={live.email || ""} readOnly placeholder="Не указана" />

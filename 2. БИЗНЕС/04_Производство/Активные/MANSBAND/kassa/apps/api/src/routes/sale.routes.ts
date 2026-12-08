@@ -30,6 +30,7 @@ export default async function saleRoutes(app: FastifyInstance) {
       callManager: input.callManager,
       clientName: input.clientName,
       clientPhone: input.clientPhone ?? "",
+      contactDeclined: input.contactDeclined,
       email: input.email || undefined,
       store: input.store,
       channel: input.channel,

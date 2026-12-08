@@ -158,8 +158,8 @@ export function RentalForm({ onDone, onBack = onDone }: { onDone: () => void; on
   const fieldGaps = [
     stage === "Дано обещание" && !comment.trim() && "Комментарий к обещанию",
     stage === "Дано обещание" && !actualUntil && "Актуально до",
-    !client.phone && "Телефон клиента",
-    !client.name && "Имя клиента",
+    !client.contactDeclined && !client.phone && "Телефон клиента",
+    !client.contactDeclined && !client.name && "Имя клиента",
     !isHoldStage(stage) && !from && "Дата начала аренды",
     !isHoldStage(stage) && !to && "Дата конца аренды",
     stage !== "Дано обещание" && items.length === 0 && "Комплект",
@@ -195,6 +195,7 @@ export function RentalForm({ onDone, onBack = onDone }: { onDone: () => void; on
       meetingDate: meetingDate || undefined,
       clientName: client.name,
       clientPhone: client.phone,
+      contactDeclined: client.contactDeclined,
       store: activeStore,
       storeAddress: STORE_ADDRESS[activeStore],
       channel: client.channel,

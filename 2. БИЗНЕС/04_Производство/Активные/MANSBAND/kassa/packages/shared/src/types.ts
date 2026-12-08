@@ -177,6 +177,7 @@ export interface Deal {
   callManager?: string;
   clientName: string;
   clientPhone: string;
+  contactDeclined?: boolean;
   email?: string;
   store: Store;
   storeAddress?: string;

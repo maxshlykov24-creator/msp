@@ -11,7 +11,7 @@ import {
   Upload,
   UserCheck,
 } from "lucide-react";
-import { Button, Field, Select, StageBadge, opts } from "../../components/ui";
+import { Button, ContactDeclinedField, Field, Select, StageBadge, opts } from "../../components/ui";
 import { HIDDEN_STAGES, PURPOSES, SALE_STAGES } from "../../data/mock";
 import { consultantNames, useStaffDirectory } from "../../auth/staffDirectory";
 import { CHANNEL_GROUPS } from "../../lib/selectGroups";
@@ -57,6 +57,7 @@ export function DateFieldHint({ value }: { value: string }) {
 export interface ClientData {
   name: string;
   phone: string;
+  contactDeclined?: boolean;
   channel: string;
   purpose: string;
   /** Сарафан: телефон друга, который направил клиента. */
@@ -87,6 +88,7 @@ export function ClientFields({
   nameLabel = "Имя клиента",
   phoneRequired = true,
   nameRequired = true,
+  allowDecline = true,
 }: {
   data: ClientData;
   onChange: (d: ClientData) => void;
@@ -94,6 +96,7 @@ export function ClientFields({
   nameLabel?: string;
   phoneRequired?: boolean;
   nameRequired?: boolean;
+  allowDecline?: boolean;
 }) {
   const { findByPhone } = useStore();
   const [found, setFound] = useState<Deal | null>(null);
@@ -103,6 +106,10 @@ export function ClientFields({
   const lastLookupDigitsRef = useRef<string>("");
   const dataRef = useRef(data);
   dataRef.current = data;
+  const declined = allowDecline && !data.phone && !!data.contactDeclined;
+  useEffect(() => () => {
+    if (lookupRef.current) clearTimeout(lookupRef.current);
+  }, []);
   const reveal = useReveal();
   const blockRef = useRef<HTMLDivElement>(null);
   const phoneBoxRef = useRef<HTMLDivElement>(null);
@@ -149,6 +156,8 @@ export function ClientFields({
 
   function handlePhone(raw: string) {
     const phone = formatPhone(raw);
+    const next = { ...dataRef.current, phone, contactDeclined: false };
+    dataRef.current = next;
     const match = findByPhone(phone);
     const digits = phone.replace(/\D/g, "");
 
@@ -156,16 +165,18 @@ export function ClientFields({
       setFound(match);
       setAmoName(null);
       lastLookupDigitsRef.current = "";
-      onChange({ ...dataRef.current, phone, name: dataRef.current.name || match.clientName });
+      onChange({ ...next, name: next.name || match.clientName });
       onFound?.(match);
     } else {
       setFound(null);
-      onChange({ ...dataRef.current, phone });
+      onChange(next);
     }
 
     if (lookupRef.current) clearTimeout(lookupRef.current);
     // 10+ цифр; полный РФ — 11
     if (USE_MOCK || match || digits.length < 10) {
+      setAmoName(null);
+      lastLookupDigitsRef.current = "";
       setLookingUp(false);
       return;
     }
@@ -181,7 +192,7 @@ export function ClientFields({
         const res = await api.get<{ id: number; name: string }>(
           `/contacts/by-phone?phone=${encodeURIComponent(lookupDigits)}`
         );
-        if (res?.name) {
+        if (res?.name && dataRef.current.phone === phone && !dataRef.current.contactDeclined) {
           lastLookupDigitsRef.current = lookupDigits;
           setAmoName(res.name);
           const cur = dataRef.current;
@@ -192,9 +203,9 @@ export function ClientFields({
           });
         }
       } catch {
-        if (lookupDigits !== lastLookupDigitsRef.current) setAmoName(null);
+        if (dataRef.current.phone === phone && lookupDigits !== lastLookupDigitsRef.current) setAmoName(null);
       } finally {
-        setLookingUp(false);
+        if (dataRef.current.phone === phone) setLookingUp(false);
       }
     }, 450);
   }
@@ -202,7 +213,7 @@ export function ClientFields({
   return (
     <div ref={blockRef} data-reveal-client className="grid sm:grid-cols-2 gap-4">
       <div ref={phoneBoxRef} className="min-w-0">
-      <Field label="Телефон клиента" required={phoneRequired}>
+      <Field label="Телефон клиента" required={phoneRequired && !declined}>
         <input
           className="input"
           value={data.phone}
@@ -226,7 +237,7 @@ export function ClientFields({
         )}
       </Field>
       </div>
-      <Field label={nameLabel} required={nameRequired}>
+      <Field label={nameLabel} required={nameRequired && !declined}>
         <input
           className="input"
           value={data.name}
@@ -234,6 +245,9 @@ export function ClientFields({
           onChange={(e) => onChange({ ...data, name: e.target.value.replace(/[0-9]/g, "") })}
         />
       </Field>
+      {allowDecline && !data.phone && (
+        <ContactDeclinedField checked={declined} onChange={(contactDeclined) => onChange({ ...data, contactDeclined })} />
+      )}
     </div>
   );
 }

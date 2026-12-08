@@ -57,6 +57,8 @@ export function ExchangeForm({
   const [source, setSource] = useState<Deal | null>(() => sourceDeal ?? null);
   const [sourceError, setSourceError] = useState("");
   const [sourceLoading, setSourceLoading] = useState(!!sourceDeal && !USE_MOCK);
+  const [contactDeclined, setContactDeclined] = useState(false);
+  const declined = source ? !!source.contactDeclined : contactDeclined;
   const [unlinked, setUnlinked] = useState(false);
 
   const [returnItems, setReturnItems] = useState<CartItem[]>([]);
@@ -99,8 +101,8 @@ export function ExchangeForm({
     sourceLoading && "Проверка исходной продажи",
     sourceError,
     !source && !unlinked && "Исходная заявка",
-    unlinked && !clientName.trim() && "Имя клиента",
-    unlinked && phoneDigits.length < 10 && "Телефон клиента",
+    unlinked && !declined && !clientName.trim() && "Имя клиента",
+    unlinked && !declined && phoneDigits.length < 10 && "Телефон клиента",
     returnItems.length === 0 && "Позиции к возврату",
     newItems.length === 0 && "Новые позиции",
     diff > 0 && paid < diff && `Доплата ещё ${money(diff - paid)}`,
@@ -119,8 +121,9 @@ export function ExchangeForm({
         funnel: "return",
         kind: "exchange",
         consultant: consultants.consultant,
-        clientName: source?.clientName || clientName.trim() || "Клиент",
-        clientPhone: source?.clientPhone || clientPhone,
+        clientName: source?.clientName ?? clientName.trim(),
+        clientPhone: source?.clientPhone ?? clientPhone,
+        contactDeclined: declined,
         store: activeStore,
         storeAddress: STORE_ADDRESS[activeStore],
         channel: source?.channel,
@@ -200,9 +203,15 @@ export function ExchangeForm({
           unlinked={unlinked}
           clientName={clientName}
           onClientName={setClientName}
-          onPhone={setClientPhone}
+          contactDeclined={contactDeclined}
+          onContactDeclined={setContactDeclined}
+          onPhone={(phone) => {
+            setClientPhone(phone);
+            if (phone) setContactDeclined(false);
+          }}
           onPick={(deal) => {
             setSource(deal);
+            setContactDeclined(false);
             setUnlinked(false);
             setClientName(deal.clientName);
             setClientPhone(deal.clientPhone);
@@ -210,6 +219,7 @@ export function ExchangeForm({
           }}
           onUnlinked={(phone, name) => {
             setSource(null);
+            setContactDeclined(false);
             setUnlinked(true);
             setClientPhone(phone);
             setClientName(name);
@@ -217,6 +227,7 @@ export function ExchangeForm({
           }}
           onClear={() => {
             setSource(null);
+            setContactDeclined(false);
             setUnlinked(false);
             setReturnItems([]);
           }}

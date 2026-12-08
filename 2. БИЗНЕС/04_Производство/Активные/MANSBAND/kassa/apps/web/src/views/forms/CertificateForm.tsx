@@ -108,8 +108,8 @@ export function CertificateForm({
 
   const missingRequired = useMemo(() => {
     const m: string[] = fee.missing ? ["Доплата"] : [];
-    if (!client.phone) m.push("Телефон клиента");
-    if (!client.name) m.push("Имя клиента");
+    if (!client.contactDeclined && !client.phone) m.push("Телефон клиента");
+    if (!client.contactDeclined && !client.name) m.push("Имя клиента");
     if (!guest) m.push("Имя гостя");
     if (!digital && !certNumber) {
       m.push(digital ? "Номер сертификата — нажмите «Сгенерировать»" : "Номер сертификата");
@@ -152,6 +152,7 @@ export function CertificateForm({
         callManager: digital ? DEFAULT_CALL_MANAGER : undefined,
         clientName: client.name,
         clientPhone: client.phone,
+        contactDeclined: client.contactDeclined,
         recipientPhone: digital ? recipientPhone : undefined,
         certificateGreeting: digital ? certificateGreeting : undefined,
         store: activeStore,

@@ -123,8 +123,8 @@ export function SaleForm({ onDone, onBack = onDone }: { onDone: () => void; onBa
     stage === "Дано обещание" && !actualUntil && "Актуально до",
     isApproxDateStage(stage) && !approxMeetingDate && "Примерная дата встречи или заказа",
     stage === "Встреча назначена" && !meetingDate && "Дата встречи",
-    !client.phone && "Телефон клиента",
-    !client.name && "Имя клиента",
+    !client.contactDeclined && !client.phone && "Телефон клиента",
+    !client.contactDeclined && !client.name && "Имя клиента",
     stage !== "Дано обещание" && items.length === 0 && "Товары",
     ...changeTipsMissing(paid, total, changeInfo, tips),
   ].filter(Boolean) as string[];
@@ -157,6 +157,7 @@ export function SaleForm({ onDone, onBack = onDone }: { onDone: () => void; onBa
       approxMeetingDate: isApproxDateStage(s) ? approxMeetingDate : undefined,
       clientName: client.name,
       clientPhone: client.phone,
+      contactDeclined: client.contactDeclined,
       store: activeStore,
       storeAddress: STORE_ADDRESS[activeStore],
       channel: client.channel,

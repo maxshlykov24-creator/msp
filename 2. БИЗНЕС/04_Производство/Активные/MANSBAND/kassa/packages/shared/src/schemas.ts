@@ -71,6 +71,7 @@ export const createSaleSchema = z.object({
   callManager: z.string().optional(),
   clientName: z.string(),
   clientPhone: z.string().optional(),
+  contactDeclined: z.boolean().optional(),
   email: z.string().email().optional().or(z.literal("")),
   channel: z.string().optional(),
   purpose: z.string().optional(),
@@ -148,6 +149,7 @@ export const updateDealSchema = z
     referredBy: z.string().optional(),
     clientName: z.string().optional(),
     clientPhone: z.string().optional(),
+    contactDeclined: z.boolean().optional(),
     channel: z.string().optional(),
     purpose: z.string().optional(),
     items: z.array(cartItemSchema).optional(),
@@ -416,8 +418,9 @@ export const createDealSchema = z
     consultant: z.string(),
     referredBy: z.string().optional(),
     callManager: z.string().optional(),
-    clientName: z.string().min(1),
+    clientName: z.string().default(""),
     clientPhone: z.string().default(""),
+    contactDeclined: z.boolean().optional(),
     email: z.string().email().optional().or(z.literal("")),
     store: dealStoreSchema,
     storeAddress: z.string().optional(),
@@ -454,9 +457,11 @@ export const createDealSchema = z
   .superRefine((v, ctx) => {
     const error = financialDealError({ ...v, photoAttached: false } as unknown as Deal, v.photos?.length ?? 0);
     if (error) ctx.addIssue({ code: z.ZodIssueCode.custom, message: error });
+    if (!v.contactDeclined && !v.clientName.trim()) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["clientName"], message: "Укажите имя клиента" });
+    }
     if (v.kind === "no_sliv") {
-      if (!v.clientName.trim()) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["clientName"], message: "Укажите имя клиента" });
-      if (v.clientPhone.replace(/\D/g, "").length < 10) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["clientPhone"], message: "Укажите телефон клиента целиком" });
+      if (!v.contactDeclined && v.clientPhone.replace(/\D/g, "").length < 10) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["clientPhone"], message: "Укажите телефон клиента целиком" });
       if (!v.comment?.trim()) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["comment"], message: "Укажите комментарий" });
     }
     const holdError = holdStageError(v as unknown as Deal);
@@ -693,6 +698,8 @@ export type CreateUserInput = z.infer<typeof createUserSchema>;
 
 /** Общие ограничения создания и перехода: UI не является границей финансовой проверки. */
 export function financialDealError(deal: Deal, photoCount = 0): string | null {
+  if (deal.contactDeclined && deal.clientPhone?.trim()) return "При указанном телефоне снимите отметку «Отказался»";
+  if (deal.contactDeclined && deal.kind === "delivery") return "Для доставки укажите имя и телефон получателя";
   if (new Set(deal.payments.map(p => p.id)).size !== deal.payments.length) return "Идентификаторы оплат должны быть уникальными";
   if (deal.payments.some(p => !p.id || !Number.isFinite(p.amount) || p.amount < 0)) return "Некорректная оплата";
   const paid = deal.payments.reduce((s, p) => s + Math.round(p.amount * 100), 0);
@@ -717,7 +724,7 @@ export function financialDealError(deal: Deal, photoCount = 0): string | null {
   }
   if (["sale", "company", "delivery"].includes(deal.kind) && deal.stage === "Успех") {
     if (!deal.items.length) return "Нельзя завершить продажу без товаров";
-    if (!deal.clientName?.trim() || (deal.clientPhone ?? "").replace(/\D/g, "").length < 10) return "Укажите имя и полный телефон клиента";
+    if (!deal.contactDeclined && (!deal.clientName?.trim() || (deal.clientPhone ?? "").replace(/\D/g, "").length < 10)) return "Укажите имя и полный телефон клиента";
     if (deal.paid < deal.total) return "Продажа ещё не оплачена полностью";
     if (!deal.channel || !deal.purpose) return "Укажите источник рекламы и цель покупки";
   }

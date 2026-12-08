@@ -128,8 +128,8 @@ export function DeferredForm({ onDone, onBack = onDone }: { onDone: () => void; 
   const [movementCreated, setMovementCreated] = useState(false);
   const fieldGaps = [
     fee.missing && "Доплата",
-    !client.phone && "Телефон клиента",
-    !client.name && "Имя клиента",
+    !client.contactDeclined && !client.phone && "Телефон клиента",
+    !client.contactDeclined && !client.name && "Имя клиента",
     items.length === 0 && "Товары",
     !reservedUntil && "Отложка до",
     ...changeTipsMissing(paid, total, changeInfo, tips),
@@ -151,6 +151,7 @@ export function DeferredForm({ onDone, onBack = onDone }: { onDone: () => void; 
       callManager: consultants.callManager || undefined,
       clientName: client.name,
       clientPhone: client.phone,
+      contactDeclined: client.contactDeclined,
       store: activeStore,
       storeAddress: STORE_ADDRESS[activeStore],
       channel: client.channel,

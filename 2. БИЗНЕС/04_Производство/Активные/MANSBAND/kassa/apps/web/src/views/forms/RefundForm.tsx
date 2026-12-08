@@ -46,6 +46,8 @@ export function RefundForm({
   const [source, setSource] = useState<Deal | null>(() => sourceDeal ?? null);
   const [sourceError, setSourceError] = useState("");
   const [sourceLoading, setSourceLoading] = useState(!!sourceDeal && !USE_MOCK);
+  const [contactDeclined, setContactDeclined] = useState(false);
+  const declined = source ? !!source.contactDeclined : contactDeclined;
   const [unlinked, setUnlinked] = useState(false);
   const [items, setItems] = useState<CartItem[]>([]);
 
@@ -75,8 +77,8 @@ export function RefundForm({
     sourceLoading && "Проверка исходной продажи",
     sourceError,
     !source && !unlinked && "Исходная заявка",
-    unlinked && !clientName.trim() && "Имя клиента",
-    unlinked && phoneDigits.length < 10 && "Телефон клиента",
+    unlinked && !declined && !clientName.trim() && "Имя клиента",
+    unlinked && !declined && phoneDigits.length < 10 && "Телефон клиента",
     items.length === 0 && "Позиции к возврату",
     ...returnPayoutMissing(refundAmount, returnInfo),
   ].filter(Boolean) as string[];
@@ -92,8 +94,9 @@ export function RefundForm({
         funnel: "return",
         kind: "refund",
         consultant: consultants.consultant,
-        clientName: source?.clientName || clientName.trim() || "Клиент",
-        clientPhone: source?.clientPhone || clientPhone,
+        clientName: source?.clientName ?? clientName.trim(),
+        clientPhone: source?.clientPhone ?? clientPhone,
+        contactDeclined: declined,
         store: activeStore,
         storeAddress: STORE_ADDRESS[activeStore],
         channel: source?.channel,
@@ -164,9 +167,15 @@ export function RefundForm({
           unlinked={unlinked}
           clientName={clientName}
           onClientName={setClientName}
-          onPhone={setClientPhone}
+          contactDeclined={contactDeclined}
+          onContactDeclined={setContactDeclined}
+          onPhone={(phone) => {
+            setClientPhone(phone);
+            if (phone) setContactDeclined(false);
+          }}
           onPick={(deal) => {
             setSource(deal);
+            setContactDeclined(false);
             setUnlinked(false);
             setClientName(deal.clientName);
             setClientPhone(deal.clientPhone);
@@ -174,6 +183,7 @@ export function RefundForm({
           }}
           onUnlinked={(phone, name) => {
             setSource(null);
+            setContactDeclined(false);
             setUnlinked(true);
             setClientPhone(phone);
             setClientName(name);
@@ -181,6 +191,7 @@ export function RefundForm({
           }}
           onClear={() => {
             setSource(null);
+            setContactDeclined(false);
             setUnlinked(false);
             setItems([]);
           }}

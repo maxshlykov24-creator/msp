@@ -337,7 +337,13 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
         parsed.data.items = await checkedSurchargeItems(existing.kind, parsed.data.items ?? existing.items, amount);
       }
       Object.assign(parsed.data, recalculateDealTotals(existing, parsed.data));
+      if (existing.contactDeclined && parsed.data.contactDeclined === undefined && parsed.data.clientPhone?.trim()) {
+        parsed.data.contactDeclined = false;
+      }
       const merged = { ...existing, ...parsed.data };
+      if (existing.contactDeclined && !merged.contactDeclined && (!merged.clientName?.trim() || !merged.clientPhone?.trim())) {
+        return reply.code(400).send({ message: "Укажите имя и телефон клиента или отметьте «Отказался»" });
+      }
       if (parsed.data.payments) {
         for (const payment of existing.payments) {
           const next = parsed.data.payments.find(p => p.id === payment.id);
