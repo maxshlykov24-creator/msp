@@ -29,6 +29,8 @@ import {
   type ConsultantData,
   type DiscountState,
   type TipsInfo,
+  SuitSurchargeField,
+  useSuitSurcharge,
 } from "./common";
 import { STORE_ADDRESS } from "../../data/mock";
 import { formatPhone } from "../../lib/format";
@@ -60,12 +62,13 @@ export function CompanyForm({ onDone, onBack = onDone }: { onDone: () => void; o
   const [delivery, setDelivery] = useState("");
 
   const [items, setItems] = useState<CartItem[]>([]);
+  const fee = useSuitSurcharge(items);
 
   const [disc, setDisc] = useState<DiscountState>({ discPct: "", discRub: "" });
   const subtotal = cartTotal(items);
   const extras = (Number(atelier) || 0) + (Number(delivery) || 0);
   const discount = calcDiscount(subtotal, disc);
-  const total = Math.max(0, subtotal - discount) + extras;
+  const total = Math.max(0, subtotal - discount) + extras + (fee.amount ?? 0);
 
   const [payments, setPayments] = useState<Payment[]>([]);
   const paid = payments.reduce((s, p) => s + p.amount, 0);
@@ -80,6 +83,7 @@ export function CompanyForm({ onDone, onBack = onDone }: { onDone: () => void; o
   const [actualUntil, setActualUntil] = useState(() => defaultPromiseUntil());
   const [movementCreated, setMovementCreated] = useState(false);
   const fieldGaps = [
+    fee.missing && "Доплата",
     stage === "Дано обещание" && !comment.trim() && "Комментарий к обещанию",
     stage === "Дано обещание" && !actualUntil && "Актуально до",
     !client.phone && "Телефон клиента",
@@ -135,6 +139,7 @@ export function CompanyForm({ onDone, onBack = onDone }: { onDone: () => void; o
       checkDiscount: discount || undefined,
       ...tipsDealFields(tips, change),
       ...changeDealFields(Math.max(0, change - (tips.amount || 0)), changeInfo),
+      suitSurcharge: fee.amount,
       total,
       paid,
     } as Deal;
@@ -234,9 +239,12 @@ export function CompanyForm({ onDone, onBack = onDone }: { onDone: () => void; o
         />
         <div className="mt-4 grid sm:grid-cols-2 gap-4">
           <AtelierAmountField value={atelier} onChange={setAtelier} />
-          <Field label="Доставка, ₽">
-            <input className="input" inputMode="numeric" data-reveal-enter="next" value={delivery} onChange={(e) => setDelivery(e.target.value.replace(/\D/g, ""))} placeholder="0" />
-          </Field>
+          <div>
+            <SuitSurchargeField fee={fee} />
+            <Field label="Доставка, ₽">
+              <input className="input" inputMode="numeric" data-reveal-enter="next" value={delivery} onChange={(e) => setDelivery(e.target.value.replace(/\D/g, ""))} placeholder="0" />
+            </Field>
+          </div>
         </div>
         <div className="mt-4">
           <TotalsBlock
@@ -244,6 +252,7 @@ export function CompanyForm({ onDone, onBack = onDone }: { onDone: () => void; o
             state={disc}
             onChange={setDisc}
             itemsDiscount={cartItemsDiscount(items)}
+            surcharge={fee.amount}
             delivery={extras}
           />
         </div>

@@ -26,9 +26,16 @@ export const updateUserStoreSchema = z.object({ store: z.string().trim().max(120
 
 export const cartItemStatusSchema = z.enum(["waiting", "in_store", "booked", "reserved"]);
 
+const suitSurchargeAmount = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER / 100).nullable().optional();
+
 export const cartItemSchema = z.object({
   productId: z.string(),
   lineId: z.string().optional(),
+  suitGroupId: z.string().optional(),
+  suitSize: z.string().optional(),
+  suitSplit: z.boolean().optional(),
+  suitPriceApplied: z.boolean().optional(),
+  suitOriginalPrice: z.number().nonnegative().optional(),
   name: z.string(),
   price: z.number(),
   settledUnitPrice: z.number().nonnegative().optional(),
@@ -105,6 +112,7 @@ export const createSaleSchema = z.object({
   atelierStatus: z.enum(["pending", "paid"]).optional(),
   atelierAmount: z.number().nonnegative().optional(),
   deliveryAmount: z.number().nonnegative().optional(),
+  suitSurcharge: suitSurchargeAmount,
   closingDocumentsRequired: z.boolean().optional(),
   issued: z.boolean().optional(),
   meetingDate: z.string().optional(),
@@ -156,6 +164,7 @@ export const updateDealSchema = z
     managerPhone: z.string().optional(),
     atelierAmount: z.number().nonnegative().optional(),
     deliveryAmount: z.number().nonnegative().optional(),
+    suitSurcharge: suitSurchargeAmount,
     closingDocumentsRequired: z.boolean().optional(),
     issued: z.boolean().optional(),
     rentalFrom: z.string().optional(),
@@ -430,6 +439,9 @@ export const createDealSchema = z
     paid: z.number(),
     subtotal: z.number().nonnegative().optional(),
     discountTotal: z.number().nonnegative().optional(),
+    deliveryAmount: z.number().nonnegative().optional(),
+    atelierAmount: z.number().nonnegative().optional(),
+    suitSurcharge: suitSurchargeAmount,
     checkDiscount: z.number().nonnegative().optional(),
     comment: z.string().max(5000).optional(),
     photos: z.array(z.object({
@@ -700,7 +712,7 @@ export function financialDealError(deal: Deal, photoCount = 0): string | null {
   for (const [rows,expected] of allocations) if (rows?.length && rows.reduce((sum,row)=>sum+Math.round(row.amount*100),0)!==Math.round(expected*100)) return "Разбивка выплаты не совпадает с суммой сдачи, чаевых или возврата";
   if (["refund", "exchange"].includes(deal.kind)) {
     const total = deal.items.reduce((sum, item) => sum + Math.round(cartLineTotal(item) * 100) * (deal.kind === "refund" || item.isReturn ? -1 : 1), 0);
-    if (total !== Math.round(deal.total * 100)) return "Сумма возврата или обмена не совпадает с выбранными товарами";
+    if (total + (deal.kind === "exchange" ? Math.round((deal.suitSurcharge ?? 0) * 100) : 0) !== Math.round(deal.total * 100)) return "Сумма возврата или обмена не совпадает с выбранными товарами";
     if (deal.stage === "Успех" && deal.paid < deal.total) return "Доплата за обмен ещё не внесена";
   }
   if (["sale", "company", "delivery"].includes(deal.kind) && deal.stage === "Успех") {

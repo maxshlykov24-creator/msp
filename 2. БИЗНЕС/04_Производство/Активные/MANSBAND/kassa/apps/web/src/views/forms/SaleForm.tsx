@@ -31,6 +31,8 @@ import {
   type ConsultantData,
   type DiscountState,
   type TipsInfo,
+  SuitSurchargeField,
+  useSuitSurcharge,
 } from "./common";
 import { STAGES_BY_KIND, STORE_ADDRESS } from "../../data/mock";
 import type { CartItem, Deal, Payment } from "../../data/types";
@@ -57,6 +59,7 @@ export function SaleForm({ onDone, onBack = onDone }: { onDone: () => void; onBa
 
   // Позиции
   const [items, setItems] = useState<CartItem[]>([]);
+  const fee = useSuitSurcharge(items);
   const [delivery, setDelivery] = useState("");
 
   // Скидка на весь чек
@@ -66,7 +69,7 @@ export function SaleForm({ onDone, onBack = onDone }: { onDone: () => void; onBa
   const discount = calcDiscount(subtotal, disc);
   // Бонус сарафана вычитается из чека отдельно от скидки (правки 10.08, п.3).
   const saryBonus = client.saryBonus ?? 0;
-  const total = Math.max(0, Math.max(0, subtotal - discount) + deliveryAmount - saryBonus);
+  const total = Math.max(0, Math.max(0, subtotal - discount) + deliveryAmount + (fee.amount ?? 0) - saryBonus);
 
   // Оплата
   const [payments, setPayments] = useState<Payment[]>([]);
@@ -115,6 +118,7 @@ export function SaleForm({ onDone, onBack = onDone }: { onDone: () => void; onBa
   const [actualUntil, setActualUntil] = useState(() => defaultPromiseUntil());
   const [movementCreated, setMovementCreated] = useState(false);
   const fieldGaps = [
+    fee.missing && "Доплата",
     stage === "Дано обещание" && !comment.trim() && "Комментарий к обещанию",
     stage === "Дано обещание" && !actualUntil && "Актуально до",
     isApproxDateStage(stage) && !approxMeetingDate && "Примерная дата встречи или заказа",
@@ -169,8 +173,10 @@ export function SaleForm({ onDone, onBack = onDone }: { onDone: () => void; onBa
       paymentDate: lastPaymentDate(payments),
       linkedDealNumber: slivFound?.number,
       checkDiscount: discount || undefined,
+      deliveryAmount: deliveryAmount || undefined,
       ...tipsDealFields(tips, change),
       ...changeDealFields(Math.max(0, change - (tips.amount || 0)), changeInfo),
+      suitSurcharge: fee.amount,
       total,
       paid,
     };
@@ -278,6 +284,7 @@ export function SaleForm({ onDone, onBack = onDone }: { onDone: () => void; onBa
             setTimeout(onDone, 600);
           }}
         />
+        <SuitSurchargeField fee={fee} />
         <div className="mt-3 max-w-[220px]">
           <div className="field-label">Доставка</div>
           <input
@@ -295,6 +302,7 @@ export function SaleForm({ onDone, onBack = onDone }: { onDone: () => void; onBa
             state={disc}
             onChange={setDisc}
             itemsDiscount={cartItemsDiscount(items)}
+            surcharge={fee.amount}
             delivery={deliveryAmount}
             saryBonus={saryBonus}
           />

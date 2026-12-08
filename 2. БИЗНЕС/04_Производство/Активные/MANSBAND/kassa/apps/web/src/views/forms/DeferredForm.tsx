@@ -32,6 +32,8 @@ import {
   type DiscountState,
   type TipsInfo,
   type TopUpInfo,
+  SuitSurchargeField,
+  useSuitSurcharge,
 } from "./common";
 import { STORE_ADDRESS } from "../../data/mock";
 import { useAuth } from "../../auth/AuthContext";
@@ -88,6 +90,7 @@ export function DeferredForm({ onDone, onBack = onDone }: { onDone: () => void; 
   }, [client.phone]);
 
   const [items, setItems] = useState<CartItem[]>([]);
+  const fee = useSuitSurcharge(items);
   const [delivery, setDelivery] = useState("");
   const [reservedAt] = useState(todayStr());
   const [reservedUntil, setReservedUntil] = useState(addDays(todayStr(), 1));
@@ -98,7 +101,7 @@ export function DeferredForm({ onDone, onBack = onDone }: { onDone: () => void; 
   const subtotal = cartTotal(items);
   const discount = calcDiscount(subtotal, disc);
   const deliveryAmount = Number(delivery) || 0;
-  const total = Math.max(0, subtotal - discount) + deliveryAmount;
+  const total = Math.max(0, subtotal - discount) + deliveryAmount + (fee.amount ?? 0);
 
   const [payments, setPayments] = useState<Payment[]>([]);
   const paid = payments.reduce((s, p) => s + p.amount, 0);
@@ -124,6 +127,7 @@ export function DeferredForm({ onDone, onBack = onDone }: { onDone: () => void; 
   const topUpChange = Math.max(0, topUpPaid - Math.max(0, remainder));
   const [movementCreated, setMovementCreated] = useState(false);
   const fieldGaps = [
+    fee.missing && "Доплата",
     !client.phone && "Телефон клиента",
     !client.name && "Имя клиента",
     items.length === 0 && "Товары",
@@ -168,6 +172,7 @@ export function DeferredForm({ onDone, onBack = onDone }: { onDone: () => void; 
           : Math.max(0, change - (tips.amount || 0)),
         topUpChange > 0 ? topUp.changeInfo : changeInfo
       ),
+      suitSurcharge: fee.amount,
       total,
       paid: totalPaid,
     };
@@ -244,6 +249,7 @@ export function DeferredForm({ onDone, onBack = onDone }: { onDone: () => void; 
             setTimeout(onDone, 600);
           }}
         />
+        <SuitSurchargeField fee={fee} />
         <div className="mt-3 max-w-[220px]">
           <Field label="Доставка, ₽">
             <input className="input" inputMode="numeric" value={delivery} onChange={(e) => setDelivery(e.target.value.replace(/\D/g, ""))} placeholder="0" />
@@ -267,6 +273,7 @@ export function DeferredForm({ onDone, onBack = onDone }: { onDone: () => void; 
             state={disc}
             onChange={setDisc}
             itemsDiscount={cartItemsDiscount(items)}
+            surcharge={fee.amount}
             delivery={deliveryAmount}
           />
         </div>

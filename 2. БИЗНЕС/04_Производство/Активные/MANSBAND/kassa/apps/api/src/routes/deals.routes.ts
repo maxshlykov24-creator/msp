@@ -1,3 +1,4 @@
+import { checkedSurchargeItems } from "../services/suitPricing.js";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { withOperationLock } from "../lib/idempotency.js";
@@ -226,7 +227,9 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
     for (const field of ["amoLeadId", "msOrderId", "msDemandId", "paymentStatus", "syncStatus", "syncError", "amoEditOutbox", "history", "completedAt", "financialSyncRequired", "photoAttached"] as const) delete requested[field];
     if (req.user.role !== "admin") delete requested.isTest;
     requested.subtotal = requested.items.reduce((sum, i) => sum + i.price * i.qty, 0);
-    requested.discountTotal = Math.max(0, requested.subtotal - requested.total);
+    const extras = requested.suitSurcharge == null || requested.kind === "exchange" ? 0
+      : requested.suitSurcharge + (requested.deliveryAmount ?? 0) + (requested.atelierAmount ?? 0);
+    requested.discountTotal = Math.max(0, requested.subtotal + extras - requested.total);
     if (RESERVE_UNTIL_KINDS.includes(requested.kind)) {
       const until = reserveUntilForSave({
         paid: requested.paid,
@@ -323,10 +326,15 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
       const editError = completedDealEditError(existing.stage, req.user.role, parsed.data.reason);
       if (editError) return reply.code(editError.status).send({ message: editError.message });
       if (existing.msOrderId || existing.msDemandId) {
-        const financialFields = ["items", "checkDiscount", "saryBonus", "atelierAmount", "deliveryAmount", "tips", "tipsPayouts", "changePayouts", "returnPayouts", "linkedDealNumber"] as const;
+        const financialFields = ["items", "checkDiscount", "saryBonus", "atelierAmount", "deliveryAmount", "suitSurcharge", "tips", "tipsPayouts", "changePayouts", "returnPayouts", "linkedDealNumber"] as const;
         if (financialFields.some(key => key in parsed.data && JSON.stringify((parsed.data as Partial<Deal>)[key]) !== JSON.stringify(existing[key]))) {
           return reply.code(409).send({ message: "Товары, скидки и выплаты уже проведены в МойСклад. Для изменения нужна отдельная корректировка или возврат." });
         }
+      }
+      const historicalClosed = ["Успех", "Провал", "Не слив"].includes(existing.stage) && existing.suitSurcharge == null && parsed.data.suitSurcharge == null;
+      if (!historicalClosed && !existing.msOrderId && !existing.msDemandId && (parsed.data.items || parsed.data.suitSurcharge !== undefined)) {
+        const amount = parsed.data.suitSurcharge === undefined ? existing.suitSurcharge : parsed.data.suitSurcharge;
+        parsed.data.items = await checkedSurchargeItems(existing.kind, parsed.data.items ?? existing.items, amount);
       }
       Object.assign(parsed.data, recalculateDealTotals(existing, parsed.data));
       const merged = { ...existing, ...parsed.data };

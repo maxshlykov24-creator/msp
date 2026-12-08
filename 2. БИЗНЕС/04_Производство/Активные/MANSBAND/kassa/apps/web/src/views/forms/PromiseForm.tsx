@@ -18,6 +18,8 @@ import {
   useSaved,
   type ClientData,
   type ConsultantData,
+  SuitSurchargeField,
+  useSuitSurcharge,
 } from "./common";
 import { STORE_ADDRESS } from "../../data/mock";
 import { useAuth } from "../../auth/AuthContext";
@@ -66,6 +68,7 @@ export function PromiseForm({ onDone, onBack = onDone }: { onDone: () => void; o
   }, [client.phone]);
 
   const [items, setItems] = useState<CartItem[]>([]);
+  const fee = useSuitSurcharge(items);
   const [actualUntil, setActualUntil] = useState(addWeeks(todayStr(), 2));
   const [approxMeetingDate, setApproxMeetingDate] = useState("");
   const [comment, setComment] = useState("");
@@ -74,6 +77,7 @@ export function PromiseForm({ onDone, onBack = onDone }: { onDone: () => void; o
 
   const [movementCreated, setMovementCreated] = useState(false);
   const missingRequired = [
+    fee.missing && "Доплата",
     !client.phone && "Телефон клиента",
     !client.name && "Имя клиента",
     items.length === 0 && "Товары",
@@ -107,7 +111,8 @@ export function PromiseForm({ onDone, onBack = onDone }: { onDone: () => void; o
       actualUntil,
       approxMeetingDate: isApproxDateStage(s) ? approxMeetingDate : undefined,
       comment,
-      total: cartTotal(items),
+      suitSurcharge: fee.amount,
+      total: cartTotal(items) + (fee.amount ?? 0),
       paid: 0,
     };
   }
@@ -182,6 +187,7 @@ export function PromiseForm({ onDone, onBack = onDone }: { onDone: () => void; o
             setTimeout(onDone, 600);
           }}
         />
+        <SuitSurchargeField fee={fee} />
         <div className="mt-4 max-w-[220px]">
           <Field label="Актуально до" required>
             <DatePicker className="input" value={actualUntil} onChange={(value) => setActualUntil(value)} />

@@ -73,7 +73,7 @@ function returnLineItems(deal: Deal) {
 
 function saleLineItems(deal: Deal) {
   if (deal.kind === "refund") return [];
-  if (deal.kind === "exchange") return deal.items.filter((i) => !i.isReturn && i.qty > 0);
+  if (deal.kind === "exchange") return settledItems(deal);
   return deal.items.filter((i) => i.qty > 0);
 }
 

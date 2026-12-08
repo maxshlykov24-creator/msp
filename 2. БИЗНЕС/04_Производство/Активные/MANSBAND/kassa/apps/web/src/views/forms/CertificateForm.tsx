@@ -28,6 +28,8 @@ import {
   type ConsultantData,
   type DiscountState,
   type TipsInfo,
+  SuitSurchargeField,
+  useSuitSurcharge,
 } from "./common";
 import { STORE_ADDRESS } from "../../data/mock";
 import { money } from "../../lib/format";
@@ -74,6 +76,7 @@ export function CertificateForm({
   const [nominal, setNominal] = useState<number>(15000);
   const [custom, setCustom] = useState("");
   const [items, setItems] = useState<CartItem[]>([]);
+  const fee = useSuitSurcharge(items);
   const [delivery, setDelivery] = useState("");
 
   const [certNumber, setCertNumber] = useState("");
@@ -91,7 +94,7 @@ export function CertificateForm({
   const subtotal = certNominal + cartTotal(items);
   const deliveryAmount = Number(delivery) || 0;
   const discount = calcDiscount(subtotal, disc);
-  const total = Math.max(0, subtotal - discount) + deliveryAmount;
+  const total = Math.max(0, subtotal - discount) + deliveryAmount + (fee.amount ?? 0);
 
   const [payments, setPayments] = useState<Payment[]>([]);
   const paid = payments.reduce((s, p) => s + p.amount, 0);
@@ -104,7 +107,7 @@ export function CertificateForm({
   const [stage, setStage] = useState("Сертификат оплачен");
 
   const missingRequired = useMemo(() => {
-    const m: string[] = [];
+    const m: string[] = fee.missing ? ["Доплата"] : [];
     if (!client.phone) m.push("Телефон клиента");
     if (!client.name) m.push("Имя клиента");
     if (!guest) m.push("Имя гостя");
@@ -126,7 +129,7 @@ export function CertificateForm({
     }
     m.push(...changeTipsMissing(paid, total, changeInfo, tips));
     return m;
-  }, [client, guest, certNumber, certNominal, digital, recipientPhone, photos.length, certificates, receivedAt, validUntil, stage, paid, total, changeInfo, tips]);
+  }, [fee.missing, client, guest, certNumber, certNominal, digital, recipientPhone, photos.length, certificates, receivedAt, validUntil, stage, paid, total, changeInfo, tips]);
 
   const canSave = missingRequired.length === 0;
 
@@ -164,9 +167,11 @@ export function CertificateForm({
         stage: s,
         comment,
         checkDiscount: discount || undefined,
+        deliveryAmount: deliveryAmount || undefined,
         ...tipsDealFields(tips, change),
         ...changeDealFields(Math.max(0, change - (tips.amount || 0)), changeInfo),
         photoAttached: digital ? undefined : photos.length > 0,
+        suitSurcharge: fee.amount,
         total,
         paid,
       }, digital ? undefined : attachmentsToUpload(photos));
@@ -259,6 +264,7 @@ export function CertificateForm({
         <div className="field-label mb-2">Дополнительно из каталога</div>
         <ProductPicker items={items} onChange={setItems} />
 
+        <SuitSurchargeField fee={fee} />
         <div className="mt-4 max-w-[220px]">
           <div className="field-label">Доставка</div>
           <input
@@ -277,6 +283,7 @@ export function CertificateForm({
             state={disc}
             onChange={setDisc}
             itemsDiscount={cartItemsDiscount(items)}
+            surcharge={fee.amount}
             delivery={deliveryAmount}
           />
         </div>

@@ -1,5 +1,5 @@
-import { effectiveSuitPriceRules, suitPriceOf, suitTitle } from "@kassa/shared";
-import type { SuitPart } from "@kassa/shared";
+import { acceptsSuitSurcharge, totalWithSuitSurcharge, effectiveSuitPriceRules, suitPriceOf, suitTitle } from "@kassa/shared";
+import type { CartItem, Deal, SuitPart } from "@kassa/shared";
 import * as catalog from "./catalog.js";
 import { getAppSettings } from "./settings.js";
 
@@ -190,4 +190,41 @@ export async function priceGroupSuits(lines: Line[]): Promise<SuitPriceGroupResu
   }
 
   return { groups, unmatchedProductIds };
+}
+
+/** Сверяем размер по каталогу перед записью. Клиент мог сохранить форму до ответа о группировке. */
+export async function checkedSurchargeItems(kind: string, items: CartItem[], amount?: number | null): Promise<CartItem[]> {
+  const eligible = acceptsSuitSurcharge(kind) ? items.filter(i => !i.suitSplit && !i.isReturn && !i.noPrice && i.qty > 0) : [];
+  const groups = eligible.length >= 2 ? (await priceGroupSuits(eligible)).groups : [];
+  const mixed = groups.filter(group => new Set(group.parts.map(part => part.size.trim()).filter(Boolean)).size > 1);
+  if (!mixed.length && amount == null) return items;
+  if (!mixed.length || amount == null) {
+    throw Object.assign(new Error(mixed.length
+      ? "Укажите доплату за разные размеры костюма. Можно ввести 0."
+      : "В заявке нет костюма с разными размерами. Обновите товары и доплату."), { statusCode: 400 });
+  }
+  // Сохраняем состав комплекта для отгрузки и возврата по фактической цене.
+  const parts = groups.flatMap(group => group.parts.map(part => ({ ...part, groupId: group.groupId, left: part.qty })));
+  return items.flatMap(item => {
+    if (item.suitSplit || item.isReturn || item.noPrice) return [item];
+    let remaining = item.qty;
+    const rows: CartItem[] = [];
+    for (const part of parts) {
+      if (part.productId !== item.productId || !remaining || !part.left) continue;
+      const qty = Math.min(remaining, part.left);
+      part.left -= qty;
+      remaining -= qty;
+      rows.push({ ...item, qty, suitGroupId: part.groupId, suitSize: part.size });
+    }
+    if (remaining) rows.push({ ...item, qty: remaining, suitGroupId: undefined, suitSize: undefined });
+    return rows.map((row, i) => i ? { ...row, lineId: (item.lineId || item.productId) + "#part" + i } : row);
+  });
+}
+
+export function checkSurchargeTotal(deal: Pick<Deal, "kind" | "items" | "suitSurcharge" | "total" | "deliveryAmount" | "atelierAmount" | "saryBonus" | "checkDiscount">) {
+  if (deal.suitSurcharge == null) return;
+  const total = totalWithSuitSurcharge(deal);
+  if (Math.round(total * 100) !== Math.round(deal.total * 100)) {
+    throw Object.assign(new Error("Итог заявки не совпадает с товарами, скидками и доплатой"), { statusCode: 400 });
+  }
 }

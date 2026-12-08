@@ -1,4 +1,4 @@
-import { isDealOverdue, recalculateDealTotals } from "@kassa/shared";
+import { acceptsSuitSurcharge, isDealOverdue, recalculateDealTotals } from "@kassa/shared";
 import { DatePicker } from "../components/DatePicker";
 import { canCancelMoney, holdPaymentError, isPaidHold, amoOtlozhka, AUTOMATIC_HOLD_STAGES, HOLD_DEAL_KINDS, RESERVE_UNTIL_KINDS, isApproxDateStage, isHoldStage, isPartialPayment, defaultPromiseUntil, defaultHoldUntil, holdStageError, reserveUntilForSave, stageDateError } from "@kassa/shared";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -34,6 +34,8 @@ import {
   type ClientData,
   type ConsultantData,
   type ReturnInfo,
+  SuitSurchargeField,
+  useSuitSurcharge,
 } from "./forms/common";
 
 function isClosed(deal: Deal): boolean {
@@ -65,6 +67,7 @@ function formFromDeal(live: Deal): {
   managerPhone: string;
   atelier: string;
   deliveryAmount: string;
+  suitSurcharge: string;
   issued: boolean;
   rentalFrom: string;
   rentalTo: string;
@@ -94,6 +97,7 @@ function formFromDeal(live: Deal): {
     managerName: live.managerName || "",
     managerPhone: live.managerPhone || "",
     atelier: live.atelierAmount ? String(live.atelierAmount) : "",
+    suitSurcharge: live.suitSurcharge == null ? "" : String(live.suitSurcharge),
     deliveryAmount: live.deliveryAmount ? String(live.deliveryAmount) : "",
     issued: Boolean(live.issued),
     rentalFrom: live.rentalFrom || "",
@@ -116,6 +120,7 @@ function formSnapshot(form: ReturnType<typeof formFromDeal>): string {
     items: form.items.map((item) => {
       const rest = { ...item };
       delete rest.suitGroupId;
+      delete rest.suitSize;
       delete rest.suitPriceApplied;
       delete rest.suitOriginalPrice;
       return rest;
@@ -192,6 +197,9 @@ export function DealWorkspace({
   const [items, setItems] = useState<CartItem[]>(
     live.items.map((it) => ({ ...it, itemStatus: it.itemStatus ?? "waiting" }))
   );
+  const posted = !!(live.msOrderId || live.msDemandId);
+  const fee = useSuitSurcharge(items, live.suitSurcharge, acceptsSuitSurcharge(live.kind) && (!(posted || closed) || live.suitSurcharge != null));
+  const feePatch = fee.amount !== undefined ? fee.amount : live.suitSurcharge != null ? null : undefined;
   const sourceItems = useRef(live.items);
   const latestItems = useRef(items);
   latestItems.current = items;
@@ -287,6 +295,7 @@ export function DealWorkspace({
     setManagerPhone(form.managerPhone);
     setAtelier(form.atelier);
     setDeliveryAmount(form.deliveryAmount);
+    fee.setRaw(form.suitSurcharge);
     setIssued(form.issued);
     setRentalFrom(form.rentalFrom);
     setRentalTo(form.rentalTo);
@@ -339,6 +348,7 @@ export function DealWorkspace({
       managerName,
       managerPhone,
       atelier,
+      suitSurcharge: fee.raw,
       deliveryAmount,
       issued,
       rentalFrom,
@@ -351,10 +361,11 @@ export function DealWorkspace({
     }) !== baseline;
 
   const { total, paid } = useMemo(() => recalculateDealTotals(live, {
+    ...(feePatch !== undefined ? { suitSurcharge: feePatch } : {}),
     items,
     payments,
     ...(live.kind === "company" ? { atelierAmount: Number(atelier) || 0, deliveryAmount: Number(deliveryAmount) || 0 } : {}),
-  }), [live, items, payments, atelier, deliveryAmount]);
+  }), [live, items, payments, atelier, deliveryAmount, feePatch]);
   const orderTotal = total;
   const partialPay = isPartialPayment(paid, orderTotal);
   useEffect(() => {
@@ -394,6 +405,7 @@ export function DealWorkspace({
   const phone = (client.phone ?? "").trim();
   const clientName = (client.name ?? "").trim();
   const fieldGaps = [
+    fee.missing && "Доплата",
     tracksCart && !phone && "Телефон клиента",
     tracksCart && !clientName && "Имя клиента",
     stage === "Дано обещание" && !comment.trim() && "Комментарий к обещанию",
@@ -416,6 +428,7 @@ export function DealWorkspace({
   const baseFilled = missingRequired.length === 0;
   const due = total;
   const successGaps = [
+    fee.missing && "Доплата",
     !phone && "Телефон клиента",
     !clientName && "Имя клиента",
     items.length === 0 && (live.kind === "rental" ? "Комплект" : "Товары"),
@@ -431,6 +444,7 @@ export function DealWorkspace({
   const canSuccess = showSuccess && !closed && successGaps.length === 0;
 
   async function saveAll(targetStage?: string) {
+    if (fee.missing) { setError("Укажите доплату за разные размеры костюма. Можно ввести 0."); return; }
     const nextStage = targetStage ?? stage;
     const holdError = holdStageError({ ...live, stage: nextStage, comment, companyName, items, actualUntil, reservedUntil, paid });
     if (holdError) { setError(holdError); return; }
@@ -470,6 +484,7 @@ export function DealWorkspace({
     setError(null);
     try {
       const saved = await updateDeal(live.id, {
+        ...(feePatch !== undefined ? { suitSurcharge: feePatch } : {}),
         consultant: consultants.consultant,
         referredBy: consultants.referredBy || undefined,
         clientName: client.name,
@@ -479,7 +494,7 @@ export function DealWorkspace({
         saryPhone: client.saryPhone,
         saryClient: client.saryClient,
         saryBonus: client.saryBonus,
-        items,
+        ...(posted ? {} : { items }),
         payments,
         comment: comment || undefined,
         stage: nextStage,
@@ -535,6 +550,7 @@ export function DealWorkspace({
           managerName,
           managerPhone,
           atelier,
+          suitSurcharge: fee.raw,
           deliveryAmount,
           issued,
           rentalFrom,
@@ -579,7 +595,8 @@ export function DealWorkspace({
     setError(null);
     try {
       if (USE_MOCK) {
-        const saved = await updateDeal(live.id, { ...payload, ...(payload.kind === "delivery" ? { funnel: "online", stage: "Передан на сборку", recipientName: live.clientName, recipientPhone: live.clientPhone } : {}) } as Partial<Deal>);
+        const saved = await updateDeal(live.id, {
+        ...(feePatch !== undefined ? { suitSurcharge: feePatch } : {}), ...payload, ...(payload.kind === "delivery" ? { funnel: "online", stage: "Передан на сборку", recipientName: live.clientName, recipientPhone: live.clientPhone } : {}) } as Partial<Deal>);
         if (saved) replaceDeal(saved);
       } else {
         const updated = await api.patch<Deal>(`/deals/${live.number}/kind`, payload);
@@ -771,14 +788,17 @@ export function DealWorkspace({
                   onChange={(e) => setAtelier(e.target.value.replace(/\D/g, ""))}
                 />
               </Field>
-              <Field label="Доставка, ₽">
-                <input
-                  className="input"
-                  inputMode="numeric"
-                  value={deliveryAmount}
-                  onChange={(e) => setDeliveryAmount(e.target.value.replace(/\D/g, ""))}
-                />
-              </Field>
+              <div>
+                <SuitSurchargeField fee={fee} disabled={!canEdit || posted} />
+                <Field label="Доставка, ₽">
+                  <input
+                    className="input"
+                    inputMode="numeric"
+                    value={deliveryAmount}
+                    onChange={(e) => setDeliveryAmount(e.target.value.replace(/\D/g, ""))}
+                  />
+                </Field>
+              </div>
               <label className="flex items-center gap-2 text-sm text-mute-soft sm:col-span-2">
                 <input type="checkbox" checked={issued} onChange={(e) => setIssued(e.target.checked)} />
                 Товар фактически выдан
@@ -827,7 +847,7 @@ export function DealWorkspace({
           <ProductPicker
             items={items}
             onChange={setItems}
-            readOnly={readOnly}
+            readOnly={readOnly || posted}
             noPrice={live.kind === "rental"}
             dealNumber={live.number}
             dealKind={live.kind}
@@ -853,6 +873,7 @@ export function DealWorkspace({
               })();
             }}
           />
+          {live.kind !== "company" && <SuitSurchargeField fee={fee} disabled={!canEdit || posted} />}
           {itemStates.length > 0 && (
             <div className="mt-3 border-t border-ink-800 pt-3">
               <div className="field-label mb-1.5">Расположение позиций</div>

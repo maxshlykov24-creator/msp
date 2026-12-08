@@ -447,6 +447,8 @@ test("online conversion preserves the order and rental conversion prices all sui
     db.transaction = fn => fn(db);
     const writes = [];
     const dependencies = {
+      "./dayStore.js": {},
+      "./suitPricing.js": {},
       "@kassa/shared": shared,
       "drizzle-orm": { eq: (c, v) => (r) => r[c] === v, inArray: (c, vs) => (r) => vs.includes(r[c]), and: (...ps) => (r) => ps.every((p) => p(r)), desc: (x) => x, sql: () => {} },
       "../db/index.js": { db }, "../db/schema.js": schema,
@@ -624,4 +626,24 @@ test("courier completion keeps assembled stage; only handing over means shipped"
   assert.equal(isObsoleteStageTask({...baseDeal, stage: "Собран"}, task), false);
   assert.equal(isObsoleteStageTask({...baseDeal, stage: "Отправлен"}, task), true);
   assert.equal(isObsoleteStageTask({...baseDeal, stage: "Отправлен"}, {...task, idempotencyKey: "manual"}), false);
+});
+
+test("mixed-size suit surcharge survives edits and is allocated only to its suit on shipment and return", async () => {
+  const { cartLineTotal, mixedSuitGroups, settledItems } = await import('../dist/index.js');
+  const suit = [
+    { productId: 'jacket', name: 'Пиджак', price: 17900, qty: 2, suitGroupId: 'suit', suitSize: '46' },
+    { productId: 'trousers', name: 'Брюки', price: 6800, qty: 2, suitGroupId: 'suit', suitSize: '50' },
+  ];
+  const extra = { productId: 'shirt', name: 'Рубашка', price: 3500, qty: 1 };
+  const items = [...suit, extra];
+  assert.deepEqual([...mixedSuitGroups(items)], ['suit']);
+  for (const patch of [{ suitSize: '46' }, { suitSize: '' }, { suitGroupId: 'other' }, { suitSplit: true }, { isReturn: true }]) {
+    assert.equal(mixedSuitGroups([suit[0], { ...suit[1], ...patch }]).size, 0);
+  }
+  const sale = { ...baseDeal, kind: 'sale', items, deliveryAmount: 300, suitSurcharge: 1001, total: 54201 };
+  const issued = settledItems(sale);
+  assert.equal(issued.reduce((sum, i) => sum + Math.round(cartLineTotal(i) * 100), 0), 5390100);
+  assert.equal(issued.filter(i => i.productId === 'shirt').reduce((sum, i) => sum + cartLineTotal(i), 0), 3500);
+  assert.equal(recalculateDealTotals(sale, { suitSurcharge: 0 }).total, 53200);
+  assert.equal(recalculateDealTotals(sale, { items: [extra], suitSurcharge: null }).total, 3800);
 });

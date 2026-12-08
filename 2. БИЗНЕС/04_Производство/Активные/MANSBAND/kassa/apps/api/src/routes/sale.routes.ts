@@ -16,7 +16,7 @@ export default async function saleRoutes(app: FastifyInstance) {
     if (!parsed.success) return reply.code(400).send({ message: parsed.error.issues[0]?.message });
     const input = parsed.data;
 
-    const total = input.items.reduce((acc, i) => acc + cartLineTotal(i) * (i.isReturn || input.kind === "refund" ? -1 : 1), 0) + (input.atelierAmount ?? 0) + (input.deliveryAmount ?? 0) - (input.saryBonus ?? 0);
+    const total = input.items.reduce((acc, i) => acc + cartLineTotal(i) * (i.isReturn || input.kind === "refund" ? -1 : 1), 0) + (input.atelierAmount ?? 0) + (input.deliveryAmount ?? 0) + (input.suitSurcharge ?? 0) - (input.saryBonus ?? 0);
     const paid = input.payments.reduce((acc, p) => acc + p.amount, 0);
 
     const deal: Deal = {
@@ -55,6 +55,7 @@ export default async function saleRoutes(app: FastifyInstance) {
       invoiceStatus: input.invoiceStatus,
       atelierAmount: input.atelierAmount,
       deliveryAmount: input.deliveryAmount,
+      suitSurcharge: input.suitSurcharge,
       closingDocumentsRequired: input.closingDocumentsRequired,
       issued: input.issued,
       meetingDate: input.meetingDate,

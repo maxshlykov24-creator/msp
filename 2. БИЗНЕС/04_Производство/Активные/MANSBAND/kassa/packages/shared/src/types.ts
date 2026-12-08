@@ -136,6 +136,7 @@ export interface CartItem {
   itemStatus?: CartItemStatus;
   /** Группа костюма: общий id у пиджака/брюк/жилета одной вариации в чеке (созвон 09.09). */
   suitGroupId?: string;
+  suitSize?: string;
   /** true — `price` сейчас разнесённая цена костюма из матрицы, а не цена МойСклад. */
   suitPriceApplied?: boolean;
   /** Консультант явно разобрал костюм на части — автосклейка не трогает эти строки. */
@@ -262,6 +263,8 @@ export interface Deal {
   discountTotal?: number;
   atelierAmount?: number;
   deliveryAmount?: number;
+  /** Согласованная доплата за разноразмерный костюм. Ноль означает явное решение. */
+  suitSurcharge?: number | null;
   closingDocumentsRequired?: boolean;
   invoiceDate?: string;
   /** Дата внесения счёта в кассу — ставит сервер, Эдвин её не правит. */

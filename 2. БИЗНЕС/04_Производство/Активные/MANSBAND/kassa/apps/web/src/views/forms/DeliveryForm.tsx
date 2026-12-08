@@ -24,6 +24,8 @@ import {
   type ConsultantData,
   type DiscountState,
   type TipsInfo,
+  SuitSurchargeField,
+  useSuitSurcharge,
 } from "./common";
 import { STORE_ADDRESS } from "../../data/mock";
 import { formatPhone } from "../../lib/format";
@@ -181,13 +183,14 @@ export function DeliveryForm({ onDone, onBack = onDone }: { onDone: () => void; 
   const [client, setClient] = useState<ClientData>({ name: "", phone: "", channel: "", purpose: "" });
 
   const [items, setItems] = useState<CartItem[]>([]);
+  const fee = useSuitSurcharge(items);
   const [delivery, setDelivery] = useState("");
 
   const [disc, setDisc] = useState<DiscountState>({ discPct: "", discRub: "" });
   const subtotal = cartTotal(items);
   const deliveryAmount = Number(delivery) || 0;
   const discount = calcDiscount(subtotal, disc);
-  const total = Math.max(0, subtotal - discount) + deliveryAmount;
+  const total = Math.max(0, subtotal - discount) + deliveryAmount + (fee.amount ?? 0);
 
   const [payments, setPayments] = useState<Payment[]>([]);
   const paid = payments.reduce((s, p) => s + p.amount, 0);
@@ -198,6 +201,7 @@ export function DeliveryForm({ onDone, onBack = onDone }: { onDone: () => void; 
   const [comment, setComment] = useState("");
 
   const missingRequired = [
+    fee.missing && "Доплата",
     !city.trim() && "Город получателя",
     !recipientName && "ФИО получателя",
     !recipientPhone && "Телефон получателя",
@@ -234,6 +238,7 @@ export function DeliveryForm({ onDone, onBack = onDone }: { onDone: () => void; 
         checkDiscount: discount || undefined,
         ...tipsDealFields(tips, change),
         ...changeDealFields(Math.max(0, change - (tips.amount || 0)), changeInfo),
+        suitSurcharge: fee.amount,
         total,
         paid,
       });
@@ -317,6 +322,7 @@ export function DeliveryForm({ onDone, onBack = onDone }: { onDone: () => void; 
       <Card>
         <SectionTitle>Товары, стоимость и скидка</SectionTitle>
         <ProductPicker items={items} onChange={setItems} />
+        <SuitSurchargeField fee={fee} />
         <div className="mt-3 max-w-[220px]">
           <div className="field-label">Доставка</div>
           <input
@@ -334,6 +340,7 @@ export function DeliveryForm({ onDone, onBack = onDone }: { onDone: () => void; 
             state={disc}
             onChange={setDisc}
             itemsDiscount={cartItemsDiscount(items)}
+            surcharge={fee.amount}
             delivery={deliveryAmount}
           />
         </div>

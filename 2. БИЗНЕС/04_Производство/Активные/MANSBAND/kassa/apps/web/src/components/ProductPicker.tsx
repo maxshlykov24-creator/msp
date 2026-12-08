@@ -277,6 +277,7 @@ function useSuitGrouping(items: CartItem[], onChange: (items: CartItem[]) => voi
               groupId: g.groupId,
               productId: p.productId,
               qtyLeft: p.qty,
+              size: p.size,
               matched: g.matrixUnitPriceRub != null,
               price: p.distributedUnitPriceRub,
             }))
@@ -284,7 +285,7 @@ function useSuitGrouping(items: CartItem[], onChange: (items: CartItem[]) => voi
           let changed = false;
           const next: CartItem[] = [];
           for (const it of items) {
-            if (it.suitSplit) {
+            if (it.suitSplit || it.isReturn) {
               next.push(it);
               continue;
             }
@@ -298,6 +299,7 @@ function useSuitGrouping(items: CartItem[], onChange: (items: CartItem[]) => voi
               next.push({
                 ...it,
                 suitGroupId: undefined,
+                suitSize: undefined,
                 suitPriceApplied: undefined,
                 price: it.suitOriginalPrice ?? it.price,
               });
@@ -310,12 +312,14 @@ function useSuitGrouping(items: CartItem[], onChange: (items: CartItem[]) => voi
               ...it,
               qty: use,
               suitGroupId: claim.groupId,
+              suitSize: claim.size,
               suitPriceApplied: claim.matched,
               suitOriginalPrice: it.suitOriginalPrice ?? it.price,
               price: nextPrice,
             };
             if (
               it.qty !== use ||
+              it.suitSize !== suited.suitSize ||
               it.suitGroupId !== suited.suitGroupId ||
               it.suitPriceApplied !== suited.suitPriceApplied ||
               it.price !== suited.price
@@ -334,6 +338,7 @@ function useSuitGrouping(items: CartItem[], onChange: (items: CartItem[]) => voi
                   lineId: restId,
                   qty: it.qty - use,
                   suitGroupId: undefined,
+                  suitSize: undefined,
                   suitPriceApplied: undefined,
                   price: it.suitOriginalPrice ?? it.price,
                 });

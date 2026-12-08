@@ -25,6 +25,8 @@ import {
   type ConsultantData,
   type ReturnInfo,
   type TipsInfo,
+  SuitSurchargeField,
+  useSuitSurcharge,
 } from "./common";
 import { STORE_ADDRESS } from "../../data/mock";
 import { money } from "../../lib/format";
@@ -59,6 +61,7 @@ export function ExchangeForm({
 
   const [returnItems, setReturnItems] = useState<CartItem[]>([]);
   const [newItems, setNewItems] = useState<CartItem[]>([]);
+  const fee = useSuitSurcharge(newItems);
 
   const [payments, setPayments] = useState<Payment[]>([]);
   const [changeInfo, setChangeInfo] = useState<ChangeInfo>({ status: "issued", destination: "" });
@@ -82,7 +85,7 @@ export function ExchangeForm({
 
   const returnSum = cartTotal(returnItems);
   const newSum = cartTotal(newItems);
-  const diff = newSum - returnSum;
+  const diff = newSum + (fee.amount ?? 0) - returnSum;
 
   const paid = payments.reduce((s, p) => s + p.amount, 0);
   const due = diff > 0 ? diff : 0;
@@ -92,6 +95,7 @@ export function ExchangeForm({
 
   const phoneDigits = clientPhone.replace(/\D/g, "");
   const missingRequired = [
+    fee.missing && "Доплата",
     sourceLoading && "Проверка исходной продажи",
     sourceError,
     !source && !unlinked && "Исходная заявка",
@@ -139,6 +143,7 @@ export function ExchangeForm({
         ...tipsDealFields(tips, change),
         ...changeDealFields(Math.max(0, change - (tips.amount || 0)), changeInfo),
         ...returnDealFields(refundAmount, returnInfo),
+        suitSurcharge: fee.amount,
         total: diff,
         paid: diff > 0 ? paid : 0,
       });
@@ -246,6 +251,7 @@ export function ExchangeForm({
       <Card>
         <SectionTitle>Новые позиции к выдаче</SectionTitle>
         <ProductPicker items={newItems} onChange={setNewItems} />
+        <SuitSurchargeField fee={fee} />
         <div className="mt-4 grid grid-cols-2 gap-3">
           <div className="rounded-lg bg-ink-900 border border-ink-700 px-4 py-3 flex items-center justify-between">
             <span className="text-mute text-sm">Новые товары</span>

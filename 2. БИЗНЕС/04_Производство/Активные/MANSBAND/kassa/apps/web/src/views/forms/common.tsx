@@ -26,6 +26,7 @@ import {
   isPartialPayment,
   reserveUntilForSave,
   isSuitCategory,
+  mixedSuitGroups,
   mansbandPayoutAmount,
   normalizePayouts,
   selfPayouts,
@@ -640,6 +641,31 @@ function SarafanField({
 
 // ── Скидка на весь чек ────────────────────────────────────────────────
 
+export function useSuitSurcharge(items: CartItem[], initial?: number | null, enabled = true) {
+  const [raw, setRaw] = useState(initial == null ? "" : String(initial));
+  const required = enabled && mixedSuitGroups(items).size > 0;
+  const wasRequired = useRef(required);
+  useEffect(() => {
+    if (wasRequired.current && !required) setRaw("");
+    wasRequired.current = required;
+  }, [required]);
+  const amount = required && /^\d+$/.test(raw) && Number.isSafeInteger(Number(raw) * 100) ? Number(raw) : undefined;
+  return { raw, setRaw, required, amount, missing: required && amount === undefined };
+}
+
+export function SuitSurchargeField({ fee, disabled }: { fee: ReturnType<typeof useSuitSurcharge>; disabled?: boolean }) {
+  if (!fee.required) return null;
+  return <div className="mt-3 max-w-[220px]">
+    <Field label="Доплата" required>
+      <input className="input" inputMode="numeric" pattern="[0-9]+" required value={fee.raw}
+        aria-label="Доплата" aria-invalid={fee.raw !== "" && fee.missing} disabled={disabled}
+        data-reveal-enter="next" onChange={event => fee.setRaw(event.target.value)} />
+    </Field>
+    <p className="mt-1 text-xs text-mute">{fee.raw !== "" && fee.missing
+      ? "Введите целую сумму в рублях." : "Если доплаты нет, введите 0."}</p>
+  </div>;
+}
+
 export interface DiscountState {
   discPct: string;
   discRub: string;
@@ -694,6 +720,7 @@ export function TotalsBlock({
   onChange,
   itemsDiscount = 0,
   delivery = 0,
+  surcharge = 0,
   saryBonus = 0,
 }: {
   subtotal: number;
@@ -703,14 +730,15 @@ export function TotalsBlock({
   itemsDiscount?: number;
   /** Доставка прибавляется после скидки и не участвует в её расчёте. */
   delivery?: number;
+  surcharge?: number;
   /** Бонус сарафана входит в плитку «Скидка» и уже вычтен из суммы к оплате. */
   saryBonus?: number;
 }) {
   const checkDiscount = calcDiscount(subtotal, state);
   const bonus = Math.max(0, saryBonus);
   const totalDiscount = Math.max(0, itemsDiscount) + checkDiscount + bonus;
-  const gross = subtotal + Math.max(0, itemsDiscount) + delivery;
-  const total = Math.max(0, Math.max(0, subtotal - checkDiscount) + delivery - saryBonus);
+  const gross = subtotal + Math.max(0, itemsDiscount) + delivery + surcharge;
+  const total = Math.max(0, Math.max(0, subtotal - checkDiscount) + delivery + surcharge - saryBonus);
   return (
     <div className="space-y-4" data-reveal-block>
       <div className="grid sm:grid-cols-2 gap-4">

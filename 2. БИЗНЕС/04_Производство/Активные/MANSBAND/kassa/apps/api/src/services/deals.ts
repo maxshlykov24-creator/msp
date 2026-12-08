@@ -1,3 +1,4 @@
+import { checkedSurchargeItems, checkSurchargeTotal } from "./suitPricing.js";
 import { checkCheckoutStore } from "./dayStore.js";
 import { desc, eq, sql } from "drizzle-orm";
 import { db, sql as pg } from "../db/index.js";
@@ -346,6 +347,16 @@ export async function reserveServerDeal(
   idempotencyKey: string,
   options?: { checkoutUserId?: string; rejectNumber?: number; saveJob?: { actorId: string; who: string; role: string; photos: unknown[]; fulfill: boolean } }
 ): Promise<{ deal: Deal; duplicate: boolean }> {
+  // Группировка читает каталог отдельным запросом до блокировки нумератора.
+  // Сохранённый чек при повторе возвращаем с первоначальными ценами.
+  if (options?.checkoutUserId && (requested.items.length >= 2 || requested.suitSurcharge != null)) {
+    const [prior] = await db.select({ data: dealsTable.data }).from(dealsTable)
+      .where(eq(dealsTable.idempotencyKey, idempotencyKey)).limit(1);
+    if (prior) return { deal: prior.data as Deal, duplicate: true };
+    const items = await checkedSurchargeItems(requested.kind, requested.items, requested.suitSurcharge);
+    requested = { ...requested, items };
+    checkSurchargeTotal(requested);
+  }
   return db.transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(77194201)`);
     const existing = await tx
@@ -614,6 +625,7 @@ export async function convertDealKind(
   const updated: Deal = {
     ...deal,
     kind: nextKind,
+    ...(nextKind === "rental" ? { suitSurcharge: undefined } : {}),
     funnel: nextKind === "delivery" ? "online" : deal.funnel,
     ...(nextKind === "delivery" ? { deliveryCity: patch.deliveryCity!.trim(), recipientName: deal.clientName, recipientPhone: deal.clientPhone } : {}),
     stage,
