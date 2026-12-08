@@ -586,7 +586,9 @@ def wb_dispatch_gap(rows, stage="preflight", attempt=None):
                 issue = checks.issue(row, marks) if checks and marks else ""
                 issue = issue or wb_marks.other_assignments(row, marks, normalize_wb_code)
                 if not issue and (product_marked(row) or decision in WB_DONE):
-                    if len(marks) != max(1, int(row["qty"] or 1)):
+                    if decision == "optional" and not marks:
+                        issue = "В карточке WB включена маркировка, а в задании нет КиЗ. Отсканируй код с упаковки. Если кода нет, попроси продавца сверить карточку с документами на товар."
+                    elif len(marks) != max(1, int(row["qty"] or 1)):
                         issue = "Количество КиЗ у WB не совпадает с количеством товара. Сверь упаковки."
                 if issue:
                     problems.append("%s: %s" % (who, issue))
