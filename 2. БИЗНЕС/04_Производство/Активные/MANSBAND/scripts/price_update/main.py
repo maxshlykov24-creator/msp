@@ -47,8 +47,11 @@ def cmd_scan(args: argparse.Namespace) -> None:
         chars = {c['name'].strip().lower(): str(c.get('value') or '').strip().lower() for c in row.get('characteristics') or []}
         variation = chars.get('вариация') or (row.get('code') or '').strip().lower()
         return (variation, chars.get('крой', ''), chars.get('ростовка') or '6', 'смокинг' in row['name'].lower()) if variation else None
-    oversize = next(r for r in rules if r['id'] == 'oversize_jacket')
-    jacket_names = {s.casefold() for s in oversize['match']['nameEquals']}
+    jacket_names = {
+        name.casefold()
+        for rule in rules if rule['id'] in {'oversize_jacket', 'oversize_double_jacket'}
+        for name in rule['match']['nameEquals']
+    }
     keys = {model_key(v) for v in variants if ((v.get('product') or {}).get('name') or '').casefold() in jacket_names}
     keys.discard(None)
     trousers = next(r for r in rules if r['id'] == 'oversize_trousers')

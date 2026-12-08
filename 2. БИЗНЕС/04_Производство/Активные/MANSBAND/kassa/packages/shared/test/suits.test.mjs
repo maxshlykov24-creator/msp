@@ -10,6 +10,7 @@ import {
   suitFamilyOf,
   suitLineOf,
   suitPartOf,
+  suitPriceOf,
   suitTitle,
 } from "../dist/index.js";
 
@@ -276,4 +277,16 @@ test("parts of different models do not glue into a suit", () => {
 test("a model without a jacket is standalone trousers, not a broken suit", () => {
   const res = computeCompleteness([line("trousers", "48", 5)], { tolerance: 0 });
   assert.equal(res.totals.models, 0);
+});
+
+test("double-breasted oversize two-piece uses its own price before the ordinary double-breasted rule", () => {
+  const quote = (name, pieces = 2) => suitPriceOf({
+    jacketName: name, category: "1. Костюмы", line: "regular", height: "6", pieces
+  });
+  const result = quote("Пиджак двубортный оверсайз (46, ER6400over41d6, Черный, 6, Oversize, Однотонный)");
+  assert.equal(result.rule.id, "oversize_double_2");
+  assert.equal(result.priceRub, 24700);
+  assert.equal(quote("Пиджак двубортный").rule.id, "double_breasted");
+  assert.equal(quote("Пиджак двубортный оверсайз", 3).rule.id, "double_breasted");
+  assert.equal(quote("Пиджак оверсайз с накладными карманами").rule.id, "regular_2");
 });

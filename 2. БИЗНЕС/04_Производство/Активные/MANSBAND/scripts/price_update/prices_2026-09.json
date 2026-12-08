@@ -26,7 +26,8 @@
     { "id": "shirt_basseli_8", "label": "Рубашки 8 рост Basseli", "priceRub": 4800, "active": true, "match": { "nameEquals": ["Рубашки 8 рост Basseli", "Рубашка 8 рост Basseli"] } },
     { "id": "shirt_bowtie", "label": "Рубашки под бабочку", "priceRub": 4800, "active": true, "match": { "nameEquals": ["Рубашки под бабочку", "Рубашка под бабочку"] } },
 
-    { "id": "oversize_jacket", "label": "Пиджак оверсайз", "priceRub": 17100, "active": true, "match": { "nameEquals": ["Пиджак оверсайз с накладными карманами", "Пиджак двубортный оверсайз"] } },
+    { "id": "oversize_jacket", "label": "Пиджак оверсайз", "priceRub": 17100, "active": true, "match": { "nameEquals": ["Пиджак оверсайз с накладными карманами"] } },
+    { "id": "oversize_double_jacket", "label": "Пиджак двубортный оверсайз", "priceRub": 17900, "active": true, "match": { "nameEquals": ["Пиджак двубортный оверсайз"] } },
     { "id": "oversize_trousers", "label": "Брюки от оверсайз костюма", "priceRub": 6800, "active": true, "match": { "nameEquals": ["Брюки от оверсайз костюма"] } },
 
     { "id": "coat_russia", "label": "Пальто Россия", "priceRub": 18700, "active": true, "match": { "nameEquals": ["Пальто Россия"] } },

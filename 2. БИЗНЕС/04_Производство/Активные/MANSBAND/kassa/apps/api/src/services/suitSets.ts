@@ -62,10 +62,13 @@ async function loadStockLines(): Promise<SuitStockLine[]> {
  * 09.09): LEFT JOIN вместо inner — товар без строки в `stock` попадает в
  * список одной строкой с `qty: 0`, а не выпадает из модели совсем.
  */
-async function loadCatalogSuitLines(candidateVariations?: SQL): Promise<SuitStockLine[]> {
+type CatalogSuitLine = SuitStockLine & { syncDay: string };
+
+async function loadCatalogSuitLines(candidateVariations?: SQL): Promise<CatalogSuitLine[]> {
   const rows = await db
     .select({
       msId: products.msId,
+      syncDay: sql<string>`to_char(${products.updatedAt} at time zone 'Europe/Moscow', 'YYYY-MM-DD')`,
       name: products.name,
       article: products.article,
       code: products.code,
@@ -89,6 +92,7 @@ async function loadCatalogSuitLines(candidateVariations?: SQL): Promise<SuitStoc
   return rows
     .map((r) => ({
       msId: r.msId,
+      syncDay: r.syncDay,
       name: r.name ?? "",
       article: r.article,
       code: r.code,
@@ -141,13 +145,14 @@ export async function catalogSuitModels(query: {
   // Имя и группа пиджака по ключу модели — нужны только для сопоставления с
   // матрицей цен (suitPriceOf смотрит на реальное наименование МС, а не на
   // заголовок модели, который «Костюм тройка чёрный slim» и т.п.).
-  const jacketByKey = new Map<string, { name: string; category: string | null }>();
+  const jacketByKey = new Map<string, CatalogSuitLine>();
   for (const line of lines) {
     if (line.part !== "jacket") continue;
     const key = suitModelKey(line);
-    if (!jacketByKey.has(key)) {
-      jacketByKey.set(key, { name: line.name ?? "", category: line.category ?? null });
-    }
+    // В зеркале остаются архивные модификации прежнего вида. Для цены берём
+    // вид из последней дневной сверки этой модели, включая нулевые остатки.
+    const prior = jacketByKey.get(key);
+    if (!prior || line.syncDay > prior.syncDay) jacketByKey.set(key, line);
   }
 
   const { models } = computeCompleteness(lines, {

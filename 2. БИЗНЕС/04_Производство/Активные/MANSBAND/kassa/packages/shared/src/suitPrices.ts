@@ -55,6 +55,13 @@ export const SUIT_PRICE_RULES_DEFAULT: SuitPriceRule[] = [
     match: { categoryIncludes: ["лен", "льнян"], pieces: 2 },
   },
   {
+    id: "oversize_double_2",
+    label: "Костюмы двойки оверсайз с двубортным пиджаком",
+    priceRub: 24700,
+    active: true,
+    match: { jacketNameIncludes: ["пиджак двубортный оверсайз"], pieces: 2 },
+  },
+  {
     id: "oversize",
     label: "Костюмы оверсайз",
     priceRub: 24700,
