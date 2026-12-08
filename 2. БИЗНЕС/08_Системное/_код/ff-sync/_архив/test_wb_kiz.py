@@ -85,6 +85,16 @@ class Warehouse(unittest.TestCase):
         self.state["101"] = ("optional", self.a)
         self.assertEqual(kiz.wb_dispatch_gap([row]), "")
 
+    def test_missing_sgtin_field_in_returned_order(self):
+        row = kiz._row(1)
+        with patch.object(kiz, "_wb_meta_many", return_value={"101": {"id": 101, "metaDetails": []}}):
+            self.assertEqual(kiz.wb_dispatch_gap([row]), "")
+            with db.connect() as conn:
+                conn.execute("UPDATE catalog_cache SET need_kiz=1 WHERE ext_article='326'")
+            self.assertIn("нет поля для КиЗ", kiz.wb_dispatch_gap([row]))
+        with patch.object(kiz, "_wb_meta_many", return_value={}):
+            self.assertIn("WB не отдал данные", kiz.wb_dispatch_gap([row]))
+
     def test_string_response_and_read_only_refresh(self):
         self.assertEqual(kiz.submit(1,[self.a])["sent"],1)
         self.assertFalse(kiz.plan(1)["can_submit"])
