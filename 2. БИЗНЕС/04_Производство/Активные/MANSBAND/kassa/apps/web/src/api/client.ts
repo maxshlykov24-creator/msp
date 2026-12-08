@@ -29,24 +29,44 @@ const LOGIN_TIMEOUT_MS = 45_000;
 /** Список заявок. */
 const DEALS_TIMEOUT_MS = 20_000;
 
-export function getToken(): string | null {
-  try {
-    const token = localStorage.getItem(TOKEN_KEY);
-    syncPhotoSession(token);
-    return token;
-  } catch {
-    return null;
-  }
+export const isPhone = () => /iPhone|iPod|Android.+Mobile|Windows Phone/i.test(navigator.userAgent);
+const DESK_COOKIE = "kassa_desk_session";
+
+function deskCookie(token: string | null) {
+  document.cookie = DESK_COOKIE + "=" + (token ?? "") + "; Path=/; SameSite=Strict" +
+    (location.protocol === "https:" ? "; Secure" : "") + (token ? "" : "; Max-Age=0");
 }
 
-export function setToken(token: string | null) {
+export function tokenExpiry(token: string) {
   try {
-    if (token) localStorage.setItem(TOKEN_KEY, token);
-    else localStorage.removeItem(TOKEN_KEY);
+    const payload = JSON.parse(atob(token.split(".")[1]!.replace(/-/g, "+").replace(/_/g, "/")));
+    return Number(payload.exp) * 1000 || 0;
+  } catch { return 0; }
+}
+
+export function getToken(): string | null {
+  try {
+    let token: string | null;
+    if (isPhone()) token = localStorage.getItem(TOKEN_KEY);
+    else {
+      localStorage.removeItem(TOKEN_KEY); // Удалить длительную сессию предыдущей версии на общем ПК.
+      token = document.cookie.split("; ").find(c => c.startsWith(DESK_COOKIE + "="))?.slice(DESK_COOKIE.length + 1) ?? null;
+    }
+    if (token && tokenExpiry(token) <= Date.now()) {
+      setToken(null);
+      return null;
+    }
     syncPhotoSession(token);
-  } catch {
-    // private mode / квота — игнорируем
-  }
+    return token;
+  } catch { return null; }
+}
+
+export function setToken(token: string | null, notify = true) {
+  if (isPhone() && token) localStorage.setItem(TOKEN_KEY, token);
+  else localStorage.removeItem(TOKEN_KEY);
+  if (!isPhone() || !token) deskCookie(token);
+  syncPhotoSession(token);
+  if (notify) localStorage.setItem("kassa:session-change", String(Date.now()) + Math.random());
 }
 
 export class ApiError extends Error {
@@ -63,7 +83,7 @@ function isAuthPath(path: string): boolean {
 
 function timeoutFor(method: string, path: string): number {
   if (path === "/auth/login" && method === "POST") return LOGIN_TIMEOUT_MS;
-  if (path === "/auth/me") return ME_TIMEOUT_MS;
+  if (path.split("?")[0] === "/auth/me") return ME_TIMEOUT_MS;
   if (isAuthPath(path)) return ME_TIMEOUT_MS;
   if (path === "/deals" || path.startsWith("/deals?")) return DEALS_TIMEOUT_MS;
   return REQUEST_TIMEOUT_MS;
@@ -113,11 +133,9 @@ async function requestOnce<T>(
   }
 
   if (res.status === 401) {
-    // /auth/login — оставляем текст «Неверный логин…».
-    // /auth/me — реальная потеря сессии → выход.
-    // Остальные 401 не затирают токен: иначе один сбойный POST (генерация
-    // номера и т.п.) убивает сессию, а UI остаётся «как будто залогинен».
-    if (path === "/auth/me") {
+    const sessionEnded = path.split("?")[0] === "/auth/me" ||
+      (data && typeof data === "object" && "code" in data && data.code === "SESSION_ENDED");
+    if (sessionEnded && token && getToken() === token) {
       setToken(null);
       try {
         window.dispatchEvent(new CustomEvent("kassa:unauthorized"));

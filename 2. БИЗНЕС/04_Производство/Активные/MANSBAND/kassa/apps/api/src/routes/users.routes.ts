@@ -1,3 +1,5 @@
+import { z } from "zod";
+import { disconnectAccount } from "../ws/hub.js";
 import type { FastifyInstance } from "fastify";
 import { createUserSchema, updateUserRoleSchema, updateUserStoreSchema } from "@kassa/shared";
 import * as auth from "../services/auth.js";
@@ -25,6 +27,15 @@ export default async function usersRoutes(app: FastifyInstance) {
     return { ...result.user, tempPassword: result.tempPassword };
   });
 
+  app.post("/users/:id/password-link", { preHandler: [app.requireRoles(["admin"])] }, async (req, reply) => {
+    const id = z.string().uuid().safeParse((req.params as { id: string }).id);
+    if (!id.success) return reply.code(400).send({ message: "Некорректный пользователь" });
+    const result = await auth.issuePasswordLink(id.data, req.user);
+    if (!result) return reply.code(404).send({ message: "Пользователь не найден" });
+    disconnectAccount(id.data);
+    return reply.header("Cache-Control", "no-store").send(result);
+  });
+
   // Сброс пароля: новый временный пароль виден один раз (созвон 04.09).
   app.post(
     "/users/:id/reset-password",
@@ -33,6 +44,7 @@ export default async function usersRoutes(app: FastifyInstance) {
       const { id } = req.params as { id: string };
       const result = await auth.resetPassword(id);
       if (!result.user) return reply.code(404).send({ message: result.error });
+      disconnectAccount(id);
       await appendAudit({
         actor: { id: req.user.sub, name: req.user.name, role: req.user.role },
         action: "user.password_reset",

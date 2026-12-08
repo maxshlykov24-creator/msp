@@ -1,4 +1,4 @@
-import {api} from "../api/client";
+import {api, getToken, isPhone, tokenExpiry} from "../api/client";
 export const supportedPush=()=> "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
 const cacheName="kassa-push-device";
 const ownerPath="/__push_owner__";
@@ -25,5 +25,6 @@ export async function enableTaskPush(userId:string,store?:string) {
   const sub=await reg.pushManager.getSubscription() ?? await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:bytes});
   await api.post("/push/subscribe",{...sub.toJSON(),store});
   if(store) localStorage.setItem("kassa:push-store:"+userId,store);
-  await (await caches.open(cacheName)).put(ownerPath,new Response(userId));
+  const headers = isPhone() ? undefined : { "X-Kassa-Expires": String(tokenExpiry(getToken() ?? "")) };
+  await (await caches.open(cacheName)).put(ownerPath, new Response(userId, { headers }));
 }

@@ -1,4 +1,4 @@
-import { StrictMode } from "react";
+import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./index.css";
 import App from "./App.tsx";
@@ -6,15 +6,35 @@ import { AuthProvider, useAuth } from "./auth/AuthContext";
 import { HintsProvider } from "./lib/hints";
 import { ThemeProvider } from "./lib/theme";
 import { Login } from "./views/Login";
-import { ChangePassword } from "./views/ChangePassword";
+import { ChangePassword, type PasswordInvitation } from "./views/ChangePassword";
+
+function readInvitation(): PasswordInvitation | undefined {
+  const hash = window.location.hash;
+  if (!hash.startsWith("#set-password?")) return;
+  const params = new URLSearchParams(hash.slice(hash.indexOf("?") + 1));
+  return { id: params.get("id") ?? "", secret: params.get("key") ?? "", login: params.get("login") ?? "" };
+}
 
 function Gate() {
+  const [invitation, setInvitation] = useState(readInvitation);
+  useEffect(() => {
+    const receive = () => {
+      const current = readInvitation();
+      if (!current) return;
+      setInvitation(current);
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    };
+    receive();
+    window.addEventListener("hashchange", receive);
+    return () => window.removeEventListener("hashchange", receive);
+  }, []);
   const { user, loading } = useAuth();
   if (loading) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-ink-950 text-mute">Загрузка…</div>
     );
   }
+  if (invitation) return <ChangePassword key={invitation.secret} invitation={invitation} onClose={() => setInvitation(undefined)} />;
   if (!user) return <Login />;
   if (user.mustChangePassword) return <ChangePassword />;
   return <App />;

@@ -529,10 +529,71 @@ function CrmUserSettings({editable}: {editable: boolean}) {
   </section>;
 }
 
+function PasswordSettings() {
+  const { logout } = useAuth();
+  const [accounts, setAccounts] = useState<Array<{ id: string; name: string; login: string }> | null>(null);
+  const [selected, setSelected] = useState("");
+  const [link, setLink] = useState("");
+  const [deadline, setDeadline] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const [error, setError] = useState("");
+  const account = accounts?.find(row => row.id === selected);
+
+  useEffect(() => {
+    let active = true;
+    api.get<NonNullable<typeof accounts>>("/users")
+      .then(rows => { if (active) setAccounts(rows); })
+      .catch(() => { if (active) setError("Не удалось загрузить список пользователей"); });
+    return () => { active = false; };
+  }, []);
+
+  async function issue() {
+    if (!account || busy) return;
+    if (!window.confirm(`Разрешить смену пароля для ${account.name} (${account.login})? Текущие входы будут закрыты.`)) return;
+    setBusy(true);
+    setError("");
+    setCopied(false);
+    setLink("");
+    try {
+      const result = await api.post<{ secret: string; login: string; expiresAt: number }>(`/users/${account.id}/password-link`);
+      const params = new URLSearchParams({ id: account.id, key: result.secret, login: result.login });
+      setLink(`${location.origin}/#set-password?${params}`);
+      setDeadline(new Date(result.expiresAt).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Moscow" }));
+    } catch (e) { setError(e instanceof Error ? e.message : "Не удалось создать ссылку"); }
+    finally { setBusy(false); }
+  }
+
+  return <section className="card p-4 space-y-4">
+    <label className="block"><span className="field-label">Пользователь кассы</span>
+      <select className="input" disabled={busy || !accounts?.length} value={selected}
+        onChange={e => { setSelected(e.target.value); setLink(""); setError(""); setCopied(false); }}>
+        <option value="">{accounts === null ? "Загрузка…" : accounts.length ? "Выбери пользователя" : "Нет пользователей"}</option>
+        {accounts?.map(row => <option key={row.id} value={row.id}>{row.name} ({row.login})</option>)}
+      </select>
+    </label>
+    <Button disabled={!account || busy} onClick={issue}>{busy ? "Создание ссылки…" : "Разрешить смену пароля"}</Button>
+    {link && <div className="space-y-2">
+      <p role="status">Передай ссылку сотруднику или открой её здесь и передай ему кассу. Ссылка действует до {deadline} МСК.</p>
+      <label className="block"><span className="field-label">Одноразовая ссылка</span>
+        <input readOnly className="input" value={link} onFocus={e => e.currentTarget.select()} />
+      </label>
+      <div className="flex flex-wrap gap-2">
+        <Button onClick={async () => {
+          try { await navigator.clipboard.writeText(link); setCopied(true); }
+          catch { setError("Выдели ссылку и скопируй её вручную."); }
+        }}>{copied ? "Ссылка скопирована" : "Скопировать ссылку"}</Button>
+        <Button onClick={() => { void logout(); window.location.hash = new URL(link).hash; }}>Открыть на этой кассе</Button>
+      </div>
+    </div>}
+    {error && <p role="alert" className="text-red-400">{error}</p>}
+  </section>;
+}
+
 export function SettingsScreen() {
   const { user } = useAuth();
   const allowed = user?.role === "rop" || user?.role === "admin";
-  const [tab,setTab] = useState<"payroll" | "crm">("payroll");
+  const [tab,setTab] = useState<"payroll" | "crm" | "passwords">("payroll");
 
   const [saryMinCheck, setSaryMinCheck] = useState("");
   // Группы вводятся построчно: так проще править список веток МойСклад.
@@ -638,12 +699,12 @@ export function SettingsScreen() {
         <SlidersHorizontal className="text-gold" size={22} />
         <h1 className="text-2xl font-extrabold text-white">Настройки</h1>
       </div>
-      <div className="flex gap-2 my-4" aria-label="Раздел настроек">
-        {([["payroll","Мотивация"],["crm","Связь с amoCRM"]] as const).map(([key,label]) =>
+      <div className="flex flex-wrap gap-2 my-4" aria-label="Раздел настроек">
+        {([["payroll","Мотивация"],["crm","Связь с amoCRM"],["passwords","Пароли"]] as const).filter(([key]) => key !== "passwords" || user?.role === "admin").map(([key,label]) =>
           <button key={key} type="button" aria-pressed={tab === key} onClick={() => setTab(key)}
             className={`rounded-lg px-3 py-2 text-sm ${tab === key ? "bg-gold text-ink-950" : "bg-ink-800 text-mute"}`}>{label}</button>)}
       </div>
-      {tab === "crm" ? <CrmUserSettings editable={user?.role === "admin"}/> : <>
+      {tab === "passwords" && user?.role === "admin" ? <PasswordSettings /> : tab === "crm" ? <CrmUserSettings editable={user?.role === "admin"}/> : <>
       <Hint>
         Порог чека для САР и правила расчёта зарплаты. Условия единые для всех консультантов.
         Доступ — РОП и администратор.

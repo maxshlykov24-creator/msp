@@ -1,12 +1,13 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import type { AuthResponse, User, UserRole } from "@kassa/shared";
 import {disableTaskPush,pushOwner} from "../lib/taskPush";
-import { api, ApiError, getToken, setToken, USE_MOCK } from "../api/client";
+import { api, ApiError, getToken, setToken, tokenExpiry, isPhone, USE_MOCK } from "../api/client";
 
 interface AuthState {
   user: User | null;
   loading: boolean;
   login: (login: string, password: string) => Promise<void>;
+  redeem: (id: string, secret: string, newPassword: string) => Promise<void>;
   logout: () => void;
   changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
 }
@@ -56,6 +57,41 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (USE_MOCK) return;
+    const unauthorized = () => { setUser(null); setLoading(false); };
+    const storage = (e: StorageEvent) => {
+      if (e.key === "kassa:session-change") window.location.reload();
+    };
+    window.addEventListener("kassa:unauthorized", unauthorized);
+    window.addEventListener("storage", storage);
+    return () => {
+      window.removeEventListener("kassa:unauthorized", unauthorized);
+      window.removeEventListener("storage", storage);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (USE_MOCK || !user) return;
+    let timer: number;
+    const check = () => {
+      window.clearTimeout(timer);
+      const token = getToken();
+      if (!token) { setUser(null); return; }
+      timer = window.setTimeout(check, Math.min(2_000_000_000, Math.max(1, tokenExpiry(token) - Date.now())));
+    };
+    check();
+    window.addEventListener("pageshow", check);
+    window.addEventListener("focus", check);
+    document.addEventListener("visibilitychange", check);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("pageshow", check);
+      window.removeEventListener("focus", check);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, [user]);
+
+  useEffect(() => {
+    if (USE_MOCK) return;
     const token = getToken();
     if (!token) {
       setLoading(false);
@@ -67,16 +103,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       if (!cancelled) setLoading(false);
     }, 12_000);
     api
-      .get<User>("/auth/me")
+      .get<User & { renewedToken?: string }>(isPhone() ? "/auth/me?renew=1" : "/auth/me")
       .then((u) => {
-        if (!cancelled) setUser(u);
+        if (cancelled || getToken() !== token) return;
+        const { renewedToken, ...current } = u;
+        if (renewedToken) setToken(renewedToken, false);
+        setUser(current);
       })
       .catch((err: unknown) => {
         if (cancelled) return;
         // Выход только на ответ 401. Таймаут и обрыв сети сессию не сбрасывают.
         if (err instanceof ApiError && err.status === 401) {
-          setToken(null);
-          setUser(null);
+          if (!getToken()) setUser(null);
           return;
         }
         const provisional = userFromToken(getToken() ?? "");
@@ -87,36 +125,37 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         if (!cancelled) setLoading(false);
       });
 
-    const onUnauthorized = () => {
-      if (!cancelled) setUser(null);
-    };
-    window.addEventListener("kassa:unauthorized", onUnauthorized);
-
     return () => {
       cancelled = true;
       window.clearTimeout(hardStop);
-      window.removeEventListener("kassa:unauthorized", onUnauthorized);
     };
   }, []);
+
+  async function enter(res: AuthResponse) {
+    const priorOwner = await pushOwner().catch(() => "");
+    if (priorOwner && priorOwner !== res.user.id) await disableTaskPush().catch(() => {});
+    setToken(res.token);
+    setUser(res.user);
+  }
 
   const value: AuthState = {
     user,
     loading,
     login: async (login, password) => {
       const res = await api.post<AuthResponse>("/auth/login", { login, password });
-      const priorOwner=await pushOwner().catch(()=>"");
-      if(priorOwner && priorOwner!==res.user.id) await disableTaskPush().catch(()=>{});
-      setToken(res.token);
-      setUser(res.user);
+      await enter(res);
+    },
+    redeem: async (id, secret, newPassword) => {
+      await enter(await api.post<AuthResponse>("/auth/set-password", { id, secret, newPassword }));
     },
     logout: async () => {
-      await disableTaskPush().catch(()=>{});
+      const cleanup = disableTaskPush().catch(() => {});
       setToken(null);
       setUser(null);
+      await cleanup;
     },
     changePassword: async (currentPassword, newPassword) => {
-      await api.post("/auth/change-password", { currentPassword, newPassword });
-      setUser((u) => (u ? { ...u, mustChangePassword: false } : u));
+      await enter(await api.post<AuthResponse>("/auth/change-password", { currentPassword, newPassword }));
     },
   };
 

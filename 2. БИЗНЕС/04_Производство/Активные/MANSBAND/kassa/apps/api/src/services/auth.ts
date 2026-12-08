@@ -1,8 +1,8 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import argon2 from "argon2";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { db } from "../db/index.js";
-import { users } from "../db/schema.js";
+import { appSettings, auditLog, users } from "../db/schema.js";
 import type { User } from "@kassa/shared";
 
 function toUser(r: typeof users.$inferSelect): User {
@@ -24,12 +24,68 @@ export function generateTempPassword(): string {
   return randomBytes(9).toString("base64url"); // ~12 символов
 }
 
-export async function verifyCredentials(login: string, password: string): Promise<User | null> {
-  const rows = await db.select().from(users).where(eq(users.login, login)).limit(1);
-  const u = rows[0];
-  if (!u) return null;
-  const ok = await argon2.verify(u.passwordHash, password).catch(() => false);
-  return ok ? toUser(u) : null;
+interface AccessState {
+  version: string;
+  reset?: { digest: string; expiresAt: number };
+}
+
+const accessKey = (id: string) => `user_access:${id}`;
+const accessJoin = eq(appSettings.key, sql`'user_access:' || ${users.id}::text`);
+const digest = (secret: string) => createHash("sha256").update(secret).digest("hex");
+
+export async function sessionAccount(id: string) {
+  const [row] = await db.select({ role: users.role, state: appSettings.value }).from(users)
+    .leftJoin(appSettings, accessJoin).where(eq(users.id, id)).limit(1);
+  if (!row) return null;
+  const state = row.state as AccessState | null;
+  return { role: row.role, version: state?.version, pending: Boolean(state?.reset) };
+}
+
+export async function verifyCredentials(login: string, password: string) {
+  const [row] = await db.select({ user: users, state: appSettings.value }).from(users)
+    .leftJoin(appSettings, accessJoin).where(eq(users.login, login)).limit(1);
+  const state = row?.state as AccessState | null;
+  if (!row || state?.reset) return null;
+  const ok = await argon2.verify(row.user.passwordHash, password).catch(() => false);
+  return ok ? { user: toUser(row.user), version: state?.version } : null;
+}
+
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+async function setAccess(tx: Transaction, id: string, state: AccessState, actor: string) {
+  const values = { value: state, updatedBy: actor, updatedAt: new Date() };
+  await tx.insert(appSettings).values({ key: accessKey(id), ...values })
+    .onConflictDoUpdate({ target: appSettings.key, set: values });
+}
+
+export async function issuePasswordLink(id: string, actor: { sub: string; name: string; role: string }) {
+  const secret = randomBytes(32).toString("base64url");
+  const expiresAt = Date.now() + 30 * 60_000;
+  return db.transaction(async tx => {
+    const [target] = await tx.select({ login: users.login }).from(users).where(eq(users.id, id)).for("update");
+    if (!target) return null;
+    await setAccess(tx, id, { version: randomUUID(), reset: { digest: digest(secret), expiresAt } }, actor.name);
+    await tx.insert(auditLog).values({ actorId: actor.sub, actorName: actor.name, actorRole: actor.role,
+      action: "user.password_link_issued", entityType: "user", entityId: id });
+    return { secret, expiresAt, login: target.login };
+  });
+}
+
+export async function redeemPasswordLink(id: string, secret: string, password: string) {
+  return db.transaction(async tx => {
+    const [target] = await tx.select({ name: users.name }).from(users).where(eq(users.id, id)).for("update");
+    if (!target) return null;
+    const [stored] = await tx.select().from(appSettings).where(eq(appSettings.key, accessKey(id)));
+    const state = stored?.value as AccessState | undefined;
+    if (!state?.reset || state.reset.expiresAt <= Date.now() || state.reset.digest !== digest(secret)) return null;
+    const [row] = await tx.update(users).set({ passwordHash: await argon2.hash(password), mustChangePassword: false })
+      .where(eq(users.id, id)).returning();
+    const version = randomUUID();
+    await setAccess(tx, id, { version }, target.name);
+    await tx.insert(auditLog).values({ actorId: id, actorName: row!.name, actorRole: row!.role,
+      action: "user.password_changed", entityType: "user", entityId: id });
+    return { user: toUser(row!), version };
+  });
 }
 
 export async function getUserById(id: string): Promise<User | null> {
@@ -100,13 +156,13 @@ export async function resetPassword(
 ): Promise<{ user?: User; tempPassword?: string; error?: string }> {
   const password = generateTempPassword();
   const passwordHash = await argon2.hash(password);
-  const [row] = await db
-    .update(users)
-    .set({ passwordHash, mustChangePassword: true })
-    .where(eq(users.id, id))
-    .returning();
-  if (!row) return { error: "Пользователь не найден" };
-  return { user: toUser(row), tempPassword: password };
+  return db.transaction(async tx => {
+    const [row] = await tx.update(users).set({ passwordHash, mustChangePassword: true })
+      .where(eq(users.id, id)).returning();
+    if (!row) return { error: "Пользователь не найден" };
+    await setAccess(tx, id, { version: randomUUID() }, "Сброс временного пароля");
+    return { user: toUser(row), tempPassword: password };
+  });
 }
 
 /** Магазин сотрудника в ведомости доступов. */
@@ -119,15 +175,18 @@ export async function changePassword(
   userId: string,
   currentPassword: string,
   newPassword: string
-): Promise<{ ok: boolean; error?: string }> {
-  const rows = await db.select().from(users).where(eq(users.id, userId)).limit(1);
-  const u = rows[0];
-  if (!u) return { ok: false, error: "Пользователь не найден" };
-  const ok = await argon2.verify(u.passwordHash, currentPassword).catch(() => false);
-  if (!ok) return { ok: false, error: "Неверный текущий пароль" };
-  const hash = await argon2.hash(newPassword);
-  await db.update(users).set({ passwordHash: hash, mustChangePassword: false }).where(eq(users.id, userId));
-  return { ok: true };
+) {
+  return db.transaction(async tx => {
+    const [row] = await tx.select().from(users).where(eq(users.id, userId)).for("update");
+    if (!row || !await argon2.verify(row.passwordHash, currentPassword).catch(() => false)) return null;
+    const [stored] = await tx.select().from(appSettings).where(eq(appSettings.key, accessKey(userId)));
+    if ((stored?.value as AccessState | undefined)?.reset) return null;
+    const [updated] = await tx.update(users).set({ passwordHash: await argon2.hash(newPassword), mustChangePassword: false })
+      .where(eq(users.id, userId)).returning();
+    const version = randomUUID();
+    await setAccess(tx, userId, { version }, row.name);
+    return { user: toUser(updated!), version };
+  });
 }
 
 export async function hashPassword(password: string): Promise<string> {

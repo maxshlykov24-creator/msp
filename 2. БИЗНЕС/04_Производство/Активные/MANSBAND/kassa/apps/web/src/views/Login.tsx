@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Button, Field } from "../components/ui";
 import { useAuth } from "../auth/AuthContext";
-import { warmupApi } from "../api/client";
+import { isPhone, warmupApi } from "../api/client";
 import { ThemeToggle } from "../lib/theme";
 import { BrandLogo } from "../components/BrandLogo";
 
@@ -32,7 +32,7 @@ export function Login() {
       <div className="fixed top-4 right-4 z-10">
         <ThemeToggle />
       </div>
-      <form onSubmit={submit} className="card p-8 w-full max-w-sm">
+      <form autoComplete={isPhone() ? "on" : "off"} onSubmit={submit} className="card p-8 w-full max-w-sm">
         <div className="text-center mb-6 flex flex-col items-center">
           <BrandLogo className="h-12" />
           <div className="field-label mt-2">Касса · вход</div>
@@ -44,7 +44,7 @@ export function Login() {
               value={loginValue}
               onChange={(e) => setLoginValue(e.target.value)}
               autoFocus
-              autoComplete="username"
+              autoComplete={isPhone() ? "username" : "off"}
               autoCapitalize="none"
               autoCorrect="off"
               spellCheck={false}
@@ -56,7 +56,7 @@ export function Login() {
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              autoComplete="current-password"
+              autoComplete={isPhone() ? "current-password" : "off"}
             />
           </Field>
           {error && <div className="text-[13px] text-red-400">{error}</div>}

@@ -1,6 +1,7 @@
 import fp from "fastify-plugin";
 import fastifyJwt from "@fastify/jwt";
 import type { FastifyReply, FastifyRequest } from "fastify";
+import { sessionAccount } from "../services/auth.js";
 import { getEnv } from "../env.js";
 
 // JWT-плагин: декораторы authenticate (любой вошедший) и requireAdmin.
@@ -37,8 +38,34 @@ export function completedDealEditError(stage: string, role: string, reason?: str
   return null;
 }
 
+export interface SessionClaims {
+  sub: string;
+  role: string;
+  name: string;
+  mustChangePassword?: boolean;
+  version?: string;
+  device?: "phone" | "desk";
+  iat?: number;
+  exp?: number;
+}
+
+export const phoneAgent = (ua = "") => /iPhone|iPod|Android.+Mobile|Windows Phone/i.test(ua);
+
+export function nextMoscowMidnight(seconds: number) {
+  const offset = 3 * 3600;
+  return (Math.floor((seconds + offset) / 86400) + 1) * 86400 - offset;
+}
+
+export function sessionEnd(claims: SessionClaims, ua?: string) {
+  if (!claims.exp || !claims.iat) return 0;
+  if (phoneAgent(ua) && claims.device !== "desk") return claims.exp;
+  if (claims.device === "phone") return 0;
+  return Math.min(claims.exp, nextMoscowMidnight(claims.iat));
+}
+
 declare module "fastify" {
   interface FastifyInstance {
+    validSession: (claims: SessionClaims, ua?: string) => Promise<boolean>;
     authenticate: (req: FastifyRequest, reply: FastifyReply) => Promise<void>;
     requireAdmin: (req: FastifyRequest, reply: FastifyReply) => Promise<void>;
     requireRoles: (roles: string[]) => (req: FastifyRequest, reply: FastifyReply) => Promise<void>;
@@ -49,21 +76,41 @@ declare module "fastify" {
 
 declare module "@fastify/jwt" {
   interface FastifyJWT {
-    payload: { sub: string; role: string; name: string; mustChangePassword?: boolean };
-    user: { sub: string; role: string; name: string; mustChangePassword?: boolean };
+    payload: SessionClaims;
+    user: SessionClaims;
   }
 }
 
-export default fp(async (app) => {
+async function accountAllowsSession(claims: SessionClaims) {
+  const account = await sessionAccount(claims.sub);
+  return !!account && !account.pending && account.version === claims.version && account.role === claims.role;
+}
+
+export default fp<{ accountAllowsSession?: typeof accountAllowsSession }>(async (app, options) => {
   const env = getEnv();
   await app.register(fastifyJwt, {
     secret: env.JWT_SECRET,
     sign: { expiresIn: env.JWT_EXPIRES_IN },
   });
 
-  app.decorate("authenticate", async (req: FastifyRequest, reply: FastifyReply) => {
+  const accountAllowed = options.accountAllowsSession ?? accountAllowsSession;
+  app.decorate("validSession", async (claims: SessionClaims, ua?: string) => {
+    if (sessionEnd(claims, ua) * 1000 <= Date.now()) return false;
+    return accountAllowed(claims);
+  });
+  async function verify(req: FastifyRequest, reply: FastifyReply) {
+    const ended = { code: "SESSION_ENDED", message: "Войдите в кассу заново" };
+    try { await req.jwtVerify(); }
+    catch { reply.code(401).send(ended); return false; }
     try {
-      await req.jwtVerify();
+      if (await app.validSession(req.user, req.headers["user-agent"])) return true;
+      reply.code(401).send(ended);
+    } catch { reply.code(503).send({ message: "Кассе не удалось проверить сессию. Попробуйте ещё раз." }); }
+    return false;
+  }
+
+  app.decorate("authenticate", async (req: FastifyRequest, reply: FastifyReply) => {
+    if (!await verify(req, reply)) return;
       if (req.user.role === "logist") {
         const method = req.method === "HEAD" ? "GET" : req.method;
         const route = req.routeOptions.url?.replace(/^\/api(?=\/)/, "");
@@ -71,43 +118,16 @@ export default fp(async (app) => {
           return reply.code(403).send({ message: "Действие недоступно для логиста" });
         }
       }
-    } catch {
-      reply.code(401).send({ message: "Не авторизован" });
-    }
   });
 
-  app.decorate("requireAdmin", async (req: FastifyRequest, reply: FastifyReply) => {
-    try {
-      await req.jwtVerify();
-      if (req.user.role !== "admin") {
-        reply.code(403).send({ message: "Доступ только для администратора" });
-      }
-    } catch {
-      reply.code(401).send({ message: "Не авторизован" });
-    }
-  });
-
-  app.decorate("requireRoles", (roles: string[]) => {
+  function roleGuard(roles: string[], message: string) {
     return async (req: FastifyRequest, reply: FastifyReply) => {
-      try {
-        await req.jwtVerify();
-        if (!roles.includes(req.user.role)) {
-          reply.code(403).send({ message: `Недостаточно прав. Разрешённые роли: ${roles.join(", ")}` });
-        }
-      } catch {
-        reply.code(401).send({ message: "Не авторизован" });
-      }
+      if (!await verify(req, reply)) return;
+      if (!roles.includes(req.user.role)) reply.code(403).send({ message });
     };
-  });
-
-  app.decorate("requireFinanceQueues", async (req: FastifyRequest, reply: FastifyReply) => {
-    try {
-      await req.jwtVerify();
-      if (!canAccessFinanceQueues(req.user.role)) {
-        reply.code(403).send({ message: "Недостаточно прав для очереди Эдвина" });
-      }
-    } catch {
-      reply.code(401).send({ message: "Не авторизован" });
-    }
-  });
+  }
+  app.decorate("requireAdmin", roleGuard(["admin"], "Доступ только для администратора"));
+  app.decorate("requireRoles", (roles: string[]) =>
+    roleGuard(roles, `Недостаточно прав. Разрешённые роли: ${roles.join(", ")}`));
+  app.decorate("requireFinanceQueues", roleGuard(FINANCE_QUEUE_ROLES, "Недостаточно прав для очереди Эдвина"));
 });

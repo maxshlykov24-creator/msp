@@ -1,10 +1,13 @@
 import { useState } from "react";
 import { Button, Field } from "../components/ui";
 import { useAuth } from "../auth/AuthContext";
+import { isPhone } from "../api/client";
 import { ThemeToggle } from "../lib/theme";
 
-export function ChangePassword() {
-  const { changePassword, logout } = useAuth();
+export interface PasswordInvitation { id: string; secret: string; login: string }
+
+export function ChangePassword({ invitation, onClose }: { invitation?: PasswordInvitation; onClose?: () => void }) {
+  const { changePassword, redeem, logout } = useAuth();
   const [currentPassword, setCurrent] = useState("");
   const [newPassword, setNew] = useState("");
   const [repeat, setRepeat] = useState("");
@@ -18,7 +21,10 @@ export function ChangePassword() {
     if (newPassword !== repeat) return setError("Пароли не совпадают");
     setBusy(true);
     try {
-      await changePassword(currentPassword, newPassword);
+      if (invitation) {
+        await redeem(invitation.id, invitation.secret, newPassword);
+        onClose?.();
+      } else await changePassword(currentPassword, newPassword);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Ошибка");
     } finally {
@@ -31,26 +37,26 @@ export function ChangePassword() {
       <div className="fixed top-4 right-4 z-10">
         <ThemeToggle />
       </div>
-      <form onSubmit={submit} className="card p-8 w-full max-w-sm">
+      <form autoComplete={isPhone() ? "on" : "off"} onSubmit={submit} className="card p-8 w-full max-w-sm">
         <div className="text-center mb-6">
           <div className="text-xl font-extrabold text-white">Смена пароля</div>
-          <div className="field-label mt-1">Задайте новый пароль для входа</div>
+          <div className="field-label mt-1">{invitation ? `Новый пароль для ${invitation.login}` : "Задайте новый пароль для входа"}</div>
         </div>
         <div className="space-y-4">
-          <Field label="Текущий пароль" required>
-            <input className="input" type="password" value={currentPassword} onChange={(e) => setCurrent(e.target.value)} autoFocus />
-          </Field>
+          {!invitation && <Field label="Текущий пароль" required>
+            <input className="input" type="password" autoComplete={isPhone() ? "current-password" : "off"} value={currentPassword} onChange={(e) => setCurrent(e.target.value)} autoFocus />
+          </Field>}
           <Field label="Новый пароль" required hint="Минимум 8 символов">
-            <input className="input" type="password" value={newPassword} onChange={(e) => setNew(e.target.value)} />
+            <input className="input" type="password" autoFocus={!!invitation} autoComplete={isPhone() ? "new-password" : "off"} maxLength={256} value={newPassword} onChange={(e) => setNew(e.target.value)} />
           </Field>
           <Field label="Повторите новый пароль" required>
-            <input className="input" type="password" value={repeat} onChange={(e) => setRepeat(e.target.value)} />
+            <input className="input" type="password" autoComplete={isPhone() ? "new-password" : "off"} maxLength={256} value={repeat} onChange={(e) => setRepeat(e.target.value)} />
           </Field>
           {error && <div className="text-[13px] text-red-400">{error}</div>}
           <Button type="submit" className="w-full" disabled={busy}>
-            {busy ? "Сохранение…" : "Сохранить"}
+            {busy ? "Сохранение…" : invitation ? "Сохранить и войти" : "Сохранить"}
           </Button>
-          <button type="button" onClick={logout} className="w-full text-[13px] text-mute hover:text-white">
+          <button type="button" disabled={busy} onClick={() => { logout(); onClose?.(); }} className="w-full text-[13px] text-mute hover:text-white">
             Выйти
           </button>
         </div>

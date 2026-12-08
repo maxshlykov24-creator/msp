@@ -6,7 +6,9 @@ const {default:auth}=await import(new URL('../src/plugins/auth.ts',import.meta.u
 const {default:routes}=await import(new URL('../src/routes/messageTemplates.routes.ts',import.meta.url));
 let forwarded;
 globalThis.fetch=async(url,opts)=>{forwarded={url,opts};return new Response(JSON.stringify({ok:true}),{status:200,headers:{'Content-Type':'application/json'}})};
-const app=Fastify();await app.register(auth);await app.register(routes);await app.ready();
+// These service-boundary tests sign fixture accounts without a database.
+const fixtureAccounts={accountAllowsSession:async () => true};
+const app=Fastify();await app.register(auth,fixtureAccounts);await app.register(routes);await app.ready();
 const assert=(x,label)=>{if(!x)throw new Error(label)};
 assert((await app.inject({method:'GET',url:'/message-templates'})).statusCode===401,'anonymous read');
 let checks=1;
@@ -27,7 +29,7 @@ checks+=3;console.log(JSON.stringify({checks,result:'passed'}));await app.close(
 const {completedDealEditError,safeRequestLog}=await import(new URL('../src/plugins/auth.ts',import.meta.url));
 const {registerRealtime}=await import(new URL('../src/ws/hub.ts',import.meta.url));
 const {parseAmoWebhookBody}=await import(new URL('../src/services/amoWebhook.ts',import.meta.url));
-const security=Fastify();await security.register(auth);await security.register(require('@fastify/websocket'));
+const security=Fastify();await security.register(auth,fixtureAccounts);await security.register(require('@fastify/websocket'));
 security.get('/finance',{preHandler:[security.requireFinanceQueues]},async()=>({ok:true}));
 registerRealtime(security);await security.ready();
 for(const role of ['consultant','logist','crm','seller','finance','rop','admin']) {
@@ -73,7 +75,7 @@ for(const route of ['amo','ms']) {
 await hooks.close();console.log(JSON.stringify({checks,result:'passed',scope:'including webhook failures and retries'}));
 
 const {default:dealRoutes}=await import(new URL('../src/routes/deals.routes.ts',import.meta.url));
-const closedApi=Fastify();await closedApi.register(auth);
+const closedApi=Fastify();await closedApi.register(auth,fixtureAccounts);
 await closedApi.register(dealRoutes,{resolveDeal:async()=>({id:'fixture-closed',number:9001,stage:'Успех',kind:'company',total:100,paid:100,items:[],payments:[],clientName:'Клиент',clientPhone:'',store:'На Бауманской',consultant:'Тест'})});
 const mutations=[['',{comment:'правка'}],['/stage',{stage:'Провал',reason:'тест'}],['/kind',{kind:'promise',reason:'тест'}],['/handover',{issued:true,reason:'тест'}],['/company',{invoiceNo:'TEST',reason:'тест'}]];
 for(const role of ['consultant','logist','crm','seller','finance']) {
@@ -104,7 +106,7 @@ const batchHooks=Fastify();await batchHooks.register(webhooks,{handleAmoWebhook:
 assert((await batchHooks.inject({method:'POST',url:'/webhooks/amo?secret=change-me',payload:{leads:{status:[{id:11}]}}})).statusCode===503,'real event handler failures propagate to HTTP 503');checks++;
 await batchHooks.close();console.log(JSON.stringify({checks,result:'passed',scope:'including amo binding and partial webhook failures'}));
 
-const financeApi=Fastify();await financeApi.register(auth);
+const financeApi=Fastify();await financeApi.register(auth,fixtureAccounts);
 await financeApi.register((await import('../src/routes/settings.routes.ts')).default);
 await financeApi.register((await import('../src/routes/stats.routes.ts')).default);
 assert((await financeApi.inject({method:'GET',url:'/shifts/current?store='+encodeURIComponent('На Бауманской')})).statusCode===401,'anonymous shift read');checks++;
@@ -115,7 +117,7 @@ const managerHeaders={authorization:'Bearer '+financeApi.jwt.sign({sub:'test',na
 assert((await financeApi.inject({method:'PUT',url:'/payroll/workdays',headers:managerHeaders,payload:{consultant:'A',date:'2026-99-99',store:'На Бауманской',active:true,reason:'Проверка'}})).statusCode===400,'invalid date returns 400, not server failure');checks++;
 assert((await financeApi.inject({method:'POST',url:'/shifts/close',headers:managerHeaders,payload:{store:'На Бауманской',cutoff:'2099-01-01T00:00:00Z',previousId:null,openingCash:0,countedCash:0,adjustment:0,reason:'Проверка'}})).statusCode===409,'future cash cutoff rejected');checks++;
 await financeApi.close();console.log(JSON.stringify({checks,result:'passed',scope:'including workday roles and shift boundaries'}));
-const cancelApi=Fastify();await cancelApi.register(auth);
+const cancelApi=Fastify();await cancelApi.register(auth,fixtureAccounts);
 await cancelApi.register((await import('../src/routes/deals.routes.ts')).default,{resolveDeal:async()=>null});
 for(const role of ['consultant','finance','seller','crm','rop','admin']){
  const headers={authorization:'Bearer '+cancelApi.jwt.sign({sub:'fixture',name:'Проверка',role})};
