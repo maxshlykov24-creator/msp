@@ -251,9 +251,10 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
     const fulfillNow = (requested.stage === "Успех" || (requested.kind === "company" && requested.stage === "Товар выдан" && requested.issued === true))
       && (requested.total <= 0 || requested.paid >= requested.total) && FULFILLABLE.has(requested.kind)
       && (requested.kind !== "company" || requested.issued === true);
-    const reserved = await deals.reserveServerDeal({ ...requested, createdAt }, idempotencyKey, background ? {
-      saveJob: {actorId:req.user.sub, who:req.user.name, role:req.user.role, photos:photos ?? [], fulfill:fulfillNow}
-    } : undefined);
+    const reserved = await deals.reserveServerDeal({ ...requested, createdAt }, idempotencyKey, {
+      checkoutUserId: req.user.sub,
+      saveJob: background ? {actorId:req.user.sub, who:req.user.name, role:req.user.role, photos:photos ?? [], fulfill:fulfillNow} : undefined
+    });
     if (background && reserved.duplicate) {
       const owned=await savedByKey(idempotencyKey,req.user.sub);
       if(!owned) return reply.code(409).send({message:"Ключ сохранения уже занят"});

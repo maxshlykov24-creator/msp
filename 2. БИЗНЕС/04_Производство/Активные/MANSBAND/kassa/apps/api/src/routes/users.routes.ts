@@ -1,3 +1,4 @@
+import { assignDayStore, dayStoreInput, getDayStore, listDayStores } from "../services/dayStore.js";
 import { z } from "zod";
 import { disconnectAccount } from "../ws/hub.js";
 import type { FastifyInstance } from "fastify";
@@ -6,6 +7,26 @@ import * as auth from "../services/auth.js";
 import { appendAudit } from "../services/audit.js";
 
 export default async function usersRoutes(app: FastifyInstance) {
+  app.get("/users/me/day-store", { preHandler: [app.authenticate] }, async (req, reply) => {
+    return reply.header("Cache-Control", "no-store").send(await getDayStore(req.user.sub));
+  });
+
+  app.put("/users/me/day-store", { preHandler: [app.authenticate] }, async (req, reply) => {
+    const parsed = dayStoreInput.safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send({ message: "Проверьте дату и магазин" });
+    return assignDayStore(req.user.sub, parsed.data, req.user);
+  });
+
+  app.get("/users/day-stores", { preHandler: [app.requireAdmin] }, async (_req, reply) =>
+    reply.header("Cache-Control", "no-store").send(await listDayStores()));
+
+  app.put("/users/:id/day-store", { preHandler: [app.requireAdmin] }, async (req, reply) => {
+    const id = z.string().uuid().safeParse((req.params as { id: string }).id);
+    const parsed = dayStoreInput.safeParse(req.body);
+    if (!id.success || !parsed.success) return reply.code(400).send({ message: "Проверьте сотрудника, дату и магазин" });
+    return assignDayStore(id.data, parsed.data, req.user);
+  });
+
   app.get("/users/directory", { preHandler: [app.authenticate] }, async () => auth.listStaffDirectory());
 
   app.get("/users", { preHandler: [app.requireRoles(["rop", "admin"])] }, async () => auth.listUsers());

@@ -1,3 +1,4 @@
+import { DayStoreSettings } from "../components/DayStore";
 import { DatePicker } from "../components/DatePicker";
 import { useCallback, useEffect, useState } from "react";
 import { SlidersHorizontal, Plus, Trash2, Check } from "lucide-react";
@@ -593,7 +594,7 @@ function PasswordSettings() {
 export function SettingsScreen() {
   const { user } = useAuth();
   const allowed = user?.role === "rop" || user?.role === "admin";
-  const [tab,setTab] = useState<"payroll" | "crm" | "passwords">("payroll");
+  const [tab,setTab] = useState<"payroll" | "crm" | "passwords" | "stores">("payroll");
 
   const [saryMinCheck, setSaryMinCheck] = useState("");
   // Группы вводятся построчно: так проще править список веток МойСклад.
@@ -700,11 +701,11 @@ export function SettingsScreen() {
         <h1 className="text-2xl font-extrabold text-white">Настройки</h1>
       </div>
       <div className="flex flex-wrap gap-2 my-4" aria-label="Раздел настроек">
-        {([["payroll","Мотивация"],["crm","Связь с amoCRM"],["passwords","Пароли"]] as const).filter(([key]) => key !== "passwords" || user?.role === "admin").map(([key,label]) =>
+        {([["payroll","Мотивация"],["crm","Связь с amoCRM"],["passwords","Пароли"],["stores","Магазины"]] as const).filter(([key]) => (key !== "passwords" && key !== "stores") || user?.role === "admin").map(([key,label]) =>
           <button key={key} type="button" aria-pressed={tab === key} onClick={() => setTab(key)}
             className={`rounded-lg px-3 py-2 text-sm ${tab === key ? "bg-gold text-ink-950" : "bg-ink-800 text-mute"}`}>{label}</button>)}
       </div>
-      {tab === "passwords" && user?.role === "admin" ? <PasswordSettings /> : tab === "crm" ? <CrmUserSettings editable={user?.role === "admin"}/> : <>
+      {tab === "stores" && user?.role === "admin" ? <DayStoreSettings /> : tab === "passwords" && user?.role === "admin" ? <PasswordSettings /> : tab === "crm" ? <CrmUserSettings editable={user?.role === "admin"}/> : <>
       <Hint>
         Порог чека для САР и правила расчёта зарплаты. Условия единые для всех консультантов.
         Доступ — РОП и администратор.

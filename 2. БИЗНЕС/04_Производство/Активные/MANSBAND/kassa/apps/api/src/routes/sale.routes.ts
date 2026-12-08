@@ -77,7 +77,7 @@ export default async function saleRoutes(app: FastifyInstance) {
     const returnError = await validateReturnItems(deal);
     if (returnError) return reply.code(400).send({ message: returnError });
     const { number: _number, createdAt, ...requested } = deal;
-    const reserved = await deals.reserveServerDeal({ ...requested, createdAt }, input.idempotencyKey);
+    const reserved = await deals.reserveServerDeal({ ...requested, createdAt }, input.idempotencyKey, { checkoutUserId: req.user.sub });
     if (reserved.duplicate) return sale.synchronizeFinancialDeal(reserved.deal, req.user.name, input.photos);
     try {
       const saved = await sale.processSale(reserved.deal, {

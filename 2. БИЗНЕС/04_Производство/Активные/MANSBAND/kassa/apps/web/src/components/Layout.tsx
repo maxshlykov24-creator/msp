@@ -12,7 +12,6 @@ import {
   Send,
   Wallet,
   BarChart3,
-  Store as StoreIcon,
   ChevronDown,
   LogOut,
   History,
@@ -22,9 +21,8 @@ import {
 import { useStore } from "../store";
 import { useAuth } from "../auth/AuthContext";
 import { canSeeFinanceQueues } from "../auth/roles";
-import { STORES } from "../data/mock";
+import { DayStoreBadge } from "./DayStore";
 import { OfflineBanner } from "./OfflineBanner";
-import { Select, opts } from "./Select";
 import { HintsToggle } from "../lib/hints";
 import { ThemeToggle } from "../lib/theme";
 import { BrandLogo } from "./BrandLogo";
@@ -97,7 +95,7 @@ export function Layout({
   onHome: () => void;
   children: ReactNode;
 }) {
-  const { activeStore, setActiveStore, setActiveConsultant, queue } = useStore();
+  const { setActiveConsultant, queue } = useStore();
   const { user, logout } = useAuth();
   const pendingQueue = queue.filter((q) => q.status === "pending").length;
   // Очередь Миши — документы и ателье; консультанту она не нужна.
@@ -302,13 +300,7 @@ export function Layout({
               </div>
             </div>
             <div className="mt-2 flex items-center gap-2 min-w-0">
-              <Selector
-                compact
-                icon={<StoreIcon size={14} />}
-                value={activeStore}
-                options={STORES.filter((s) => s !== "Онлайн-магазин")}
-                onChange={(v) => setActiveStore(v as typeof activeStore)}
-              />
+              <DayStoreBadge />
               <UserMenu
                 compact
                 displayName={displayName}
@@ -327,12 +319,7 @@ export function Layout({
             <div className="flex-1" />
             <ThemeToggle />
             <HintsToggle />
-            <Selector
-              icon={<StoreIcon size={15} />}
-              value={activeStore}
-              options={STORES.filter((s) => s !== "Онлайн-магазин")}
-              onChange={(v) => setActiveStore(v as typeof activeStore)}
-            />
+            <DayStoreBadge />
             <UserMenu
               displayName={displayName}
               onLogout={logout}
@@ -400,33 +387,6 @@ function RailButton({ active, icon, label, onClick, badge, create, open }: RailI
       {open && <span className="rail-label">{label}</span>}
       {count !== null && <span className="rail-badge">{count}</span>}
     </button>
-  );
-}
-
-function Selector({
-  icon,
-  value,
-  options,
-  onChange,
-  compact = false,
-}: {
-  icon: ReactNode;
-  value: string;
-  options: string[];
-  onChange: (v: string) => void;
-  compact?: boolean;
-}) {
-  return (
-    <Select
-      value={value}
-      onChange={onChange}
-      options={opts(...options)}
-      leading={icon}
-      size="sm"
-      triggerClassName={compact ? "text-[12px]" : "text-[13px]"}
-      fitLabel={!compact}
-      className={compact ? "flex-1 min-w-0" : "w-max shrink-0"}
-    />
   );
 }
 

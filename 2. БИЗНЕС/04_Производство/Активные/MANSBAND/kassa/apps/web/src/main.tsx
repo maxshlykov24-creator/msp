@@ -1,6 +1,7 @@
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import "./index.css";
+import { DayStoreGate } from "./components/DayStore";
 import App from "./App.tsx";
 import { AuthProvider, useAuth } from "./auth/AuthContext";
 import { HintsProvider } from "./lib/hints";
@@ -37,7 +38,7 @@ function Gate() {
   if (invitation) return <ChangePassword key={invitation.secret} invitation={invitation} onClose={() => setInvitation(undefined)} />;
   if (!user) return <Login />;
   if (user.mustChangePassword) return <ChangePassword />;
-  return <App />;
+  return <DayStoreGate key={user.id}><App /></DayStoreGate>;
 }
 
 /** Старый SW кэшировал index.html → Safari получал битые JS. Снимаем до монтирования React. */

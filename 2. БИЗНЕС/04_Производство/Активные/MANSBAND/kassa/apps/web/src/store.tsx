@@ -1,3 +1,4 @@
+import { useDayStore } from "./components/DayStore";
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import { mansbandPayoutAmount } from "@kassa/shared";
 import type { Certificate, Deal, QueueItem, SaryPayout, Store } from "./data/types";
@@ -15,7 +16,6 @@ interface StoreState {
   sary: SaryPayout[];
   activeStore: Store;
   activeConsultant: string;
-  setActiveStore: (s: Store) => void;
   setActiveConsultant: (c: string) => void;
   addDeal: (d: Deal, photos?: PhotoUploadItem[], opts?: { strict?: boolean }) => Promise<Deal>;
   updateDealStage: (id: string, stage: string, reason?: string) => void;
@@ -93,7 +93,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [certificates, setCertificates] = useState<Certificate[]>(USE_MOCK ? CERTIFICATES : []);
   const [queue, setQueue] = useState<QueueItem[]>(USE_MOCK ? QUEUE : []);
   const [sary, setSary] = useState<SaryPayout[]>(USE_MOCK ? SARY : []);
-  const [activeStore, setActiveStore] = useState<Store>("На Бауманской");
+  const { store: activeStore } = useDayStore();
   const [activeConsultant, setActiveConsultant] = useState<string>("Матвей");
 
   // Загрузка реальных данных + подписка на WebSocket (только не в мок-режиме).
@@ -244,7 +244,6 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       sary,
       activeStore,
       activeConsultant,
-      setActiveStore,
       setActiveConsultant,
       addDeal: async (d, photos) => {
         setDeals((prev) => [d, ...prev]); // оптимистично

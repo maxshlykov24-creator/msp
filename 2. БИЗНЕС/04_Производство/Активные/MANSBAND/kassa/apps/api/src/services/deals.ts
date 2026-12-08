@@ -1,3 +1,4 @@
+import { checkCheckoutStore } from "./dayStore.js";
 import { desc, eq, sql } from "drizzle-orm";
 import { db, sql as pg } from "../db/index.js";
 import { deals as dealsTable, amoMeta } from "../db/schema.js";
@@ -343,7 +344,7 @@ export async function persist(deal: Deal, acceptCertificatePayments = false): Pr
 export async function reserveServerDeal(
   requested: Omit<Deal, "number" | "createdAt"> & { createdAt?: string },
   idempotencyKey: string,
-  options?: { rejectNumber?: number; saveJob?: { actorId: string; who: string; role: string; photos: unknown[]; fulfill: boolean } }
+  options?: { checkoutUserId?: string; rejectNumber?: number; saveJob?: { actorId: string; who: string; role: string; photos: unknown[]; fulfill: boolean } }
 ): Promise<{ deal: Deal; duplicate: boolean }> {
   return db.transaction(async (tx) => {
     await tx.execute(sql`select pg_advisory_xact_lock(77194201)`);
@@ -353,6 +354,8 @@ export async function reserveServerDeal(
       .where(eq(dealsTable.idempotencyKey, idempotencyKey))
       .limit(1);
     if (existing[0]) return { deal: existing[0].data as Deal, duplicate: true };
+
+    if (options?.checkoutUserId) await checkCheckoutStore(tx, options.checkoutUserId, requested);
 
     const removed = await tx.execute(sql`select 1 from removed_test_deals where operation_key = ${idempotencyKey}
       or amo_id = ${requested.amoLeadId ?? null} union all select 1 from removed_test_crm where amo_id=${requested.amoLeadId ?? null} limit 1`);

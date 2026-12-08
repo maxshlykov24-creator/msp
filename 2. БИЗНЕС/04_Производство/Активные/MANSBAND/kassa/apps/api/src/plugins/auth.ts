@@ -9,7 +9,7 @@ import { getEnv } from "../env.js";
 const FINANCE_QUEUE_ROLES = ["finance", "rop", "admin"];
 const LOGIST_ROUTES: Partial<Record<string, ReadonlySet<string>>> = {
   GET: new Set([
-    "/auth/me", "/deals", "/deals/amo", "/deals/search", "/deals/:ref",
+    "/users/me/day-store", "/auth/me", "/deals", "/deals/amo", "/deals/search", "/deals/:ref",
     "/deals/:ref/item-state", "/users/directory", "/tasks", "/tasks/:id", "/stats/summary",
     "/catalog/references", "/catalog/barcode", "/push/key", "/catalog/search", "/catalog/browse", "/catalog/:productId/stock",
     "/catalog/label-templates", "/suits/completeness", "/suits/half-sets",
@@ -19,6 +19,7 @@ const LOGIST_ROUTES: Partial<Record<string, ReadonlySet<string>>> = {
     "/auth/change-password", "/push/subscribe", "/push/unsubscribe", "/tasks/:id/scan", "/tasks", "/tasks/movement", "/catalog/:productId/label",
     "/suits/cart-check", "/suits/price-group",
   ]),
+  PUT: new Set(["/users/me/day-store"]),
   PATCH: new Set(["/tasks/:id/complete", "/tasks/:id/reopen"]),
 };
 
