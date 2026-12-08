@@ -118,6 +118,15 @@ export const STAGES_BY_KIND: Record<DealKind, string[]> = {
 
 // ── Каталог товаров (категории — реальные из МойСклад) ──────────────
 
+const accessoryPrices: [string, number][] = [
+  ["Галстук", 1500], ["Бабочка", 1500], ["Платок", 700], ["Ремень", 3500],
+  ["Запонки", 1800], ["Зажимы", 1200], ["Комплект запонки и зажимы", 2500],
+];
+
+export const MOCK_SALE_ACCESSORIES = accessoryPrices.map(([label, price], index) => ({
+  label, product: { id: `demo-accessory-${index}`, name: label, category: "Аксессуары", price },
+}));
+
 export const PRODUCTS: Product[] = [
   { id: "p1", name: "Костюм-тройка тёмно-синий", sku: "MB-3-001", category: "Костюмы / Тройки", price: 34900, store: "На Бауманской", stock: 4 },
   { id: "p2", name: "Костюм-двойка графит", sku: "MB-2-014", category: "Костюмы / Двойки", price: 28900, store: "На Бауманской", stock: 6 },

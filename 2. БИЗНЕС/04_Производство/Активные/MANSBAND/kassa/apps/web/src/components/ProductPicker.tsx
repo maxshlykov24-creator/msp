@@ -16,6 +16,7 @@ import {
   Gift,
 } from "lucide-react";
 import type { CartItem, Product } from "../data/types";
+import { SaleAccessories } from "./SaleAccessories";
 import { CatalogPhoto } from "./CatalogPhoto";
 import { PRODUCTS } from "../data/mock";
 import { STORE_TO_WAREHOUSE, SUIT_PART_LABEL } from "@kassa/shared";
@@ -906,6 +907,10 @@ export function ProductPicker({
           </div>
         )}
       </div>}
+
+      {dealKind === "sale" && !readOnly && !allowedMap && (
+        <SaleAccessories items={items} onChange={onChange} />
+      )}
 
       {items.length > 0 && (
         <>

@@ -108,6 +108,11 @@ export interface Product {
   warehouses?: WarehouseStockLine[];
 }
 
+export interface SaleAccessory {
+  label: string;
+  product: Pick<Product, "id" | "name" | "price" | "category" | "barcode"> | null;
+}
+
 /**
  * Статус позиции в заявке (вместо этапов «Ждет товар» / «Товар в магазине» на сделке).
  * Забронирован = есть в магазине, ещё не отложен физически.

@@ -5,6 +5,7 @@ import {
   getProductStockByWarehouses,
   listCatalogReferences,
   resolveAssortment,
+  saleAccessories,
   searchCatalog,
 } from "../services/catalog.js";
 import * as ms from "../clients/ms.js";
@@ -28,6 +29,8 @@ export default async function catalogRoutes(app: FastifyInstance) {
   app.get("/catalog/references", { preHandler: [app.authenticate] }, async () => {
     return listCatalogReferences();
   });
+
+  app.get("/catalog/accessories", { preHandler: [app.authenticate] }, () => saleAccessories());
 
   app.get("/catalog/pocket-square", {preHandler:[app.authenticate]}, async req => {
     const {pocketSquare} = await import("../services/catalog.js");

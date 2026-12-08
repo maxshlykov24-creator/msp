@@ -21,7 +21,7 @@ import {
 import type { HallSectionId } from "@kassa/shared";
 import * as ms from "../clients/ms.js";
 import { extractIdFromHref } from "./bootstrap.js";
-import type { CatalogBrowseQuery, Product, SuitPart } from "@kassa/shared";
+import type { CatalogBrowseQuery, Product, SaleAccessory, SuitPart } from "@kassa/shared";
 import { catalogSuitModels, type CatalogSuitModel } from "./suitSets.js";
 
 /** Группа для UI: pathName МС или префикс имени до « (» (у вариантов pathName часто пустой). */
@@ -162,6 +162,25 @@ async function attachStock(rows: ProductRow[], storeName?: string): Promise<Prod
       warehouses,
     };
   });
+}
+
+/** Порядок и карточки быстрого выбора задаются в настройках кассы. Цены берём из каталога. */
+export async function saleAccessories(): Promise<SaleAccessory[]> {
+  const rows = await pg<{ label: string; id: string | null; name: string | null; price: number | null; category: string | null; barcode: string | null }[]>`
+    select a.value->>'label' as label, p.ms_id as id, p.name, p.price, p.category, p.barcode
+    from app_settings s
+    cross join lateral jsonb_array_elements(s.value) with ordinality a(value, position)
+    left join products p on p.ms_id = a.value->>'productId'
+    where s.key = 'sale_accessories'
+    order by a.position
+  `;
+  if (!rows.length) throw Object.assign(new Error("Список аксессуаров пока не настроен"), { statusCode: 503 });
+  return rows.map(({ label, id, name, price, category, barcode }) => ({
+    label,
+    product: id && name && price != null && price > 0
+      ? { id, name, price: price / 100, category: displayCategory(category, name), barcode: barcode ?? undefined }
+      : null,
+  }));
 }
 
 export async function pocketSquare(store?: string) {
