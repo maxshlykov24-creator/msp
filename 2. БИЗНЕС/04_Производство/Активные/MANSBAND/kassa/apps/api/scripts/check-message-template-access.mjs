@@ -26,9 +26,17 @@ assert(forwarded.opts.headers['X-Reminder-Key']===process.env.MESSAGE_TEMPLATES_
 checks+=3;console.log(JSON.stringify({checks,result:'passed'}));await app.close();
 
 // Регрессии аудита кассы: финансовые роли, завершённые заявки, секреты в логах и WS.
-const {completedDealEditError,safeRequestLog}=await import(new URL('../src/plugins/auth.ts',import.meta.url));
+const {completedDealEditError,safeRequestLog,nextMoscowMidnight,sessionEnd}=await import(new URL('../src/plugins/auth.ts',import.meta.url));
 const {registerRealtime}=await import(new URL('../src/ws/hub.ts',import.meta.url));
 const {parseAmoWebhookBody}=await import(new URL('../src/services/amoWebhook.ts',import.meta.url));
+const midnight = Date.parse("2026-12-08T21:00:00Z") / 1000;
+const legacySession = { iat: midnight - 1, exp: midnight + 3600 };
+assert(nextMoscowMidnight(midnight - 1) === midnight, "desktop night boundary");
+assert(nextMoscowMidnight(midnight) === midnight + 86400, "new day starts at midnight");
+assert(sessionEnd(legacySession, "Windows") === midnight, "existing desktop session stops at midnight");
+assert(sessionEnd(legacySession, "iPhone") === legacySession.exp, "existing phone keeps its session");
+assert(sessionEnd({ ...legacySession, device: "phone" }, "Windows") === 0, "phone token is rejected on desktop");
+checks += 5;
 const security=Fastify();await security.register(auth,fixtureAccounts);await security.register(require('@fastify/websocket'));
 security.get('/finance',{preHandler:[security.requireFinanceQueues]},async()=>({ok:true}));
 registerRealtime(security);await security.ready();

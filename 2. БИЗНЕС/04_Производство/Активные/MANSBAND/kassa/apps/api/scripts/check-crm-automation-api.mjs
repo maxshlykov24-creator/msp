@@ -27,7 +27,7 @@ const { default: routes } = await import('../src/routes/crmAutomation.routes.ts'
 const { sql } = await import('../src/db/index.ts');
 const app = Fastify();
 try {
-  await app.register((await import('../src/plugins/auth.ts')).default);
+  await app.register((await import('../src/plugins/auth.ts')).default, { accountAllowsSession: async () => true });
   await app.register((await import('../src/routes/settings.routes.ts')).default);
   await app.register(routes);
   for (const headers of [{}, {'x-automation-key':'wrong'}, {'x-automation-key':'x'.repeat(38)}]) {

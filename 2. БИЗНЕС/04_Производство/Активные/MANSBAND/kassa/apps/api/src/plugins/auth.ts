@@ -111,13 +111,13 @@ export default fp<{ accountAllowsSession?: typeof accountAllowsSession }>(async 
 
   app.decorate("authenticate", async (req: FastifyRequest, reply: FastifyReply) => {
     if (!await verify(req, reply)) return;
-      if (req.user.role === "logist") {
-        const method = req.method === "HEAD" ? "GET" : req.method;
-        const route = req.routeOptions.url?.replace(/^\/api(?=\/)/, "");
-        if (!route || !LOGIST_ROUTES[method]?.has(route)) {
-          return reply.code(403).send({ message: "Действие недоступно для логиста" });
-        }
+    if (req.user.role === "logist") {
+      const method = req.method === "HEAD" ? "GET" : req.method;
+      const route = req.routeOptions.url?.replace(/^\/api(?=\/)/, "");
+      if (!route || !LOGIST_ROUTES[method]?.has(route)) {
+        return reply.code(403).send({ message: "Действие недоступно для логиста" });
       }
+    }
   });
 
   function roleGuard(roles: string[], message: string) {

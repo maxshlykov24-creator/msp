@@ -232,7 +232,7 @@ const {default: certificateRoutes} = await import('../dist/routes/certificates.r
 const {default: dealRoutes} = await import('../dist/routes/deals.routes.js');
 const app = Fastify();
 try {
-  await app.register(authRoutes);
+  await app.register(authRoutes, { accountAllowsSession: async () => true });
   await app.register(certificateRoutes);
   await app.register(dealRoutes);
   await app.ready();
