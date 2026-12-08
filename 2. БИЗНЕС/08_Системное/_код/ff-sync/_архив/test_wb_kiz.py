@@ -75,6 +75,16 @@ class Warehouse(unittest.TestCase):
         self.state[ext] = (self.after, codes[0])
         return Mock(status_code=204)
 
+    def test_optional_order_explains_catalog_marking(self):
+        self.state["101"] = ("optional", None)
+        row = kiz._row(1)
+        self.assertEqual(kiz.wb_dispatch_gap([row]), "")
+        with db.connect() as conn:
+            conn.execute("UPDATE catalog_cache SET need_kiz=1 WHERE ext_article='326'")
+        self.assertIn("В карточке WB включена маркировка", kiz.wb_dispatch_gap([row]))
+        self.state["101"] = ("optional", self.a)
+        self.assertEqual(kiz.wb_dispatch_gap([row]), "")
+
     def test_string_response_and_read_only_refresh(self):
         self.assertEqual(kiz.submit(1,[self.a])["sent"],1)
         self.assertFalse(kiz.plan(1)["can_submit"])
