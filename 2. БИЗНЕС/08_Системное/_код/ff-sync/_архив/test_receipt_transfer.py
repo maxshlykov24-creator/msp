@@ -118,4 +118,51 @@ class ClosedCorrections(unittest.TestCase):
   self.assertTrue(self.check(retired=True));self.assertFalse(self.check())
  def test_receipt_cannot_be_retired(self):
   self.rule['mode']='retire_uninvoiced_assembly';self.after=[];self.assertFalse(self.check(retired=True))
+class ReceiptPositionTransfer(unittest.TestCase):
+ def setUp(self):
+  self.early=doc('opening','wb','2026-11-20',3)
+  self.prior=doc('source','wb','2026-11-23',5)
+  self.current=doc('source','wb','2026-11-23',3)
+  self.later=doc('second','wb','2026-12-01',4)
+  self.amended=doc('second','wb','2026-12-01',3)
+  self.earlier_target=doc('target','oz','2026-11-29',2)
+  self.target=copy.deepcopy(self.earlier_target)
+  self.target['positions'] += [dict(id='extra',product='p',qty=2),dict(id='later',product='p',qty=1)]
+  rule=dict(source_before=self.prior,source_after=self.current,destination=self.target,
+            destination_before=self.earlier_target,other_sources=[dict(before=self.later,after=self.amended)],
+            position_sources={'extra':dict(document='source',position='sourcep'),
+                              'later':dict(document='second',position='secondp',earlier_receipt='opening')})
+  self.snapshot=dict(products={'p':dict(article='p',name='p',liters=1,pick_rate=10)},stock={'p':14},
+                     documents=[self.early,self.current,self.amended,self.target],receipt_transfers=[rule])
+ def test_only_added_rows_transfer_and_days_conserved(self):
+  plan=a.build_plan(self.snapshot,[])
+  baseline=dict(self.snapshot,receipt_transfers=[],documents=[self.early,self.prior,self.later,self.earlier_target])
+  original=a.build_plan(baseline,[])
+  self.assertEqual(plan['qty'],original['qty'])
+  self.assertEqual(plan['lots']['ms:supply:target:targetp']['source_document'],'Приёмка №target')
+  self.assertEqual(plan['closing_transfers'],{'ms:supply:target:extra','ms:supply:target:later'})
+  self.assertFalse(any(m['kind']=='pick' for m in plan['moves'].values()))
+  def daily(p):
+   daily_qty={}
+   for key,lot in p['lots'].items():
+    moves={}
+    for m in p['moves'].values():
+     if m['lot_key']==key:
+      day=m['created_at'][:10]
+      moves[day]=moves.get(day,0)+m['qty']
+    storage=account.storage_of(dict(lot,id=0),{},date_from=date(2026,11,23),date_to=date(2026,12,6),ship_days=moves)
+    for row in storage['by_day']:
+     daily_qty[row['day']]=daily_qty.get(row['day'],0)+row['qty']
+   return daily_qty
+  self.assertEqual(daily(original),daily(plan))
+ def test_future_funding_rejected(self):
+  self.snapshot['receipt_transfers'][0]['position_sources']['later']['earlier_receipt']='second'
+  with self.assertRaises(ValueError):a.build_plan(self.snapshot,[])
+ def test_unmatched_increment_rejected(self):
+  self.target['positions'][1]['qty']=3
+  with self.assertRaises(ValueError):a.build_plan(self.snapshot,[])
+ def test_unchanged_target_line_protected(self):
+  self.target['positions'][0]['qty']=9
+  with self.assertRaises(ValueError):a.build_plan(self.snapshot,[])
+
 unittest.main()

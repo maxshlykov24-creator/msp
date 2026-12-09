@@ -314,8 +314,72 @@ def transfer_documents(snapshot):
         for p in d['positions']:
             result[p['product']] += number(p['qty'], 'transfer quantity')
         return result
+    def unchanged_header(a, b):
+        return all(a[k] == b[k] for k in ('id', 'kind', 'moment', 'store', 'party', 'posted'))
+    def require_current(doc):
+        if (doc['id'] in used or doc['id'] not in by_id or doc['kind'] != 'supply'
+                or not doc['posted'] or contract(by_id[doc['id']]) != contract(doc)):
+            raise ValueError('Изменены документы согласованного переноса остатка: ' + doc['name'])
+        used.add(doc['id'])
     for rule in snapshot.get('receipt_transfers', []):
         old, current, target = (rule[k] for k in ('source_before', 'source_after', 'destination'))
+        if 'destination_before' in rule:
+            before = rule['destination_before']
+            require_current(target)
+            if not unchanged_header(before, target):
+                raise ValueError('Изменены реквизиты приёмки назначения переноса')
+            original = {p['id']: p for p in before['positions']}
+            actual = {p['id']: p for p in target['positions']}
+            if (len(original) != len(before['positions']) or len(actual) != len(target['positions'])
+                    or any(actual.get(k) != v for k, v in original.items())):
+                raise ValueError('Изменены ранее учтённые строки приёмки назначения')
+            added = {k: v for k, v in actual.items() if k not in original}
+            links = rule.get('position_sources', {})
+            if not added or set(links) != set(added):
+                raise ValueError('Не сопоставлены все добавленные строки переноса')
+            transfers = {}
+            sources = [(old, current)] + [(x['before'], x['after']) for x in rule.get('other_sources', [])]
+            for prior, amended in sources:
+                require_current(amended)
+                if (not unchanged_header(prior, amended) or prior['party'] != old['party']
+                        or prior['party'] == target['party'] or prior['store'] != target['store']):
+                    raise ValueError('Изменились реквизиты источника переноса')
+                parts = {p['id']: p for p in prior['positions']}
+                rest = {p['id']: p for p in amended['positions']}
+                if (len(parts) != len(prior['positions']) or len(rest) != len(amended['positions'])
+                        or not rest.keys() <= parts.keys()):
+                    raise ValueError('Неизвестная строка в исходной приёмке')
+                reductions = {k: v['qty'] - rest.get(k, {}).get('qty', 0) for k, v in parts.items()}
+                if (not any(reductions.values()) or any(x < 0 for x in reductions.values())
+                        or any(rest[k]['product'] != parts[k]['product'] for k in rest)):
+                    raise ValueError('Изменился товар или выросло количество в источнике переноса')
+                for key, pos in added.items():
+                    link = links[key]
+                    if link['document'] != prior['id']:
+                        continue
+                    src = parts.get(link['position'])
+                    if not src or src['product'] != pos['product'] or pos['qty'] <= 0:
+                        raise ValueError('Товары в переносе не совпадают')
+                    reductions[src['id']] -= pos['qty']
+                    funding = prior
+                    if prior['moment'] > target['moment']:
+                        # Поздняя запись исправлена складом. Списываем только из указанной
+                        # более ранней приёмки, уже имевшей этот товар на момент переноса.
+                        funding = by_id.get(link.get('earlier_receipt')) or {}
+                    if (funding.get('kind') != 'supply' or not funding.get('posted')
+                            or funding['party'] != prior['party'] or funding['store'] != prior['store']
+                            or funding['moment'] > target['moment']
+                            or not any(x['product'] == pos['product'] for x in funding['positions'])):
+                        raise ValueError('Не подтверждён источник остатка на дату переноса')
+                    transfers[key] = dict(party=funding['party'], store=funding['store'], receipt_id=funding['id'],
+                                          received_at=funding['moment'], name=funding['name'], reviewed_position=True)
+                if any(reductions.values()):
+                    raise ValueError('Количество в добавленных строках не совпадает с уменьшением источника')
+                by_id[amended['id']]['positions'] = deepcopy(prior['positions'])
+            if transfers.keys() != added.keys():
+                raise ValueError('Не подтверждены документы всех строк переноса')
+            by_id[target['id']]['transfer_positions'] = transfers
+            continue
         for expected in (current, target):
             if expected['id'] in used or expected['id'] not in by_id or contract(by_id[expected['id']]) != contract(expected):
                 raise ValueError('Изменены документы согласованного переноса остатка. Нужна повторная сверка: ' + expected['name'])
@@ -361,7 +425,8 @@ def matched_late_postings(snapshot, docs):
                     or doc['store'] != rule['store']):
                 raise ValueError('Изменён документ согласованной поздней записи приёмки.')
             pos = next((p for p in doc['positions'] if p['id'] == expected['position']), None)
-            if not pos or pos['product'] != rule['product'] or pos['qty'] != expected['qty']:
+            if (not pos or pos['product'] != rule['product'] or pos['qty'] != expected['qty']
+                    or pos['id'] in doc.get('transfer_positions', {})):
                 raise ValueError('Изменена позиция согласованной поздней записи приёмки.')
             keys.append('ms:%s:%s:%s' % (kind, doc['id'], pos['id']))
         demand, receipt = keys
@@ -401,7 +466,7 @@ def build_plan(snapshot, groups):
                         source_key=key, source_document=({'supply':'Приёмка', 'salesreturn':'Возврат покупателя', 'demand':'Отгрузка'}[doc['kind']])+' №'+doc['name'])
             base['storage_from'] = None
             bucket = (membership.get(doc['party'], doc['party']), doc['store'], pid)
-            transfer = doc.get('transfer_from')
+            transfer = doc.get('transfer_from') or doc.get('transfer_positions', {}).get(pos['id'])
             if transfer:
                 source_bucket = (membership.get(transfer['party'], transfer['party']), transfer['store'], pid)
                 if source_bucket == bucket:
@@ -426,7 +491,7 @@ def build_plan(snapshot, groups):
                 # storage begins next morning; physical intake date is retained.
                 base['received_at'] = transfer['received_at']
                 base['source_document'] = 'Перенос №%s из Приёмки №%s' % (doc['name'], transfer['name'])
-                if transfer.get('receipt_id') and doc['moment'][11:19] == '23:59:00':
+                if transfer.get('receipt_id') and (doc['moment'][11:19] == '23:59:00' or transfer.get('reviewed_position')):
                     closing_transfers.add(key)
                 balance[pid] -= qty
             balance[pid] += qty if doc['kind'] in ('supply', 'salesreturn') else -qty
