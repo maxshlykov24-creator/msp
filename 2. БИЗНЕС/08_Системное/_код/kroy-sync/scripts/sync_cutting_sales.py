@@ -8,6 +8,7 @@ from app.db import engine_for
 from app.sales import sync,begin_sales_run,finish_sales_run,annotate_saved_gaps
 from app.fbo_stock import sync_ozon
 from app.sales_jobs import claim,finish
+from app.workshop_feeds import run_next
 from app.service import DomainError
 for line in Path('/opt/kroy-app-stage/.env.app').read_text().splitlines():
     if '=' in line:
@@ -53,4 +54,6 @@ while True:
                 except Exception:finish(engine,job['id'],error='Сверка прервана. Повтори запрос')
         else:
             print(json.dumps(guarded('timer'),ensure_ascii=False));break
+    if watch and not job:
+        run_next(engine,os.environ)
     time.sleep(3)

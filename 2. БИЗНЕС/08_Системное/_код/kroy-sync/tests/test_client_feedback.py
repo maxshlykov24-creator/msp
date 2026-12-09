@@ -9,6 +9,42 @@ from app.service import DomainError
 from app.workshop import worksheet
 from test_app import setup,balance
 
+def test_workshop_sources_match_manual_act_and_payments_once(setup):
+    from app.workshop_feeds import SOURCES
+    from app.db import transaction
+    engine,_,cmd=setup
+    month='2026-09'
+    def add(kind,reference,**values):
+        cmd('workshop.record',dict(month=month,effective_date='2026-09-01',kind=kind,reference=reference,**values))
+    add('rate','Ставка',item_id='s',amount='100')
+    add('receipt','Акт 1',item_id='s',quantity=10,unidentified_quantity=2,scheme='fbo',platform='ozon')
+    add('advance','Аванс',amount=100)
+    add('payment','Оплата',amount=50)
+    cmd('workshop.refresh',{'month':month})
+    with transaction(engine) as s:
+        for channel in SOURCES:
+            e=s.get(Entity,'workshop-feed:'+month+':'+channel)
+            rows=[dict(effective_date='2026-09-01',reference='Акт 1',item_id='s',quantity=8)] if channel=='ozon-fbo' else []
+            e.data={**e.data,'state':'ready','verified_at':'2026-10-01T09:00:00+00:00','snapshot':{'rows':rows,'unidentified':2 if rows else 0}}
+    with Session(engine) as s:
+        r=worksheet(s,month)
+        assert len(r['receipts'])==1 and Decimal(r['accrued'])==800 and Decimal(r['monthly_due'])==650
+        assert r['balance'] is None
+    with transaction(engine) as s:
+        e=s.get(Entity,'workshop-feed:'+month+':wb-fbo');e.data={**e.data,'state':'error'}
+    with Session(engine) as s: assert worksheet(s,month)['monthly_due'] is None
+    add('source_check','Полная сверка WB',channel='wb-fbo',basis='manual',units=0)
+    with Session(engine) as s: assert Decimal(worksheet(s,month)['monthly_due'])==650
+    add('source_check','Уточнение',channel='wb-fbo',basis='manual',units=1)
+    with Session(engine) as s: assert worksheet(s,month)['monthly_due'] is None
+
+def test_workshop_invalid_unidentified_quantity_is_atomic(setup):
+    engine,_,cmd=setup
+    with pytest.raises(DomainError):
+        cmd('workshop.record',dict(kind='receipt',effective_date='2026-09-01',reference='акт',
+                                   item_id='s',platform='wb',quantity=2,unidentified_quantity=3))
+    with Session(engine) as s:assert not worksheet(s,'2026-09')['receipts']
+
 def test_finish_resume_receive_and_retry(setup):
     engine,_,cmd=setup
     count=cmd('count.create',dict(location='own',mode='scanned',barcode='001'))

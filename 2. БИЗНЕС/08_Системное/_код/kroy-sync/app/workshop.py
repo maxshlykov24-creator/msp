@@ -18,7 +18,7 @@ def month_bounds(month):
 
 def record(s,doc,p):
     kind=p['kind']
-    require(kind in ('receipt','rate','advance','payment','correction','opening'),'Неизвестный вид записи',422)
+    require(kind in ('receipt','rate','advance','payment','correction','opening','source_check'),'Неизвестный вид записи',422)
     effective=date.fromisoformat(p['effective_date'])
     month=p.get('month',str(effective)[:7])
     month_bounds(month)
@@ -32,9 +32,24 @@ def record(s,doc,p):
         require(item.kind=='garment','Выбери изделие',422)
         require(str(effective)[:7]==month,'Дата должна входить в месяц записи',422)
         data['item_id']=item.id
-    if kind=='receipt':
+    if kind=='source_check':
+        from .workshop_feeds import SOURCES
+        channel=p.get('channel')
+        require(channel in SOURCES and p.get('basis') in ('manual','automatic'),'Укажи источник приёмок',422)
+        data.update(channel=channel,basis=p['basis'],recorded_at=datetime.now(ZoneInfo('UTC')).isoformat())
+        if p['basis']=='manual':
+            units=quantity(p.get('units'),positive=False)
+            require(units>=0 and units==units.to_integral_value(),'Укажи принятое количество по полному комплекту актов',422)
+            data['units']=int(units)
+    elif kind=='receipt':
         require(p.get('platform') in ('wb','ozon'),'Выбери площадку',422)
-        data.update(platform=p['platform'],quantity=str(quantity(p['quantity'],item)))
+        gross=quantity(p['quantity'],item)
+        unidentified=quantity(p.get('unidentified_quantity',0),item,positive=False)
+        require(0<=unidentified<=gross,'Безличка не может быть больше количества в акте',422)
+        scheme=p.get('scheme')
+        require(scheme in (None,'fbo','fbs'),'Проверь схему отгрузки',422)
+        data.update(platform=p['platform'],scheme=scheme,quantity=str(gross-unidentified),
+                    gross_quantity=str(gross),unidentified_quantity=str(unidentified))
         require(not any(r.get('kind')==kind and all(r.get(k)==data[k] for k in ('platform','reference','item_id')) for r in rows),'Такая строка акта уже внесена')
     else:
         amount=quantity(p.get('amount'),positive=False)
@@ -50,6 +65,7 @@ def record(s,doc,p):
     return {'id':doc}
 
 def worksheet(s,month):
+    from .workshop_feeds import SOURCES
     start,end=month_bounds(month)
     closed=s.get(Entity,'workshop:'+month)
     if closed:return {**closed.data,'closed':True}
@@ -58,19 +74,65 @@ def worksheet(s,month):
     current=[r for r in records if r.get('month',r['effective_date'][:7])==month]
     receipts=[]
     problems=[]
+    checks={r['channel']:r for r in sorted((r for r in current if r['kind']=='source_check'),key=lambda r:r['recorded_at'])}
+    sources=[]
+    auto=[]
+    for channel,title in SOURCES.items():
+        entry=s.get(Entity,'workshop-feed:'+month+':'+channel)
+        feed=entry.data if entry else {}
+        snapshot=feed.get('snapshot',{})
+        lines=snapshot.get('rows',[])
+        check=checks.get(channel,{})
+        manual=check.get('basis')=='manual'
+        if manual:
+            entries=[r for r in current if r['kind']=='receipt' and r.get('platform')+'-'+str(r.get('scheme'))==channel]
+            units=sum(int(Decimal(r['quantity'])) for r in entries)
+            matched=units==check['units']
+            sources.append(dict(source=channel,title=title,state='ready' if matched else 'partial',at=check['recorded_at'],
+                       basis='manual',reference=check['reference'],units=units,unidentified=sum(int(Decimal(r.get('unidentified_quantity',0))) for r in entries),
+                       issues={} if matched else {'К внесению по актам, шт. (итог)':check['units']}))
+            continue
+        sources.append(dict(source=channel,title=title,state=feed.get('state','empty'),at=feed.get('verified_at'),
+                            error=feed.get('error'),issues=snapshot.get('issues',{}),unidentified=snapshot.get('unidentified'),
+                            units=sum(r['quantity'] for r in lines) if 'snapshot' in feed else None))
+        platform,scheme=channel.split('-')
+        for line in lines:
+            key=hashlib.sha256(json.dumps([channel,line['reference'],line['item_id'],line['effective_date']]).encode()).hexdigest()
+            auto.append({**line,'id':'accepted:'+key,'platform':platform,'scheme':scheme,'kind':'receipt','automatic':True})
+    has_feed=any(r['state']!='empty' for r in sources) or any(r['kind']=='receipt' and r.get('scheme') for r in current)
+    if has_feed:
+        for src in sources:
+            if src['state']!='ready':problems.append(src['title']+' — '+(src.get('error') or 'не все приёмки подтверждены'))
+        if any(src['state']=='ready' and src['at'] and src['at'][:10]<=end for src in sources) and end<str(datetime.now(ZoneInfo('Europe/Moscow')).date()):
+            problems.append('Обнови отгрузки после завершения месяца')
+    docs={(r['platform'],str(r['reference']).strip().casefold(),r['item_id']):r for r in auto}
+    extra=[]
     for r in current:
-        if r['kind']!='receipt':continue
+        if r['kind']=='receipt':
+            same=docs.get((r['platform'],r['reference'].strip().casefold(),r['item_id']))
+            if same:
+                if Decimal(str(same['quantity']))!=Decimal(r['quantity']) or same['effective_date']!=r['effective_date']:
+                    problems.append('Ручная строка расходится с актом площадки: '+r['reference'])
+                continue
+            if any(src.get('basis')!='manual' and src['units'] is not None and src['source'].startswith(r['platform']+'-') and
+                   (not r.get('scheme') or src['source'].endswith('-'+r['scheme'])) for src in sources):
+                problems.append('Сверь ручную приёмку с выгрузкой площадки: '+r['reference'])
+                continue
+            extra.append(r)
+    for r in [*auto,*extra]:
         rate=max((v for v in rates if v['item_id']==r['item_id'] and v['effective_date']<=r['effective_date']),key=lambda v:v['effective_date'],default=None)
-        amount=Decimal(r['quantity'])*Decimal(rate['amount']) if rate else None
+        amount=Decimal(str(r['quantity']))*Decimal(rate['amount']) if rate else None
         receipts.append({**r,'rate':rate['amount'] if rate else None,'rate_id':rate['id'] if rate else None,'accrual':str(amount) if rate else None})
-    if any(r['rate'] is None for r in receipts):problems.append('Есть приёмки без ставки на дату приёмки')
-    if not receipts:problems.append('Нет документированных приёмок за месяц')
-    if not any(r['kind']=='opening' for r in current):problems.append('Укажи начальное сальдо, включая нулевое')
+    if any(r['rate'] is None and Decimal(str(r['quantity']))>0 for r in receipts):problems.append('Есть приёмки без ставки пошива на дату приёмки')
+    if not receipts and not (has_feed and all(src['state']=='ready' for src in sources)):problems.append('Нет подтверждённых приёмок за месяц')
     if any(not r.get('reference') for r in current if r['kind']!='rate'):problems.append('Проверь основания прежних записей')
+    monthly_problems=list(problems)
+    if not any(r['kind']=='opening' for r in current):problems.append('Укажи начальное сальдо, включая нулевое')
     sums={k:sum((Decimal(r['amount']) for r in current if r['kind']==k),Decimal(0)) for k in ('advance','payment','correction','opening')}
     accrued=sum((Decimal(r['accrual']) for r in receipts if r['accrual'] is not None),Decimal(0))
     total=sums['opening']+accrued+sums['correction']-sums['advance']-sums['payment']
-    report=dict(month=month,closed=False,receipts=receipts,entries=current,accrued=str(accrued),problems=problems,
+    report=dict(month=month,closed=False,receipts=receipts,entries=current,accrued=str(accrued),problems=list(dict.fromkeys(problems)),
+                sources=sources,monthly_due=None if monthly_problems else str(total-sums['opening']),
                 totals={k:str(v) for k,v in sums.items()},balance=None if problems else str(total))
     report['fingerprint']=hashlib.sha256(json.dumps(report,sort_keys=True).encode()).hexdigest()
     return report

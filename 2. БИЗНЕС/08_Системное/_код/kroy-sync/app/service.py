@@ -22,6 +22,7 @@ COMMAND_RIGHT = {
     'order.create': 'orders', 'order.ship': 'orders', 'order.cancel': 'orders',
     'return.receive': 'orders', 'fbo.create': 'orders', 'fbo.dispatch': 'orders',
     'fbo.accept': 'orders', 'finance.record': 'finance', 'workshop.record':'finance', 'workshop.close':'finance',
+    'workshop.refresh':'finance',
 }
 BUCKETS = ('free', 'frozen', 'reserved', 'damaged')
 
@@ -467,6 +468,9 @@ def dispatch(s, doc, command, p):
         d['status'] = 'returned' if all(Decimal(returned.get(i, '0')) == q for i, q in expected.items()) else 'returned_partial'
         save(e, d)
         return {'id': e.id, 'version': e.version}
+    if command=='workshop.refresh':
+        from .workshop_feeds import enqueue
+        return enqueue(s,p['month'])
     if command.startswith('workshop.'):
         from . import workshop
         return (workshop.record if command=='workshop.record' else workshop.close)(s,doc,p)
