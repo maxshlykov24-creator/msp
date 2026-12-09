@@ -1876,7 +1876,11 @@ function wbSupplyPill(supply) {
 // Поставка — та же строка таблицы, что и заказ, но с бейджем и полосой WB.
 // Задания внутри не раскрываем: состав, короба и сдача живут в окне поставки.
 function asmSupplyHtml(sup, rows) {
-  const qty = rows.reduce((a, r) => a + Number(r.qty || 0), 0) || Number(sup.qty || 0);
+  const visibleQty = rows.reduce((a, r) => a + Number(r.qty || 0), 0);
+  const shipped = state.asmGroup === "shipped";
+  const qty = shipped ? Number(sup.qty ?? visibleQty) : (visibleQty || Number(sup.qty || 0));
+  const subset = shipped && rows.length < sup.orders
+    ? `<small>По фильтрам: ${num(rows.length, 0)} из ${num(sup.orders, 0)} зак.</small>` : "";
   const status = [...new Set(rows.map((r) => r.status).filter(Boolean))].join("; ") || wbSupplyTrack(sup.state);
   const tracks = [...new Set(rows.map((r) => r.track).filter(Boolean))].join(", ");
   return `<tr class="sup-head" data-supply="${esc(sup.ext_id)}" data-sid="${sup.id}" title="Открыть поставку">
@@ -1884,7 +1888,7 @@ function asmSupplyHtml(sup, rows) {
     <td class="client">${esc(sup.client)}</td>
     <td class="ext">${esc(sup.ext_id)}<small>${asmDate(sup.created)}</small><small>${num(sup.orders, 0)} зак.</small><span class="badge mp">WB</span><span class="badge mp">FBS</span></td>
     <td class="ph"></td>
-    <td class="artq"><b>${num(qty, 0)} шт</b></td>
+    <td class="artq"><b>${num(qty, 0)} шт${shipped ? " в поставке" : ""}</b>${subset}</td>
     <td class="nm">Открыть поставку · ${num(sup.boxes, 0)} кор.</td>
     <td class="platform-status" title="${esc(status)}">${esc(status)}</td>
     <td class="trk track-col">${esc(tracks || "—")}</td>
