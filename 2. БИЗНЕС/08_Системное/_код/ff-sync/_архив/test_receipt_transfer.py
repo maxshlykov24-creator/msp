@@ -164,5 +164,16 @@ class ReceiptPositionTransfer(unittest.TestCase):
  def test_unchanged_target_line_protected(self):
   self.target['positions'][0]['qty']=9
   with self.assertRaises(ValueError):a.build_plan(self.snapshot,[])
+ def test_duplicate_prior_target_position_rejected(self):
+  self.earlier_target['positions'].append(dict(self.earlier_target['positions'][0]))
+  with self.assertRaises(ValueError):a.build_plan(self.snapshot,[])
+ def test_duplicate_source_position_rejected(self):
+  self.current['positions'].append(dict(self.current['positions'][0]))
+  with self.assertRaises(ValueError):a.build_plan(self.snapshot,[])
+ def test_source_without_reduction_rejected(self):
+  unused=doc('unchanged','wb','2026-11-18',1)
+  self.snapshot['documents'].append(unused)
+  self.snapshot['receipt_transfers'][0]['other_sources'].append(dict(before=unused,after=unused))
+  with self.assertRaisesRegex(ValueError,'источник'):a.transfer_documents(self.snapshot)
 
 unittest.main()
