@@ -1,8 +1,12 @@
 """Read accepted workshop shipments. No marketplace or warehouse writes."""
 import json
+import hashlib
+import os
 import time
 from collections import Counter
 from datetime import date, datetime, timedelta
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -25,6 +29,12 @@ class SourceError(Exception):
     pass
 
 
+class RateLimited(SourceError):
+    def __init__(self, path, delay):
+        self.delay = delay
+        super().__init__('Площадка временно ограничила чтение '+path+'.')
+
+
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
@@ -39,6 +49,31 @@ class Reader:
                         {'Client-Id': env['OZON_CLIENT_ID'], 'Api-Key': env['OZON_API_KEY']})
         self.opener = build_opener(NoRedirect)
         self.last = 0.0
+        self.cache = Path(env['KROY_SALES_CACHE'])/'workshop-acts' if source=='ozon-fbo' and env.get('KROY_SALES_CACHE') else None
+
+    def act(self, path, body, revision):
+        # Only accepted-document quantities and reconciliation fields are cached.
+        if self.cache:
+            identity=[2,self.headers['Client-Id'],path,body,revision]
+            dest=self.cache/(hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()+'.json')
+            if dest.exists() and time.time()-dest.stat().st_mtime<86400:
+                return json.loads(dest.read_text())
+        result=self.read(path,body)
+        if path.endswith('/summary/get'):
+            result={'supplies_acts':[{'supply_id':s['supply_id'],'is_agreement_completed':s['is_agreement_completed'],'supply_acts':[
+                {**{k:a[k] for k in ('act_id','act_number','type','act_state','created_date')},
+                 'summary':{k:a['summary'].get(k) for k in ('fact_quantity','unidentified_quantity')}} for a in s['supply_acts']]}
+                for s in result['supplies_acts']]}
+        else:
+            result={'supply_id':result['supply_id'],'supply_acts':[{'act_id':a['act_id'],'type':a['type'],'unidentified_quantity':a['unidentified_quantity'],
+                   'items':[{'sku_info':{'sku':i['sku_info']['sku'],'barcode':i['sku_info'].get('barcode')},'fact_quantity':i['fact_quantity']}
+                            for i in a['items']]} for a in result['supply_acts']]}
+        if self.cache:
+            self.cache.mkdir(mode=0o700,parents=True,exist_ok=True)
+            with NamedTemporaryFile(dir=self.cache,mode='w',delete=False) as temp:
+                json.dump(result,temp)
+            os.replace(temp.name,dest)
+        return result
 
     def read(self, path, body=None, **params):
         url = 'https://' + self.host + path + ('?' + urlencode(params) if params else '')
@@ -53,11 +88,13 @@ class Reader:
             except HTTPError as err:
                 if err.code == 403 and self.source == 'wb-fbo':
                     raise SourceError('WB отклонил чтение поставок. Проверь категорию «Поставки» у ключа.') from None
-                if err.code == 429 and attempt < 4:
+                if err.code == 429:
                     delay = err.headers.get('Retry-After') or err.headers.get('X-Ratelimit-Retry') or '0'
-                    if delay.isdigit() and int(delay) <= 65:
-                        time.sleep(max(int(delay)+1, 5*(2**attempt)))
+                    seconds = int(delay) if delay.isdigit() else 60
+                    if attempt < 4 and seconds <= 65:
+                        time.sleep(max(seconds+1, 5*(2**attempt)))
                         continue
+                    raise RateLimited(path,max(1,seconds)) from None
                 raise SourceError('HTTP '+str(err.code)+' при чтении '+path+'. Повтори загрузку позже.') from None
 
 
@@ -99,7 +136,7 @@ def linked(lookups, barcode, sku=None):
     return next(iter(ids)) if len(ids) == 1 else None
 
 
-def ozon_fbs(engine, rows):
+def ozon_fbs(engine, rows, account):
     # handed_at is the actual delivering_date; shipment_due is the planned date.
     from .workshop import month_bounds
     start, end = month_bounds(rows.month)
@@ -108,12 +145,14 @@ def ozon_fbs(engine, rows):
     from datetime import timezone
     handed = Entity.data['handed_at'].as_string()
     query = select(Entity.data).where(Entity.kind=='market_order', Entity.data['platform'].as_string()=='ozon',
-            Entity.data['scheme'].as_string()=='fbs', handed>=begin.astimezone(timezone.utc).isoformat(),
+            Entity.data['account'].as_string()==account, Entity.data['scheme'].as_string()=='fbs', handed>=begin.astimezone(timezone.utc).isoformat(),
             handed<finish.astimezone(timezone.utc).isoformat())
     with Session(engine) as s:
         state = s.get(Entity,'order-sync:ozon-fbs')
         if not state or state.data.get('state')!='ready':
             rows.problems['Обновление отправлений Ozon FBS не подтверждено'] += 1
+        elif not state.data.get('success_at') or day(state.data['success_at'])<min(end,datetime.now(MSK).date().isoformat()):
+            rows.problems['Отправления Ozon FBS ещё не обновлены до конца периода'] += 1
         history = s.get(Entity,'order-sync:ozon-history-fbs')
         coverage = (history.data.get('history_from') or history.data.get('cursor')) if history else None
         if not coverage or str(coverage)[:10] > start:
@@ -125,7 +164,7 @@ def ozon_fbs(engine, rows):
                 rows.add(day(order['handed_at']),order['external_id'],line.get('item_id'),line['quantity'])
 
 
-def wb_fbs(engine, rows, reader):
+def wb_fbs(engine, rows, reader, account):
     cursor, seen, supplies, orders_seen = 0, set(), set(), set()
     while cursor not in seen:
         seen.add(cursor)
@@ -144,7 +183,7 @@ def wb_fbs(engine, rows, reader):
             orders_seen.update(ids)
             with Session(engine) as s:
                 orders={o['external_id']:o for o in s.scalars(select(Entity.data).where(
-                    Entity.kind=='market_order',Entity.data['source'].as_string()=='wb-fbs',
+                    Entity.kind=='market_order',Entity.data['account'].as_string()==account,Entity.data['source'].as_string()=='wb-fbs',
                     Entity.data['external_id'].as_string().in_(ids)))}
             for key in ids:
                 o = orders.get(key)
@@ -211,23 +250,31 @@ def ozon_fbo(rows,reader,lookup):
             for order in details:
                 if day(order['created_date'])>end or day(order['state_updated_date'])<start:continue
                 oid=order['order_id']
-                summary=reader.read('/v1/supply-order/act/summary/get',{'order_id':oid})
+                summary=reader.act('/v1/supply-order/act/summary/get',{'order_id':oid},order['state_updated_date'])
+                if not summary['supplies_acts'] or any(not s['supply_acts'] for s in summary['supplies_acts']):
+                    rows.problems['Заявок Ozon без полного комплекта актов']+=1
                 for supply in summary['supplies_acts']:
                     sid=supply['supply_id']
+                    product=None
                     for act in supply['supply_acts']:
                         when=day(act['created_date'])
                         if not when.startswith(rows.month):continue
                         aid=act['act_id']
                         if aid in seen_acts:raise SourceError('Ozon повторил акт.')
                         seen_acts.add(aid)
-                        if act['type']!='ACCEPTANCE' or act['act_state']!='ACCEPTED':
+                        if act['type']!='ACCEPTANCE' or act['act_state']!='ACCEPTED' or not supply['is_agreement_completed']:
                             rows.problems['Дополнительных или несогласованных актов Ozon для сверки']+=1
                             continue
-                        product=reader.read('/v1/supply-order/act/product/get',{'order_id':oid,'supply_id':sid,'act_id':aid})
+                        if product is None:
+                            product=reader.act('/v1/supply-order/act/product/get',{'supply_id':sid},order['state_updated_date'])
+                        if product['supply_id']!=sid:raise SourceError('Ozon не подтвердил номер поставки для товаров в акте.')
                         parts=[p for p in product['supply_acts'] if p['act_id']==aid and p['type']=='ACCEPTANCE']
                         if len(parts)!=1:raise SourceError('Ozon не вернул состав запрошенного акта.')
                         part=parts[0]
                         if type(part['unidentified_quantity']) is not int or part['unidentified_quantity']<0:raise SourceError('Нет количества безлички Ozon.')
+                        if (sum(line['fact_quantity'] for line in part['items'])!=act['summary']['fact_quantity'] or
+                            part['unidentified_quantity']!=act['summary']['unidentified_quantity']):
+                            rows.problems['Актов Ozon с расхождением между итогом и составом']+=1
                         rows.unidentified+=part['unidentified_quantity']
                         for line in part['items']:
                             sku=line['sku_info']
@@ -239,8 +286,15 @@ def ozon_fbo(rows,reader,lookup):
 
 def read_source(engine,month,source,env):
     rows=ShipmentRows(month)
-    if source=='ozon-fbs':ozon_fbs(engine,rows)
-    elif source=='wb-fbs':wb_fbs(engine,rows,Reader(source,env))
+    if source=='ozon-fbs':ozon_fbs(engine,rows,str(env['OZON_CLIENT_ID']))
+    elif source=='wb-fbs':
+        from .order_sync import hashlib_account
+        with Session(engine) as session:
+            identity=session.get(Entity,'order-sync:wb-identity')
+            if not identity or not identity.data.get('account') or identity.data.get('token_fingerprint')!=hashlib_account(env['WB_TOKEN']):
+                raise SourceError('Кабинет по действующему ключу WB ещё не подтверждён.')
+            account=identity.data['account']
+        wb_fbs(engine,rows,Reader(source,env),account)
     else:
         with Session(engine) as session:lookup=index(session)
         if source=='wb-fbo':wb_fbo(rows,Reader(source,env),lookup)
@@ -262,7 +316,8 @@ def enqueue(s,month):
             e=Entity(id=key,kind='workshop_feed',version=0,data={});s.add(e)
         if e.data.get('state') in ('queued','running') or (e.data.get('finished_at') and
                 now()-datetime.fromisoformat(e.data['finished_at'])<timedelta(minutes=1)):continue
-        e.data={**e.data,'month':month,'source':source,'state':'queued','requested_at':now().isoformat()}
+        e.data={**e.data,'month':month,'source':source,'state':'queued','requested_at':now().isoformat(),
+                'retry_at':None,'retries':0,'error':None}
         e.version+=1
     return {'month':month}
 
@@ -271,8 +326,9 @@ def run_next(engine,env):
     with Session(engine) as s:
         pending=list(s.scalars(select(Entity).where(Entity.kind=='workshop_feed',
                      Entity.data['state'].as_string().in_(['queued','running']))))
-        due=[e for e in pending if e.data['state']=='queued' or
-             now()-datetime.fromisoformat(e.data['started_at'])>timedelta(minutes=30)]
+        due=[e for e in pending if (e.data['state']=='queued' and
+             (not e.data.get('retry_at') or datetime.fromisoformat(e.data['retry_at'])<=now())) or
+             (e.data['state']=='running' and now()-datetime.fromisoformat(e.data['started_at'])>timedelta(minutes=30))]
         if not due:return
         key=min(due,key=lambda e:(e.data['requested_at'],e.id)).id
     with transaction(engine) as s:
@@ -280,10 +336,19 @@ def run_next(engine,env):
         if e.data['state']=='running' and now()-datetime.fromisoformat(e.data['started_at'])<=timedelta(minutes=30):return
         if e.data['state'] not in ('running','queued'):return
         month,source=e.data['month'],e.data['source']
-        run=now().isoformat();e.data={**e.data,'state':'running','started_at':run};e.version+=1
+        retries=e.data.get('retries',0)
+        run=now().isoformat();e.data={**e.data,'state':'running','started_at':run,'retry_at':None,'error':None};e.version+=1
     try:
         snapshot=read_source(engine,month,source,env)
         result={'state':'partial' if snapshot['issues'] else 'ready','snapshot':snapshot,'verified_at':now().isoformat(),'error':None}
+    except RateLimited as err:
+        if retries<6:
+            delay=max(err.delay+1,min(90*2**retries,900))
+            retry=now()+timedelta(seconds=delay)
+            result={'state':'queued','retry_at':retry.isoformat(),'retries':retries+1,
+                    'error':'Площадка ограничила частоту запросов. Продолжим в '+retry.astimezone(MSK).strftime('%H:%M')+' МСК.'}
+        else:
+            result={'state':'error','error':'Площадка продолжает ограничивать чтение. Повтори загрузку позже.'}
     except Exception as err:
         result={'state':'error','error':str(err) if isinstance(err,SourceError) else 'Не удалось проверить полный ответ площадки. Повтори загрузку.'}
     with transaction(engine) as s:

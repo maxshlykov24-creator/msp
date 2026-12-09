@@ -50,7 +50,8 @@ def record(s,doc,p):
         require(scheme in (None,'fbo','fbs'),'Проверь схему отгрузки',422)
         data.update(platform=p['platform'],scheme=scheme,quantity=str(gross-unidentified),
                     gross_quantity=str(gross),unidentified_quantity=str(unidentified))
-        require(not any(r.get('kind')==kind and all(r.get(k)==data[k] for k in ('platform','reference','item_id')) for r in rows),'Такая строка акта уже внесена')
+        require(not any(r.get('kind')==kind and all(r.get(k)==data[k] for k in ('platform','reference','item_id'))
+                        and (not scheme or not r.get('scheme') or r['scheme']==scheme) for r in rows),'Такая строка акта уже внесена')
     else:
         amount=quantity(p.get('amount'),positive=False)
         require(amount==amount.quantize(Decimal('.01')) and (kind in ('opening','correction') or amount>0),'Проверь сумму в рублях и копейках',422)
@@ -99,21 +100,24 @@ def worksheet(s,month):
         for line in lines:
             key=hashlib.sha256(json.dumps([channel,line['reference'],line['item_id'],line['effective_date']]).encode()).hexdigest()
             auto.append({**line,'id':'accepted:'+key,'platform':platform,'scheme':scheme,'kind':'receipt','automatic':True})
-    has_feed=any(r['state']!='empty' for r in sources) or any(r['kind']=='receipt' and r.get('scheme') for r in current)
-    if has_feed:
-        for src in sources:
-            if src['state']!='ready':problems.append(src['title']+' — '+(src.get('error') or 'не все приёмки подтверждены'))
-        if any(src['state']=='ready' and src['at'] and src['at'][:10]<=end for src in sources) and end<str(datetime.now(ZoneInfo('Europe/Moscow')).date()):
+    moscow=ZoneInfo('Europe/Moscow')
+    for src in sources:
+        if src['state']!='ready':problems.append(src['title']+' — '+(src.get('error') or 'не все приёмки подтверждены'))
+        elif src['at'] and datetime.fromisoformat(src['at']).astimezone(moscow).date().isoformat()<=end<str(datetime.now(moscow).date()):
             problems.append('Обнови отгрузки после завершения месяца')
-    docs={(r['platform'],str(r['reference']).strip().casefold(),r['item_id']):r for r in auto}
+    docs={(r['platform'],r['scheme'],str(r['reference']).strip().casefold(),r['item_id']):r for r in auto}
     extra=[]
     for r in current:
         if r['kind']=='receipt':
-            same=docs.get((r['platform'],r['reference'].strip().casefold(),r['item_id']))
+            schemes=[r['scheme']] if r.get('scheme') else ['fbs','fbo']
+            matches=[docs[k] for scheme in schemes if (k:=(r['platform'],scheme,r['reference'].strip().casefold(),r['item_id'])) in docs]
+            same=matches[0] if len(matches)==1 else None
             if same:
                 if Decimal(str(same['quantity']))!=Decimal(r['quantity']) or same['effective_date']!=r['effective_date']:
                     problems.append('Ручная строка расходится с актом площадки: '+r['reference'])
                 continue
+            if not r.get('scheme'):
+                problems.append('Сверь схему прежней ручной приёмки: '+r['reference'])
             if any(src.get('basis')!='manual' and src['units'] is not None and src['source'].startswith(r['platform']+'-') and
                    (not r.get('scheme') or src['source'].endswith('-'+r['scheme'])) for src in sources):
                 problems.append('Сверь ручную приёмку с выгрузкой площадки: '+r['reference'])
@@ -124,7 +128,7 @@ def worksheet(s,month):
         amount=Decimal(str(r['quantity']))*Decimal(rate['amount']) if rate else None
         receipts.append({**r,'rate':rate['amount'] if rate else None,'rate_id':rate['id'] if rate else None,'accrual':str(amount) if rate else None})
     if any(r['rate'] is None and Decimal(str(r['quantity']))>0 for r in receipts):problems.append('Есть приёмки без ставки пошива на дату приёмки')
-    if not receipts and not (has_feed and all(src['state']=='ready' for src in sources)):problems.append('Нет подтверждённых приёмок за месяц')
+    if not receipts and not all(src['state']=='ready' for src in sources):problems.append('Нет подтверждённых приёмок за месяц')
     if any(not r.get('reference') for r in current if r['kind']!='rate'):problems.append('Проверь основания прежних записей')
     monthly_problems=list(problems)
     if not any(r['kind']=='opening' for r in current):problems.append('Укажи начальное сальдо, включая нулевое')

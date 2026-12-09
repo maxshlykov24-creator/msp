@@ -9,6 +9,53 @@ from app.service import DomainError
 from app.workshop import worksheet
 from test_app import setup,balance
 
+def test_fbo_act_uses_accepted_quantity_once():
+    from app.workshop_feeds import ShipmentRows,ozon_fbo
+    class Reader:
+        def act(self,path,query,revision):
+            if path.endswith('/product/get'):assert query=={'supply_id':4}
+            return self.read(path,query)
+        def read(self,path,query):
+            return {
+                '/v3/supply-order/list':{'order_ids':[42]},
+                '/v3/supply-order/get':{'orders':[{'order_id':42,'created_date':'2026-10-01','state_updated_date':'2026-11-23'}]},
+                '/v1/supply-order/act/summary/get':{'supplies_acts':[{'supply_id':4,'is_agreement_completed':True,'supply_acts':[
+                    {'act_id':7,'type':'ACCEPTANCE','act_state':'ACCEPTED','summary':{'fact_quantity':8,'unidentified_quantity':2},'created_date':'2026-10-31T22:00:00Z','act_number':'ACT7'}]}]},
+                '/v1/supply-order/act/product/get':{'supply_id':4,'supply_acts':[{'act_id':7,'type':'ACCEPTANCE','unidentified_quantity':2,
+                    'items':[{'sku_info':{'sku':123},'fact_quantity':8,'declared_quantity':10}]}]}
+            }[path]
+    rows=ShipmentRows('2026-11')
+    ozon_fbo(rows,Reader(),({}, {'123':{'garment'}}, {}))
+    assert rows.result()=={'rows':[{'effective_date':'2026-11-01','reference':'ACT7','item_id':'garment','quantity':8}],
+                           'unidentified':2,'issues':{}}
+
+def test_wb_closed_fbs_without_scan_requires_act():
+    from app.workshop_feeds import ShipmentRows,wb_fbs
+    class Reader:
+        def read(self,path,**params):
+            assert path=='/api/v3/supplies'
+            return {'supplies':[{'id':'S','closedAt':'2026-11-14T12:00:00Z','scanDt':None}],'next':0}
+    rows=ShipmentRows('2026-11')
+    wb_fbs(None,rows,Reader(),'seller')
+    assert rows.result()['rows']==[] and sum(rows.result()['issues'].values())==1
+
+def test_rate_limited_workshop_source_waits_without_blocking_another(setup,monkeypatch):
+    from app import workshop_feeds as feeds
+    from app.db import transaction
+    engine,_,cmd=setup
+    cmd('workshop.refresh',{'month':'2026-09'})
+    seen=[]
+    def read(engine,month,source,env):
+        seen.append(source)
+        raise feeds.RateLimited('/act',180)
+    monkeypatch.setattr(feeds,'read_source',read)
+    feeds.run_next(engine,{})
+    feeds.run_next(engine,{})
+    assert len(set(seen))==2
+    with transaction(engine) as s:
+        row=s.get(Entity,'workshop-feed:2026-09:'+seen[0])
+        assert row.data['state']=='queued' and row.data['retry_at'] and row.data['retries']==1
+
 def test_workshop_sources_match_manual_act_and_payments_once(setup):
     from app.workshop_feeds import SOURCES
     from app.db import transaction
@@ -97,7 +144,7 @@ def test_workshop_receipt_rate_date_advance_and_closed_snapshot(setup):
     engine,_,cmd=setup
     def add(kind,day,ref,**values):
         return cmd('workshop.record',dict(kind=kind,effective_date='2026-09-'+day,month='2026-09',reference=ref,**values))
-    add('receipt','10','Акт 1',item_id='s',quantity=4,platform='wb')
+    add('receipt','10','Акт 1',item_id='s',quantity=4,platform='wb',scheme='fbs')
     add('advance','04','Платёж 1',amount='70')
     add('opening','01','Сальдо',amount='0')
     with Session(engine) as s:assert worksheet(s,'2026-09')['balance'] is None
@@ -105,6 +152,10 @@ def test_workshop_receipt_rate_date_advance_and_closed_snapshot(setup):
     add('rate','15','Ставка 2',item_id='s',amount='120')
     with pytest.raises(DomainError):add('receipt','10','Акт 1',item_id='s',quantity=4,platform='wb')
     with pytest.raises(DomainError):add('payment','04','Платёж 1',amount='70')
+    with Session(engine) as s:assert worksheet(s,'2026-09')['monthly_due'] is None
+    from app.workshop_feeds import SOURCES
+    for channel in SOURCES:
+        add('source_check','30','Полный комплект '+channel,channel=channel,basis='manual',units=4 if channel=='wb-fbs' else 0)
     with Session(engine) as s:
         r=worksheet(s,'2026-09')
         assert Decimal(r['balance'])==330

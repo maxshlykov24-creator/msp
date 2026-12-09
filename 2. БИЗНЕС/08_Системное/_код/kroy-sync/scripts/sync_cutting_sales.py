@@ -1,5 +1,6 @@
 """Root sales-reader process; API workers never receive marketplace credentials."""
 import sys,os,json,time,fcntl
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 sys.path.insert(0,'/opt/kroy-sync')
 import config
@@ -17,6 +18,8 @@ os.environ.setdefault('KROY_SALES_CACHE','/opt/kroy-app-stage/sales-cache')
 engine=engine_for()
 watch='--watch' in sys.argv
 annotated=False
+workshop_pool=ThreadPoolExecutor(max_workers=1) if watch else None
+workshop_job=None
 
 def annotate():
     return annotate_saved_gaps(engine,os.environ.get('KROY_SALES_CACHE','/opt/kroy-app-stage/sales-cache'))
@@ -54,6 +57,8 @@ while True:
                 except Exception:finish(engine,job['id'],error='Сверка прервана. Повтори запрос')
         else:
             print(json.dumps(guarded('timer'),ensure_ascii=False));break
-    if watch and not job:
-        run_next(engine,os.environ)
+    if watch and not job and (workshop_job is None or workshop_job.done()):
+        if workshop_job is not None and workshop_job.exception():
+            print('Не удалось обработать запрос цеха:',type(workshop_job.exception()).__name__,flush=True)
+        workshop_job=workshop_pool.submit(run_next,engine,os.environ)
     time.sleep(3)
