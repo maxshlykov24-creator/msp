@@ -1,6 +1,6 @@
 import { DayStoreSettings } from "../components/DayStore";
 import { DatePicker } from "../components/DatePicker";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { SlidersHorizontal, Plus, Trash2, Check } from "lucide-react";
 import { api, USE_MOCK } from "../api/client";
 import { Button } from "../components/ui";
@@ -530,12 +530,14 @@ function CrmUserSettings({editable}: {editable: boolean}) {
   </section>;
 }
 
-function PasswordSettings() {
+function PasswordSettings({ initialId = "" }: { initialId?: string }) {
   const { logout } = useAuth();
   const [accounts, setAccounts] = useState<Array<{ id: string; name: string; login: string }> | null>(null);
-  const [selected, setSelected] = useState("");
+  const [selected, setSelected] = useState(initialId);
   const [link, setLink] = useState("");
-  const [deadline, setDeadline] = useState("");
+  const [expiresAt, setExpiresAt] = useState(0);
+  const [expired, setExpired] = useState(false);
+  const issuing = useRef(false);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState("");
@@ -549,20 +551,28 @@ function PasswordSettings() {
     return () => { active = false; };
   }, []);
 
+  useEffect(() => {
+    if (!link) return;
+    const timer = window.setTimeout(() => setExpired(true), Math.max(0, expiresAt - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [link, expiresAt]);
+
   async function issue() {
-    if (!account || busy) return;
-    if (!window.confirm(`Разрешить смену пароля для ${account.name} (${account.login})? Текущие входы будут закрыты.`)) return;
+    if (!account || issuing.current) return;
+    if (!window.confirm(`Создать ссылку для ${account.name} (${account.login})? Старые ссылки и текущие входы этого сотрудника перестанут работать.`)) return;
+    issuing.current = true;
     setBusy(true);
     setError("");
     setCopied(false);
     setLink("");
+    setExpired(false);
     try {
       const result = await api.post<{ secret: string; login: string; expiresAt: number }>(`/users/${account.id}/password-link`);
       const params = new URLSearchParams({ id: account.id, key: result.secret, login: result.login });
       setLink(`${location.origin}/#set-password?${params}`);
-      setDeadline(new Date(result.expiresAt).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Moscow" }));
+      setExpiresAt(result.expiresAt);
     } catch (e) { setError(e instanceof Error ? e.message : "Не удалось создать ссылку"); }
-    finally { setBusy(false); }
+    finally { issuing.current = false; setBusy(false); }
   }
 
   return <section className="card p-4 space-y-4">
@@ -573,9 +583,13 @@ function PasswordSettings() {
         {accounts?.map(row => <option key={row.id} value={row.id}>{row.name} ({row.login})</option>)}
       </select>
     </label>
-    <Button disabled={!account || busy} onClick={issue}>{busy ? "Создание ссылки…" : "Разрешить смену пароля"}</Button>
-    {link && <div className="space-y-2">
-      <p role="status">Передай ссылку сотруднику или открой её здесь и передай ему кассу. Ссылка действует до {deadline} МСК.</p>
+    {initialId && accounts && selected === initialId && !account && <p role="alert">Сотрудник недоступен. Выбери его в списке.</p>}
+    {(!link || expired) && <>
+      <p className="text-sm text-mute">{link ? "Срок ссылки истёк. Создай новую для этого сотрудника." : "Сотрудник откроет ссылку и задаст пароль сам. Старый пароль вводить не нужно."}</p>
+      <Button disabled={!account || busy} onClick={issue}>{busy ? "Создание ссылки…" : "Разрешить смену пароля"}</Button>
+    </>}
+    {link && !expired && <div className="space-y-2">
+      <p role="status">Скопируй ссылку и отправь сотруднику в личном сообщении или открой её на его кассе. Действует до {new Date(expiresAt).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit", timeZone: "Europe/Moscow" })} МСК.</p>
       <label className="block"><span className="field-label">Одноразовая ссылка</span>
         <input readOnly className="input" value={link} onFocus={e => e.currentTarget.select()} />
       </label>
@@ -586,15 +600,16 @@ function PasswordSettings() {
         }}>{copied ? "Ссылка скопирована" : "Скопировать ссылку"}</Button>
         <Button onClick={() => { void logout(); window.location.hash = new URL(link).hash; }}>Открыть на этой кассе</Button>
       </div>
+      <button type="button" className="text-sm text-mute underline" onClick={issue}>Заменить выданную ссылку</button>
     </div>}
     {error && <p role="alert" className="text-red-400">{error}</p>}
   </section>;
 }
 
-export function SettingsScreen() {
+export function SettingsScreen({ passwordFor }: { passwordFor?: string }) {
   const { user } = useAuth();
   const allowed = user?.role === "rop" || user?.role === "admin";
-  const [tab,setTab] = useState<"payroll" | "crm" | "passwords" | "stores">("payroll");
+  const [tab,setTab] = useState<"payroll" | "crm" | "passwords" | "stores">(passwordFor !== undefined && user?.role === "admin" ? "passwords" : "payroll");
 
   const [saryMinCheck, setSaryMinCheck] = useState("");
   // Группы вводятся построчно: так проще править список веток МойСклад.
@@ -705,7 +720,7 @@ export function SettingsScreen() {
           <button key={key} type="button" aria-pressed={tab === key} onClick={() => setTab(key)}
             className={`rounded-lg px-3 py-2 text-sm ${tab === key ? "bg-gold text-ink-950" : "bg-ink-800 text-mute"}`}>{label}</button>)}
       </div>
-      {tab === "stores" && user?.role === "admin" ? <DayStoreSettings /> : tab === "passwords" && user?.role === "admin" ? <PasswordSettings /> : tab === "crm" ? <CrmUserSettings editable={user?.role === "admin"}/> : <>
+      {tab === "stores" && user?.role === "admin" ? <DayStoreSettings /> : tab === "passwords" && user?.role === "admin" ? <PasswordSettings initialId={passwordFor} /> : tab === "crm" ? <CrmUserSettings editable={user?.role === "admin"}/> : <>
       <Hint>
         Порог чека для САР и правила расчёта зарплаты. Условия единые для всех консультантов.
         Доступ — РОП и администратор.

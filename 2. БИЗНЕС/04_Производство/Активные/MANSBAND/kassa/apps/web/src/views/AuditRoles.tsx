@@ -278,27 +278,6 @@ export function RolesScreen() {
     setTemp((prev) => [...prev.filter((r) => r.login !== row.login), row]);
   }
 
-  async function resetPassword(row: RoleUser) {
-    if (!confirm(`Сбросить пароль ${row.name}? Старый перестанет работать.`)) return;
-    if (USE_MOCK) {
-      addTemp({ login: row.login, name: row.name, role: row.role, store: row.store, password: "demo-пароль" });
-      return;
-    }
-    try {
-      const res = await api.post<RoleUser & { tempPassword?: string }>(`/users/${row.id}/reset-password`, {});
-      if (res.tempPassword)
-        addTemp({
-          login: row.login,
-          name: row.name,
-          role: row.role,
-          store: row.store,
-          password: res.tempPassword,
-        });
-    } catch {
-      /* сбой сброса — пароль остался прежним, ведомость не меняем */
-    }
-  }
-
   async function setStore(id: string, store: string) {
     const before = users;
     setUsers((prev) => prev.map((row) => (row.id === id ? { ...row, store: store || undefined } : row)));
@@ -387,9 +366,8 @@ export function RolesScreen() {
         )}
       </div>
       <Hint>
-        Доступы сотрудников к кассе. Менять роли и создавать пользователей может только
-        администратор. Кнопка «Сбросить» выдаёт новый временный пароль. Ведомость доступов видна
-        один раз: после перезагрузки экрана останется только сброс.
+        Нажми «Смена пароля по ссылке» в строке сотрудника. Он сам задаст новый пароль.
+        Временные пароли новых сотрудников видны в ведомости до ухода со страницы.
       </Hint>
 
       {!canManage ? (
@@ -435,13 +413,13 @@ export function RolesScreen() {
                     />
                   </td>
                   <td className="px-4">
-                    <button
-                      type="button"
-                      className="text-[12px] text-gold hover:underline whitespace-nowrap"
-                      onClick={() => void resetPassword(row)}
+                    <a
+                      className="inline-flex min-h-11 items-center text-[13px] text-gold hover:underline"
+                      href={`#settings/passwords/${row.id}`}
+                      aria-label={`Смена пароля по ссылке для ${row.name}`}
                     >
-                      Сбросить
-                    </button>
+                      Смена пароля по ссылке
+                    </a>
                   </td>
                 </tr>
               ))}
@@ -473,7 +451,7 @@ export function RolesScreen() {
             </div>
           </div>
           <p className="text-[12px] text-mute mb-3">
-            Пароли видны только сейчас: после перезагрузки экрана останется лишь сброс. Отдай ведомость и
+            Пароли видны только сейчас: после перезагрузки для смены пароля понадобится ссылка. Отдай ведомость и
             закрой страницу.
           </p>
           <div className="divide-y divide-ink-800">

@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Button, Field } from "../components/ui";
 import { useAuth } from "../auth/AuthContext";
-import { isPhone, warmupApi } from "../api/client";
+import { ApiError, isPhone, warmupApi } from "../api/client";
 import { ThemeToggle } from "../lib/theme";
 import { BrandLogo } from "../components/BrandLogo";
 
@@ -21,7 +21,11 @@ export function Login() {
       await warmupApi();
       await login(loginValue.trim(), password);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Ошибка входа");
+      if (err instanceof ApiError && err.status === 401) {
+        setError("Проверьте логин и пароль. Если вам прислали ссылку для смены пароля, откройте её из сообщения.");
+      } else {
+        setError(err instanceof Error ? err.message : "Ошибка входа");
+      }
     } finally {
       setBusy(false);
     }

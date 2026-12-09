@@ -23,6 +23,7 @@ const PhotoReview = lazy(() => import("./views/PhotoReview"));
 function Screens({
   route,
   analyticsPage,
+  passwordFor,
   setRoute,
   kind,
   sourceDealNumber,
@@ -36,6 +37,7 @@ function Screens({
 }: {
   route: Route;
   analyticsPage: AnalyticsPage;
+  passwordFor?: string;
   setRoute: (r: Route) => void;
   kind?: DealKind | null;
   sourceDealNumber?: number | null;
@@ -103,7 +105,7 @@ function Screens({
     case "message-templates":
       return <MessageTemplates />;
     case "settings":
-      return <SettingsScreen />;
+      return <SettingsScreen key={passwordFor ?? "default"} passwordFor={passwordFor} />;
   }
 }
 
@@ -131,6 +133,7 @@ const LOGIST_ROUTES = new Set<Route>(["board", "products", "suits", "suit-front-
 
 interface HashState {
   route: Route;
+  passwordFor?: string;
   analyticsPage: AnalyticsPage;
   kind: DealKind | null;
   sourceDealNumber: number | null;
@@ -167,6 +170,9 @@ function parseHash(): HashState {
     return { ...EMPTY, route: "crm-analytics", analyticsPage: "mailings" };
   }
   const route = (ROUTES.includes(base as Route) ? base : "board") as Route;
+  if (route === "settings" && parts[1] === "passwords") {
+    return { ...EMPTY, route, passwordFor: parts[2] ?? "" };
+  }
   if (route === "crm-analytics") return { ...EMPTY, route, analyticsPage: parseAnalyticsPage(parts[1]) };
   if (route === "board") {
     return {
@@ -254,6 +260,7 @@ export default function App() {
         <Screens
           route={route}
           analyticsPage={state.analyticsPage}
+          passwordFor={state.passwordFor}
           setRoute={setRoute}
           kind={state.kind}
           sourceDealNumber={state.sourceDealNumber}
