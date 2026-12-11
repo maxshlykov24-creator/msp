@@ -32,6 +32,11 @@ DOCUMENT_HOST = '201.51.29.229.sslip.io'
 DOCUMENT_BASE = f'https://{DOCUMENT_HOST}/cdek'
 DOCUMENT_FIELDS = {'invoice': INVOICE, 'barcode': BARCODE}
 DOCUMENT_TOKEN = r'[A-Za-z0-9_-]{32}'
+HANDOVER_NAME = 'СДЭК. После вручения 2MY'
+HANDOVER_TEMPLATE = 15534
+# Source IDs from conversations in this tenant, including native Instagram Direct.
+HANDOVER_CHANNELS = {23495411: 'com.wazzup24.wz', 23495409: 'com.wazzup24-1',
+                     23496967: 'instagram_business'}
 MSK = dt.timezone(dt.timedelta(hours=3))
 ROOT = Path(os.environ.get('CDEK_AMO_STATE', '/var/lib/2my-cdek/amo'))
 UID = r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
@@ -223,8 +228,9 @@ class Carrier:
         return self.points[code][1]
 
 
-def delivery(entity):
-    report = carrier_result({'entity': entity})
+def delivery(entity, report=None):
+    if report is None:
+        report = carrier_result({'entity': entity})
     if report['status_error']:
         raise SyncError(report['status_error'])
     event = report['status']
@@ -274,9 +280,12 @@ def document_links(lid, owned):
 
 def desired(carrier, lid, number, owned):
     entity = carrier.order(number)
-    status, day, handed = delivery(entity)
+    report = carrier_result({'entity': entity})
+    status, day, handed = delivery(entity, report)
+    handed_at = (dt.datetime.fromisoformat(report['status']['date_time'].replace('Z', '+00:00')).timestamp()
+                 if handed else None)
     point = carrier.pickup(entity.get('delivery_point'))
-    return entity['uuid'], handed, {**document_links(lid, owned), STATUS: status, POINT: point, DATE: day}
+    return entity['uuid'], handed_at, {**document_links(lid, owned), STATUS: status, POINT: point, DATE: day}
 
 
 def fresh(api, lid):
@@ -287,7 +296,7 @@ def fingerprint(lead):
     return lead.get('pipeline_id'), lead.get('status_id'), active(lead), fields(lead)
 
 
-def write_changes(api, lead, changes, won):
+def write_changes(api, lead, changes, won, notice=None):
     if not changes and not won:
         return
     lid = lead['id']
@@ -302,6 +311,12 @@ def write_changes(api, lead, changes, won):
         body['custom_fields_values'] = [entry(fid, val) for fid, val in changes.items()]
     if won:
         body['status_id'] = WON
+    if notice:
+        # Reserve the shipment before the external write. A concurrent close or a lost
+        # PATCH response must never be interpreted as a confirmed automatic handover.
+        key, payload = notice
+        with database() as db:
+            db.execute('insert or ignore into kv values (?,?)', (key, json.dumps(payload)))
     # Reconcile a lost HTTP response before attempting another write.
     code, _ = api.req('PATCH', '/api/v4/leads/' + str(lid), body)
     after = fresh(api, lid)
@@ -310,6 +325,115 @@ def write_changes(api, lead, changes, won):
             or (won and after['status_id'] != WON)
             or any(normalized(k, af.get(k)) != v for k, v in changes.items())):
         raise SyncError('amo_write_unconfirmed_' + str(code))
+    if notice and code in (200, 204):
+        move_notice(key, payload['lead'], 'stage_pending', 'ready')
+
+
+def move_notice(key, lid, old, new, **details):
+    """Compare and set the shipment state before issuing a non-idempotent bot run."""
+    with database() as db:
+        db.execute('begin immediate')
+        row = db.execute('select v from kv where k=?', (key,)).fetchone()
+        current = json.loads(row[0]) if row else {}
+        if current.get('lead') != lid or current.get('state') != old:
+            return False
+        current.update(details, state=new, updated_at=int(time.time()))
+        db.execute('update kv set v=? where k=?', (json.dumps(current), key))
+        return True
+
+
+def handover_contact(api, job):
+    lead = crm(api, 'GET', f"leads/{job['lead']}?with=contacts")
+    contacts = lead.get('_embedded', {}).get('contacts', [])
+    main = [c['id'] for c in contacts if c.get('is_main') or len(contacts) == 1]
+    if (lead.get('id') != job['lead'] or lead.get('pipeline_id') != SALES or lead.get('status_id') != WON
+            or lead.get('is_deleted') or source(lead) != job['number']):
+        return None, 'sale_changed'
+    if len(main) != 1:
+        return None, 'no_unique_contact'
+    # Without a previous conversation some connectors initiate a new one by phone.
+    for page in range(1, 1001):
+        q = urllib.parse.urlencode({'filter[contact_id]': main[0], 'limit': 100, 'page': page})
+        data = crm(api, 'GET', 'talks?' + q)
+        talks = data.get('_embedded', {}).get('talks', [])
+        if any(t.get('contact_id') != main[0] for t in talks):
+            raise SyncError('talk_filter_mismatch')
+        if any(t.get('chat_id') and t.get('source_id') in HANDOVER_CHANNELS
+               and HANDOVER_CHANNELS[t['source_id']] == t.get('origin') for t in talks):
+            return main[0], None
+        if not data.get('_links', {}).get('next') and len(talks) < 100:
+            return None, 'no_previous_chat'
+    raise SyncError('incomplete_talk_scan')
+
+
+def dispatch_handovers(api):
+    with database() as db:
+        rows = db.execute("select k,v from kv where k like 'handover:%' and json_extract(v,'$.state')='ready' "
+                          "and coalesce(json_extract(v,'$.retry_at'),0)<=? order by rowid limit 25",
+                          (time.time(),)).fetchall()
+    for key, value in rows:
+        job = json.loads(value)
+        lid = job['lead']
+        try:
+            contact, reason = handover_contact(api, job)
+        except (SyncError, OSError, ValueError) as exc:
+            reason = exc.code if isinstance(exc, SyncError) else 'contact_read_failed'
+            move_notice(key, lid, 'ready', 'ready', reason=reason, retry_at=time.time()+300)
+            continue
+        if not contact:
+            move_notice(key, lid, 'ready', 'skipped', reason=reason)
+            continue
+        if not move_notice(key, lid, 'ready', 'requesting', contact=contact):
+            continue
+        try:
+            # Pin the recipient to the verified contact; the bot selects its last active
+            # conversation among the three configured sources.
+            code, _ = api.req('POST', f"/api/v4/bots/{job['bot']}/run",
+                              {'entity_id': contact, 'entity_type': 'contacts'})
+        except (SyncError, OSError, ValueError) as exc:
+            if isinstance(exc, SyncError) and exc.code == 'amo_http_429':
+                move_notice(key, lid, 'requesting', 'ready', reason=exc.code, retry_at=time.time()+60)
+            else:
+                move_notice(key, lid, 'requesting', 'needs_review', reason='bot_response_unknown')
+            continue
+        if code == 429:
+            move_notice(key, lid, 'requesting', 'ready', reason='amo_http_429', retry_at=time.time()+60)
+        else:
+            move_notice(key, lid, 'requesting', 'accepted' if code == 202 else 'needs_review', http=code)
+
+
+def handover_script(api):
+    template = crm(api, 'GET', f'chats/templates/{HANDOVER_TEMPLATE}')
+    greeting = 'Здравствуйте, {{contact.first_name}}!'
+    body = template.get('content', '')
+    if (template.get('account_id') != ACCOUNT or template.get('name') != HANDOVER_NAME
+            or not body.startswith(greeting + '\n\n')):
+        raise SyncError('unexpected_handover_template')
+
+    def send(text):
+        return {'handler': 'send_external_message', 'params': {
+            'message': {'type': 'external', 'text': text},
+            'recipient': {'type': 'main_contact', 'way_of_communication': 'last_active'},
+            'channels': [{'id': source_id} for source_id in HANDOVER_CHANNELS]}}
+
+    # Each branch runs exactly one send. A contact without a first name gets a plain greeting.
+    marker = '{{contact.first_name}}'
+    return [{'question': [
+        {'handler': 'condition', 'params': {'term1': marker, 'term2': '', 'operation': op,
+                                            'result': [send(text)]}}
+        for op, text in [('!=', body), ('=', 'Здравствуйте!' + body[len(greeting):])]]}]
+
+
+def bind_handover(api, bot_id):
+    bot = crm(api, 'GET', f'bots/{bot_id}')
+    if (not bot_id or bot.get('id') != bot_id or bot.get('name') != HANDOVER_NAME
+            or bot.get('settings', {}).get('active') is not True):
+        raise SyncError('unexpected_handover_bot')
+    config = get('handover_bot')
+    if config and config['id'] != bot_id:
+        raise SyncError('different_handover_bot_already_bound')
+    if not config:
+        put('handover_bot', {'id': bot_id, 'since': time.time()})
 
 
 def managed_values(saved):
@@ -346,7 +470,8 @@ def sync_one(api, carrier, lead, duplicates, apply):
         return 'empty'
     if not re.fullmatch(r'[0-9]{5,20}', number) or number in duplicates:
         raise SyncError('duplicate_or_invalid_track')
-    uid, handed, target = desired(carrier, lid, number, owned)
+    uid, handed_at, target = desired(carrier, lid, number, owned)
+    handed = handed_at is not None
     if state.get('uuid') and state['uuid'] != uid:
         raise SyncError('shipment_identity_changed')
     changes = {}
@@ -366,7 +491,12 @@ def sync_one(api, carrier, lead, duplicates, apply):
     if apply:
         state.update(number=number, uuid=uid, owned=owned, pending=changes, watch=True)
         put(lid, state)
-        write_changes(api, lead, changes, won)
+        notice = None
+        config = get('handover_bot') if won else None
+        if config and handed_at >= config['since']:
+            notice = ('handover:' + uid, {'state': 'stage_pending', 'lead': lid, 'number': number,
+                      'bot': config['id'], 'handed_at': handed_at, 'created_at': int(time.time())})
+        write_changes(api, lead, changes, won, notice)
         owned.update(changes)
         put(lid, dict(state, owned=owned, pending={}, watch=not won, stage=WON if won else lead['status_id'],
                       error='delivery_predates_lead' if before_sale else None))
@@ -639,8 +769,10 @@ def subscribe(api):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('command', choices=['preview', 'baseline', 'worker', 'subscribe', 'init', 'hold', 'release'])
+    parser.add_argument('command', choices=['preview', 'baseline', 'worker', 'subscribe', 'init', 'hold', 'release',
+                                            'handover-script', 'bind-handover', 'handover-status'])
     parser.add_argument('--lead', type=int)
+    parser.add_argument('--bot-id', type=int)
     args = parser.parse_args()
     os.umask(0o077)
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -652,7 +784,27 @@ def main():
             with key.open('x') as f:
                 f.write(secrets.token_urlsafe(32))
         return
+    if args.command == 'handover-status':
+        with database() as db:
+            counts = dict(db.execute("select json_extract(v,'$.state'),count(*) from kv "
+                                     "where k like 'handover:%' group by 1"))
+            issues = [dict(lead=j['lead'], state=j['state'], reason=j.get('reason'), http=j.get('http'))
+                      for (raw,) in db.execute("select v from kv where k like 'handover:%' "
+                                               "and json_extract(v,'$.state')!='accepted' order by rowid desc limit 100")
+                      for j in [json.loads(raw)]]
+        print(json.dumps({'bot': get('handover_bot'), 'counts': counts, 'issues': issues}))
+        return
     api, carrier = amo_client(), Carrier()
+    if args.command in ('handover-script', 'bind-handover'):
+        if crm(api, 'GET', 'account').get('id') != ACCOUNT:
+            raise SyncError('unexpected_account')
+        if args.command == 'handover-script':
+            print(json.dumps(handover_script(api), ensure_ascii=False))
+        else:
+            if not args.bot_id:
+                parser.error('--bot-id required')
+            bind_handover(api, args.bot_id)
+        return
     stages = catalog(api)
     if args.command == 'subscribe':
         return subscribe(api)
@@ -697,6 +849,7 @@ def main():
                 if full:
                     stages = catalog(api)
                 result = batch(api, carrier, stages, full, True)
+                dispatch_handovers(api)
                 if full:
                     put('completed_hour', hour)
                 if result:
