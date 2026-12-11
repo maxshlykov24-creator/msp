@@ -87,10 +87,6 @@ function isClosed(d: Deal): boolean {
   return isSuccess(d) || isFail(d) || d.stage === "Не слив";
 }
 
-function isOverdue(d: Deal, today: string): boolean {
-  return isDealOverdue(d, today);
-}
-
 function createdDay(iso: string): string {
   return iso.slice(0, 10);
 }
@@ -124,19 +120,38 @@ export function DealsBoard({
   const [attentionTasks, setAttentionTasks] = useState<Task[]>([]);
   useEffect(() => {
     let active = true;
+    let latestRequest = 0;
     const refresh = () => {
+      const request = ++latestRequest;
       setToday(new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Moscow" }).format(new Date()));
       if (!USE_MOCK) void api.get<Task[]>("/tasks").then((rows) => {
-        if (active) setAttentionTasks(rows);
+        if (active && request === latestRequest) setAttentionTasks(rows);
       }).catch(() => {});
     };
     refresh();
     const timer = window.setInterval(refresh, 30_000);
-    return () => { active = false; window.clearInterval(timer); };
+    window.addEventListener("focus", refresh);
+    window.addEventListener("kassa:tasks", refresh);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("kassa:tasks", refresh);
+    };
   }, []);
-  const myOverdue = useMemo(() => new Set(deals.filter((d) =>
-    isOverdue(d, today) && (isLogist || isDealRelevantToUser(d, user, attentionTasks))
-  ).map((d) => d.number)), [deals, today, isLogist, user, attentionTasks]);
+  const myOverdue = useMemo(() => {
+    const byDeal = new Map<number, Task[]>();
+    for (const task of attentionTasks) {
+      if (task.dealNumber == null) continue;
+      const group = byDeal.get(task.dealNumber);
+      if (group) group.push(task);
+      else byDeal.set(task.dealNumber, [task]);
+    }
+    return new Set(deals.filter((deal) => {
+      const tasks = byDeal.get(deal.number) ?? [];
+      return isDealOverdue(deal, today, tasks) && (isLogist || isDealRelevantToUser(deal, user, tasks));
+    }).map((deal) => deal.number));
+  }, [deals, today, isLogist, user, attentionTasks]);
   const [q, setQ] = useState("");
   const [kindGroup, setKindGroup] = useState<string>(initialGroup ?? "all");
   const [statusFilter, setStatusFilter] = useState<string>(
@@ -476,7 +491,7 @@ export function DealsBoard({
                   </td>
                   <td className="px-2 py-2.5 align-middle min-w-0">
                     <StageBadge stage={d.stage} className="inline-block align-middle" />
-                    {d.kind === "rental" && isOverdue(d, today) && <div className="mt-1 text-[12px] font-semibold text-red-400">Просрочена аренда</div>}
+                    {d.kind === "rental" && d.stage !== "Товар отложен" && isDealOverdue(d, today) && <div className="mt-1 text-[12px] font-semibold text-red-400">Просрочена аренда</div>}
                   </td>
                   <td className="px-2 py-2.5 align-middle min-w-0">
                     <Badge tone="gray">{FUNNEL_LABEL[d.funnel]}</Badge>

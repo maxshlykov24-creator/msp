@@ -663,7 +663,7 @@ export function DealWorkspace({
         Этап меняется в цветной плашке. Перемещение сохраняет вид заявки.
       </Hint>}
 
-      {live.kind === "rental" && isDealOverdue(live, new Intl.DateTimeFormat("en-CA", {timeZone:"Europe/Moscow"}).format(new Date())) && (
+      {live.kind === "rental" && live.stage !== "Товар отложен" && isDealOverdue(live, new Intl.DateTimeFormat("en-CA", {timeZone:"Europe/Moscow"}).format(new Date())) && (
         <p className="my-2 font-semibold text-red-400">Просрочена аренда{live.rentalTo && " · срок до " + dateRu(live.rentalTo)}</p>
       )}
       {live.syncStatus === "pending" && <p role="status" className="my-2 text-amber-300">Заявка №{live.number} сохранена в кассе. Идёт синхронизация.</p>}

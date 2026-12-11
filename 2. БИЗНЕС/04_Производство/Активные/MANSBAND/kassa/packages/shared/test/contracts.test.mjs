@@ -29,6 +29,21 @@ test("overdue remains until closed or extended; today's deadline is not overdue"
   }
 });
 
+test("a free hold is overdue until the current hold is physically released", () => {
+  const deal = { number: 10, kind: "sale", stage: "Товар отложен", paid: 0, reservedUntil: "2026-12-05" };
+  const release = { dealNumber: 10, kind: "unreserve", status: "done", completedAt: "2026-12-10T11:47:57Z", metadata: { reservedUntil: "2026-12-05" } };
+  const overdue = (tasks, changes = {}) => isDealOverdue({ ...deal, ...changes }, "2026-12-11", tasks);
+  assert.equal(overdue([release]), false);
+  assert.equal(overdue([release], { deferredUntil: deal.reservedUntil, reservedUntil: undefined }), false);
+  for (const change of [{ kind: "reserve_call" }, { status: "pending" }, { status: "cancelled" }, { dealNumber: 11 }, { metadata: {} }]) {
+    assert.equal(overdue([{ ...release, ...change }]), true);
+  }
+  assert.equal(overdue([]), true);
+  assert.equal(overdue([release], { reservedUntil: "2026-12-09" }), true);
+  assert.equal(overdue([release], { paid: 3000 }), true);
+  assert.equal(overdue([release, { ...release, kind: "reserve", completedAt: "2026-12-10T12:00:00Z" }]), true);
+});
+
 test("overdue responsibility follows consultant, call manager and pending task role/store", () => {
   const deal = { number: 100, consultant: "Анна", callManager: "Нина" };
   const user = { name: "Иван", role: "consultant", store: "На Бауманской" };

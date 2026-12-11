@@ -171,7 +171,7 @@ export function stageDateError(deal: { stage?: string; meetingDate?: string; app
 }
 
 /** Открытая заявка с истёкшим календарным сроком. Сегодня ещё не просрочка. */
-export function isDealOverdue(deal: Deal, today: string): boolean {
+export function isDealOverdue(deal: Deal, today: string, tasks: readonly Task[] = []): boolean {
   if (["Успех", "Провал", "Не слив"].includes(deal.stage)) return false;
   if (deal.moneyCancellation || (deal.kind === "rental" && (deal.rentalReturnedAt || ["returned", "closed"].includes(deal.rentalStatus ?? "")))) return false;
   const deadline = deal.stage === "Дано обещание" ? deal.actualUntil
@@ -179,7 +179,23 @@ export function isDealOverdue(deal: Deal, today: string): boolean {
     : isHoldStage(deal.stage) ? undefined
     : deal.kind === "rental" ? deal.rentalTo
     : deal.validUntil;
-  return !!deadline && deadline.slice(0, 10) < today;
+  if (!deadline || deadline.slice(0, 10) >= today) return false;
+  if (deal.stage !== "Товар отложен" || deal.paid !== 0) return true;
+
+  // Снятие относится к конкретному сроку. Повторная отложка в тот же день
+  // остаётся открытой, пока сотрудник снова не вернёт товар на полку.
+  let releasedAt = 0;
+  let reservedAt = 0;
+  for (const task of tasks) {
+    if (task.dealNumber !== deal.number || task.metadata?.reservedUntil !== deadline || task.status === "cancelled") continue;
+    if (task.kind !== "unreserve" && task.kind !== "reserve") continue;
+    if (task.status === "pending") return true;
+    const completedAt = Date.parse(task.completedAt ?? "");
+    if (!Number.isFinite(completedAt)) continue;
+    if (task.kind === "unreserve") releasedAt = Math.max(releasedAt, completedAt);
+    else reservedAt = Math.max(reservedAt, completedAt);
+  }
+  return releasedAt <= reservedAt;
 }
 
 /** Ответственный в заявке или в незакрытой задаче; руководители видят всё. */
