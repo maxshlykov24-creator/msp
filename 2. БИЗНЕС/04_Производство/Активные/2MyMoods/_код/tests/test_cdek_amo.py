@@ -100,6 +100,101 @@ class TestCdekAmo(unittest.TestCase):
         m.enqueue([100]); self.batch(False)
         self.assertEqual(self.lead()['status_id'], m.LOST)
 
+    def handover_api(self, code=202, talks=None):
+        self.lead()['_embedded'] = {'contacts': [{'id': 101, 'is_main': True}]}
+        calls = []
+        original = self.api.req
+        def request(method, path, body=None):
+            if path.startswith('/api/v4/talks?'):
+                self.assertIn('contact_id%5D=101', path)
+                return 200, {'_embedded': {'talks': talks if talks is not None else [
+                    {'contact_id': 101, 'chat_id': 'existing', 'source_id': 23496967, 'origin': 'instagram_business'}]}}
+            if path == '/api/v4/bots/555/run':
+                self.assertEqual(method, 'POST')
+                calls.append(body)
+                return code, {}
+            return original(method, path.removesuffix('?with=contacts'), body)
+        self.api.req = request
+        m.put('handover_bot', {'id': 555, 'since': 1})
+        return calls
+
+    def test_confirmed_handover_sends_only_once_to_the_verified_contact(self):
+        calls = self.handover_api()
+        self.car.data = order('DELIVERED', [1, 0])
+        self.batch(apply=False)
+        m.dispatch_handovers(self.api)
+        self.assertEqual(calls, [])
+        self.batch()
+        self.assertEqual(m.get('handover:' + UID)['state'], 'ready')
+        m.dispatch_handovers(self.api)
+        m.enqueue([100])
+        self.batch(False)
+        self.batch()
+        m.dispatch_handovers(self.api)
+        self.assertEqual(calls, [{'entity_id': 101, 'entity_type': 'contacts'}])
+        self.assertEqual(m.get('handover:' + UID)['state'], 'accepted')
+
+    def test_no_messages_on_held_manual_historical_or_failed_delivery(self):
+        calls = self.handover_api()
+        for status in ('ACCEPTED_AT_PICK_UP_POINT', 'NOT_DELIVERED'):
+            self.car.data = order(status, [0])
+            self.batch()
+        m.put('hold:100', TRACK)
+        self.car.data = order('DELIVERED', [1])
+        self.batch()
+        m.put('hold:100', '')
+        m.put('handover_bot', {'id': 555, 'since': 1893456000})
+        self.batch()
+        self.assertEqual(self.lead()['status_id'], m.WON)
+        m.put('handover_bot', {'id': 555, 'since': 1})
+        m.enqueue([100]); self.batch(False)
+        m.dispatch_handovers(self.api)
+        self.assertIsNone(m.get('handover:' + UID))
+        self.assertFalse(calls)
+
+    def test_unknown_post_is_never_repeated_across_worker_restarts(self):
+        calls = self.handover_api(code=0)
+        self.car.data = order('DELIVERED', [1])
+        self.batch()
+        m.dispatch_handovers(self.api)
+        self.assertEqual(m.get('handover:' + UID)['state'], 'needs_review')
+        m.dispatch_handovers(self.api)
+        self.assertEqual(len(calls), 1)
+
+    def test_contact_without_previous_supported_chat_is_skipped(self):
+        calls = self.handover_api(talks=[{'contact_id': 101, 'chat_id': 'other', 'source_id': 42, 'origin': 'email'}])
+        self.car.data = order('DELIVERED', [1])
+        self.batch()
+        m.dispatch_handovers(self.api)
+        self.assertFalse(calls)
+        self.assertEqual(m.get('handover:' + UID)['reason'], 'no_previous_chat')
+
+    def test_lost_stage_response_does_not_start_a_message(self):
+        calls = self.handover_api()
+        self.car.data = order('DELIVERED', [1])
+        original = self.api.req
+        def dropped(method, path, body=None):
+            result = original(method, path, body)
+            return (0, {}) if method == 'PATCH' else result
+        self.api.req = dropped
+        self.batch()
+        self.assertEqual(self.lead()['status_id'], m.WON)
+        m.dispatch_handovers(self.api)
+        self.assertFalse(calls)
+        self.assertEqual(m.get('handover:' + UID)['state'], 'stage_pending')
+
+    def test_script_uses_one_last_active_chat_and_name_fallback(self):
+        body = 'Здравствуйте, {{contact.first_name}}!\n\nТекст'
+        with patch.object(m, 'crm', return_value={'name': m.HANDOVER_NAME, 'account_id': m.ACCOUNT, 'content': body}):
+            script = m.handover_script(self.api)
+        conditions = [op['params'] for op in script[0]['question']]
+        self.assertEqual([c['operation'] for c in conditions], ['!=', '='])
+        parts = [c['result'][0]['params'] for c in conditions]
+        self.assertEqual([p['message']['text'] for p in parts], [body, 'Здравствуйте!\n\nТекст'])
+        for part in parts:
+            self.assertEqual(part['recipient'], {'type': 'main_contact', 'way_of_communication': 'last_active'})
+            self.assertEqual({c['id'] for c in part['channels']}, set(m.HANDOVER_CHANNELS))
+
     def test_removed_waybill_field_in_old_state_is_never_written_or_cleared(self):
         old = 929209
         self.batch()
