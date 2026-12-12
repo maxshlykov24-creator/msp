@@ -45,7 +45,7 @@ def test_rate_limited_workshop_source_waits_without_blocking_another(setup,monke
     engine,_,cmd=setup
     cmd('workshop.refresh',{'month':'2026-09'})
     seen=[]
-    def read(engine,month,source,env):
+    def read(engine,month,source,env,request_id):
         seen.append(source)
         raise feeds.RateLimited('/act',180)
     monkeypatch.setattr(feeds,'read_source',read)
@@ -68,7 +68,7 @@ def test_worker_recovers_only_after_lock_is_released(setup,tmp_path,monkeypatch)
             state='running' if row.data['source']=='ozon-fbo' else 'ready'
             row.data={**row.data,'state':state,'started_at':now().isoformat()}
     reads=[]
-    def read(engine,month,source,env):
+    def read(engine,month,source,env,request_id):
         reads.append(source)
         raise feeds.SourceError('Требуется доступ к актам')
     monkeypatch.setattr(feeds,'read_source',read)
@@ -104,6 +104,23 @@ def test_workshop_partial_act_checkpoint_cannot_close_month(setup,monkeypatch):
         source=next(x for x in report['sources'] if x['source']=='ozon-fbo')
         assert source['state']=='queued' and source['incomplete'] and source['units']==3
         assert len(report['receipts'])==1 and report['monthly_due'] is None
+
+def test_ozon_refresh_resumes_after_last_completed_page(tmp_path,monkeypatch):
+    from app.workshop_feeds import Reader
+    env={'KROY_SALES_CACHE':str(tmp_path),'OZON_CLIENT_ID':'seller','OZON_API_KEY':'test'}
+    calls=[]
+    def request(self,path,body):
+        calls.append(body)
+        return {'order_ids':[17],'last_id':'next'}
+    monkeypatch.setattr(Reader,'request',request)
+    path='/v3/supply-order/list'
+    first=Reader('ozon-fbo',env,('2026-11','first'))
+    assert first.read(path,{})['order_ids']==[17]
+    resumed=Reader('ozon-fbo',env,('2026-11','first'))
+    assert resumed.read(path,{})['last_id']=='next'
+    resumed.read(path,{'last_id':'next'})
+    Reader('ozon-fbo',env,('2026-11','second')).read(path,{})
+    assert calls==[{}, {'last_id':'next'}, {}]
 
 def test_workshop_sources_match_manual_act_and_payments_once(setup):
     from app.workshop_feeds import SOURCES

@@ -34,6 +34,9 @@ class RateLimited(SourceError):
     def __init__(self, path, delay):
         self.delay = delay
         self.progress = None
+        self.advanced = False
+        self.stage = {'/v3/supply-order/list':'список заявок', '/v3/supply-order/get':'состав заявок',
+                      '/v1/supply-order/act/summary/get':'список актов', '/v1/supply-order/act/product/get':'изделия в акте'}.get(path)
         super().__init__('Площадка временно ограничила чтение '+path+'.')
 
 
@@ -43,7 +46,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class Reader:
-    def __init__(self, source, env):
+    def __init__(self, source, env, request_id=None):
         self.source = source
         self.host = {'wb-fbs': 'marketplace-api.wildberries.ru', 'wb-fbo': 'supplies-api.wildberries.ru',
                      'ozon-fbo': 'api-seller.ozon.ru'}.get(source)
@@ -52,6 +55,15 @@ class Reader:
         self.opener = build_opener(NoRedirect)
         self.last = 0.0
         self.cache = Path(env['KROY_SALES_CACHE'])/'workshop-acts' if source=='ozon-fbo' and env.get('KROY_SALES_CACHE') else None
+        self.request_id = request_id
+        self.saved_pages = 0
+
+    def save_cache(self, dest, result):
+        self.cache.mkdir(mode=0o700,parents=True,exist_ok=True)
+        with NamedTemporaryFile(dir=self.cache,mode='w',delete=False) as temp:
+            json.dump(result,temp)
+        os.replace(temp.name,dest)
+        self.saved_pages+=1
 
     def act(self, path, body, revision):
         # Only accepted-document quantities and reconciliation fields are cached.
@@ -71,13 +83,29 @@ class Reader:
                    'items':[{'sku_info':{'sku':i['sku_info']['sku'],'barcode':i['sku_info'].get('barcode')},'fact_quantity':i['fact_quantity']}
                             for i in a['items']]} for a in result['supply_acts']]}
         if self.cache:
-            self.cache.mkdir(mode=0o700,parents=True,exist_ok=True)
-            with NamedTemporaryFile(dir=self.cache,mode='w',delete=False) as temp:
-                json.dump(result,temp)
-            os.replace(temp.name,dest)
+            self.save_cache(dest,result)
         return result
 
     def read(self, path, body=None, **params):
+        # Keep successful pages for this refresh. Retrying a later page after a
+        # 429 must not spend the next quota on the first page again.
+        if self.cache and self.request_id and path in ('/v3/supply-order/list','/v3/supply-order/get'):
+            month,request_date=self.request_id
+            key=[self.headers['Client-Id'],month,path,body]
+            dest=self.cache/('page-'+hashlib.sha256(json.dumps(key,sort_keys=True).encode()).hexdigest()+'.json')
+            if dest.exists():
+                saved=json.loads(dest.read_text())
+                if saved['request']==request_date:return saved['page']
+            page=self.request(path,body,**params)
+            if path.endswith('/list'):
+                page={'order_ids':page['order_ids'],'last_id':page.get('last_id')}
+            else:
+                page={'orders':[{k:o[k] for k in ('order_id','created_date','state_updated_date')} for o in page['orders']]}
+            self.save_cache(dest,{'request':request_date,'page':page})
+            return page
+        return self.request(path,body,**params)
+
+    def request(self, path, body=None, **params):
         url = 'https://' + self.host + path + ('?' + urlencode(params) if params else '')
         request = Request(url, data=json.dumps(body).encode() if body is not None else None,
                           headers={**self.headers, 'Content-Type': 'application/json'})
@@ -288,7 +316,7 @@ def ozon_fbo(rows,reader,lookup):
         if not cursor:raise SourceError('Нет продолжения списка поставок Ozon.')
 
 
-def read_source(engine,month,source,env):
+def read_source(engine,month,source,env,request_id=None):
     rows=ShipmentRows(month)
     if source=='ozon-fbs':ozon_fbs(engine,rows,str(env['OZON_CLIENT_ID']))
     elif source=='wb-fbs':
@@ -303,9 +331,11 @@ def read_source(engine,month,source,env):
         with Session(engine) as session:lookup=index(session)
         if source=='wb-fbo':wb_fbo(rows,Reader(source,env),lookup)
         else:
+            reader=Reader(source,env,request_id)
             try:
-                ozon_fbo(rows,Reader(source,env),lookup)
+                ozon_fbo(rows,reader,lookup)
             except RateLimited as err:
+                err.advanced=reader.saved_pages>0
                 if rows.counts or rows.unidentified:
                     err.progress=rows.result()
                 raise
@@ -368,18 +398,20 @@ def _run_next(engine,env,recover):
                     'error':'Загрузка прервалась повторно. Повтори загрузку или внеси приёмки по актам.'}
             e.version+=1
             return
+        request_id=(month,e.data['requested_at'])
         run=now().isoformat();e.data={**e.data,'state':'running','started_at':run,'retry_at':None,'error':None,'interruptions':interruptions};e.version+=1
     try:
-        snapshot=read_source(engine,month,source,env)
+        snapshot=read_source(engine,month,source,env,request_id)
         result={'state':'partial' if snapshot['issues'] else 'ready','snapshot':snapshot,'progress':None,'verified_at':now().isoformat(),'error':None}
     except RateLimited as err:
-        if err.progress and len(err.progress['rows'])>len(previous_progress.get('rows',[])):
+        if err.advanced or (err.progress and len(err.progress['rows'])>len(previous_progress.get('rows',[]))):
             retries=0
         if retries<6:
-            delay=max(err.delay+1,min(90*2**retries,900))
+            delay=max(err.delay+1,60 if err.advanced else min(90*2**retries,900))
             retry=now()+timedelta(seconds=delay)
+            stage=' ('+err.stage+')' if err.stage else ''
             result={'state':'queued','retry_at':retry.isoformat(),'retries':retries+1,
-                    'error':'Площадка ограничила частоту запросов. Продолжим в '+retry.astimezone(MSK).strftime('%H:%M')+' МСК.'}
+                    'error':'Площадка ограничила частоту запросов'+stage+'. Продолжим в '+retry.astimezone(MSK).strftime('%H:%M')+' МСК.'}
         else:
             result={'state':'error','error':'Площадка продолжает ограничивать чтение. Повтори загрузку позже.'}
         if err.progress:
