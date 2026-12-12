@@ -1,3 +1,4 @@
+import { moscowTodayYmd } from "@kassa/shared";
 import { DatePicker } from "../components/DatePicker";
 import { useEffect, useState, type ReactNode } from "react";
 import { BarChart3, ChevronRight, Store, Loader2, ShoppingCart } from "lucide-react";
@@ -80,17 +81,13 @@ function upt(value: number | null): string {
 
 type PeriodPreset = "day" | "week" | "month" | "year" | "custom";
 
-function ymd(date: Date): string {
-  return new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Moscow" }).format(date);
-}
-
 function presetRange(preset: PeriodPreset): { from: string; to: string } {
   const today = new Date();
-  const to = ymd(today);
+  const to = moscowTodayYmd(today);
   if (preset === "day") return { from: to, to };
   if (preset === "year") return { from: `${to.slice(0, 4)}-01-01`, to };
   const from = new Date(today.getTime() - (preset === "week" ? 6 : 29) * 86400000);
-  return { from: ymd(from), to };
+  return { from: moscowTodayYmd(from), to };
 }
 
 /** Таблица консультантов/магазинов: одна разметка на оба разреза. */

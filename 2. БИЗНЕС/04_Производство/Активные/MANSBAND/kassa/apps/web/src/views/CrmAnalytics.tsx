@@ -149,6 +149,12 @@ function CrmReport({ page }: { page: ReportPage | null }) {
   const iframe = useRef<HTMLIFrameElement>(null);
   const [date, setDate] = useState<ReportDate | null>(null);
   const [html, setHtml] = useState("");
+  const activePage = useRef(page);
+  activePage.current = page;
+  const [visitedDetail, setVisitedDetail] = useState(false);
+  const detail = page !== null && page !== "home";
+  const full = visitedDetail || detail;
+  useEffect(() => { if (detail) setVisitedDetail(true); }, [detail]);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -156,13 +162,15 @@ function CrmReport({ page }: { page: ReportPage | null }) {
     setHtml("");
     setDate(null);
     setError("");
-    api.get<{ html: string }>("/stats/crm-preview").then(report => {
-      if (active) setHtml(connectReportCalendar(report.html));
+    api.get<{ html: string }>(full ? "/stats/crm-preview" : "/stats/crm-preview?view=overview").then(report => {
+      if (!active) return;
+      const initial = activePage.current ?? "home";
+      setHtml(connectReportCalendar(report.html).replace("<html ", `<html data-kassa-page="${initial}" `));
     }).catch((err: unknown) => {
       if (active) setError(err instanceof ApiError ? err.message : "Не удалось открыть аналитику");
     });
     return () => { active = false; };
-  }, [user?.id, attempt]);
+  }, [user?.id, attempt, full]);
 
   useEffect(() => {
     function receiveReportMessage(event: MessageEvent) {

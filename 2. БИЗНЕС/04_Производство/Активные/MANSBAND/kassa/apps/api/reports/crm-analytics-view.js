@@ -27,7 +27,8 @@ function standalonePage() {
   if (target === "crm") return "general";
   return Object.hasOwn(titles, target) ? target : "home";
 }
-let page = embedded ? "home" : standalonePage();
+const initialPage = embedded && document.documentElement?.dataset?.kassaPage;
+let page = embedded ? (Object.hasOwn(titles, initialPage) ? initialPage : "home") : standalonePage();
 let actions = new Map();
 let dialogActions = new Map();
 let serial = 0;
@@ -41,6 +42,10 @@ const state = { manager: qualityManagers[0][0], kind: "week", date: meta.week.fr
 function reg(fn, dialog = false) { const key = String(++serial); (dialog ? dialogActions : actions).set(key, fn); return `data-act="${key}"`; }
 function nav(next, notifyParent = true) {
   if (!Object.hasOwn(titles, next) || next === page) return;
+  if (meta.overview && embedded && next !== "home") {
+    if (notifyParent) parent.postMessage({ type: "kassa-report-page", page: next }, "*");
+    return;
+  }
   if (!embedded && notifyParent) { location.hash = next; return; }
   if (drawer.open) closeDrawer();
   state.filterMenu = null;
@@ -252,29 +257,18 @@ window.addEventListener("message", event => {
   updateMailingOverview();
 });
 function home() {
-  const { from, to } = meta.week;
-  const period = { from, to, cut: Math.min(to, builtAt) };
-  const covered = periodCovered("results", period, meta.coverage);
-  const closed = covered ? cohort(deals, "results", period, {}) : [];
-  const logPeriod = presetBounds("week", builtAt - 1);
-  const logCovered = periodCovered("results", logPeriod, meta.coverage);
-  const logistics = chain("logistics", logisticsDefaultLane, new Set(meta.liveStages));
-  const shipped = logCovered && logisticsFunnel(deals, logisticsDefaultLane, logistics, logPeriod)
-    .analysis.find(row => row.stage === "Отправлен");
-  const logCaption = !logCovered ? "Неделя вне среза" : shipped
-    ? `На этапе «Отправлен» за неделю с ${dateFmt(logPeriod.from)}`
-    : "Этап «Отправлен» отсутствует";
-  const queue = meta.queueComplete ? queueAt(deals, builtAt) : [];
-  const trail = archivedQueue();
-  const crm = openButton("general", "entry hero", `<h2>CRM</h2><div class="cardfoot"><div><div class="big">${covered ? fmt(closed.length) : "—"}</div><div class="caption">${covered ? "завершено за прошлую неделю" : "период вне среза"}</div></div></div>`);
-  const log = openButton("log", "entry log", `<h2>Логистика</h2><div class="cardfoot"><div><div class="big">${shipped ? fmt(shipped.visited.length) : "—"}</div><div class="caption">${esc(logCaption)}</div></div></div>`);
+  const { closed, shipped, logCovered, logFrom, queue, trail } = meta.overview ?? overviewFigures(window.SNAPSHOT);
+  const logCaption = !logCovered ? "Неделя вне среза" : shipped != null
+    ? `На этапе «Отправлен» за неделю с ${dateFmt(logFrom)}` : "Этап «Отправлен» отсутствует";
+  const crm = openButton("general", "entry hero", `<h2>CRM</h2><div class="cardfoot"><div><div class="big">${closed != null ? fmt(closed) : "—"}</div><div class="caption">${closed != null ? "завершено за прошлую неделю" : "период вне среза"}</div></div></div>`);
+  const log = openButton("log", "entry log", `<h2>Логистика</h2><div class="cardfoot"><div><div class="big">${shipped != null ? fmt(shipped) : "—"}</div><div class="caption">${esc(logCaption)}</div></div></div>`);
   const sent = mailingOverview.sent == null ? "—" : fmt(mailingOverview.sent);
   const mailingCard = `<h2>Рассылки</h2><div class="cardfoot"><div><div class="big" id="mailing-overview-value">${sent}</div><div class="caption" id="mailing-overview-caption">${mailingOverviewCaption()}</div></div></div>`;
   const mailings = embedded
     ? `<button type="button" class="entry mailings" ${reg(() => parent.postMessage({ type: "kassa-report-mailings" }, "*"))}>${mailingCard}</button>`
     : `<a class="entry mailings" href="https://mansband-kassa.ru/#crm-analytics/mailings">${mailingCard}</a>`;
   return `<div class="cards overview-cards">${crm}${log}${mailings}</div>` +
-    openButton("queue", "entry wide", `<h2>Сейчас в работе</h2><div class="flex">${spark(trail.map((point) => point.ids.length))}<strong class="big">${meta.queueComplete ? fmt(queue.length) : "—"}</strong></div>`);
+    openButton("queue", "entry wide", `<h2>Сейчас в работе</h2><div class="flex">${spark(trail)}<strong class="big">${queue != null ? fmt(queue) : "—"}</strong></div>`);
 }
 function segment(key, options, target = state) {
   return `<div class="seg">${options.map(([value, label]) => {

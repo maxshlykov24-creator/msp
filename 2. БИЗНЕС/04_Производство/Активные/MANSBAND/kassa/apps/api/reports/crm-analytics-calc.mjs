@@ -965,3 +965,22 @@ function medianSampleHours(samples) {
   const hours = samples.length % 2 ? samples[mid].hours : (samples[mid - 1].hours + samples[mid].hours) / 2;
   return { hours, ids: samples.map((sample) => sample.id) };
 }
+
+/** Figures shown on the landing page, using the same cohorts as the detailed reports. */
+export function overviewFigures({ meta, deals }) {
+  const at = Date.parse(meta.builtAt);
+  const { from, to } = meta.week;
+  const period = { from, to, cut: Math.min(to, at) };
+  const closed = periodCovered("results", period, meta.coverage)
+    ? cohort(deals, "results", period, {}).length : null;
+  const week = periodBounds("week", at - 1, at, meta.timeZone, meta.weekStartsOn);
+  const logCovered = periodCovered("results", week, meta.coverage);
+  const stages = chain("logistics", "on", new Set(meta.liveStages));
+  const shipped = logCovered ? logisticsFunnel(deals, "on", stages, week)
+    .analysis.find(row => row.stage === "Отправлен")?.visited.length : null;
+  const archive = Number(meta.queueArchiveFrom);
+  const trail = meta.queueComplete && Number.isFinite(archive)
+    ? queueHistory(deals, at, meta.timeZone).filter(point => point.at >= archive).map(point => point.ids.length) : [];
+  return { closed, shipped: shipped ?? null, logCovered, logFrom: week.from,
+    queue: meta.queueComplete ? queueAt(deals, at).length : null, trail };
+}

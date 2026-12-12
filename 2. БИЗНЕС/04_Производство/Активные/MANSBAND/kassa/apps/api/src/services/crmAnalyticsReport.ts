@@ -3,6 +3,11 @@ import path from "node:path";
 
 export type CrmAnalyticsMode = "demo" | "review" | "live";
 
+interface CrmSnapshot {
+  meta?: { accepted?: boolean; timeZone?: string; builtAt?: string; week?: unknown; overview?: unknown };
+  deals?: unknown[];
+}
+
 export function analyticsDir(): string {
   return process.env.CRM_ANALYTICS_DIR || "/root/.config/mansband";
 }
@@ -11,9 +16,9 @@ export function snapshotPath(): string {
   return path.join(analyticsDir(), "crm-analytics-snapshot.json");
 }
 
-export function loadCrmSnapshot(file = snapshotPath()): { meta?: { accepted?: boolean }; deals?: unknown[] } | null {
+export function loadCrmSnapshot(file = snapshotPath()): CrmSnapshot | null {
   try {
-    const parsed = JSON.parse(readFileSync(file, "utf8")) as { meta?: { accepted?: boolean }; deals?: unknown[] };
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as CrmSnapshot;
     if (!parsed?.meta || !Array.isArray(parsed.deals)) return null;
     return parsed;
   } catch {
@@ -22,7 +27,7 @@ export function loadCrmSnapshot(file = snapshotPath()): { meta?: { accepted?: bo
 }
 
 export function renderCrmAnalytics(
-  snapshot: { meta?: { accepted?: boolean }; deals?: unknown[] } | null,
+  snapshot: CrmSnapshot | null,
   files: { shell: string; calc: string; view: string },
 ): { mode: CrmAnalyticsMode; html: string } {
   if (!snapshot) return { mode: "demo", html: files.shell };
@@ -35,7 +40,7 @@ export function renderCrmAnalytics(
   return { mode: snapshot.meta?.accepted ? "live" : "review", html };
 }
 
-export function readCrmAnalytics(file = snapshotPath()): { mode: CrmAnalyticsMode; html: string } {
+export function readCrmAnalytics(file = snapshotPath(), overview?: (snapshot: CrmSnapshot) => unknown): { mode: CrmAnalyticsMode; html: string } {
   const dir = new URL("../../reports/", import.meta.url);
   const files = {
     shell: readFileSync(new URL("crm-analytics.html", dir), "utf8"),
@@ -44,6 +49,10 @@ export function readCrmAnalytics(file = snapshotPath()): { mode: CrmAnalyticsMod
   };
   const snapshot = loadCrmSnapshot(file);
   if (!snapshot) return renderCrmAnalytics(null, files);
+  if (overview && snapshot.meta) {
+    const { accepted, timeZone, builtAt, week } = snapshot.meta;
+    return renderCrmAnalytics({ deals: [], meta: { accepted, timeZone, builtAt, week, overview: overview(snapshot) } }, files);
+  }
   const attachments = { calls: "crm-analytics-calls.json", slaIncidents: "stage-sla-incidents.json" };
   const extra: Record<string, unknown> = {};
   for (const [key, name] of Object.entries(attachments)) {

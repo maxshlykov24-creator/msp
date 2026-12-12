@@ -2,9 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { X, ScanLine } from "lucide-react";
 
-// Модалка сканера штрихкода через камеру устройства. @zxing/browser грузится
-// лениво (динамический импорт), чтобы не раздувать основной бандл — камера
-// нужна редко, а библиотека декодера довольно тяжёлая.
+type NativeDetector = { detect(video: HTMLVideoElement): Promise<Array<{ rawValue: string }>> };
+declare global {
+  interface Window { BarcodeDetector?: new () => NativeDetector }
+}
 
 export function BarcodeScannerModal({
   onDetected,
@@ -23,42 +24,99 @@ export function BarcodeScannerModal({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    let controls: { stop: () => void } | undefined;
-    let stopped = false;
-    let cancelled = false;
-
-    (async () => {
-      try {
-        const { BrowserMultiFormatReader } = await import("@zxing/browser");
-        const reader = new BrowserMultiFormatReader(undefined, { delayBetweenScanAttempts: 90, delayBetweenScanSuccess: 100 });
-        if (cancelled || !videoRef.current) return;
-        let last = "", absentSince = 0, busy = false;
-        controls = await reader.decodeFromConstraints({audio:false,video:{facingMode:{ideal:"environment"},width:{ideal:1280},height:{ideal:720}}}, videoRef.current, (result, _err, ctl) => {
-          if (cancelled || stopped) { ctl.stop(); return; }
-          if (!result) {
-            absentSince ||= performance.now();
-            if (performance.now()-absentSince >= 350) last = "";
-            return;
-          }
-          absentSince = 0;
-          const code = result.getText();
-          if (busy || (continuous && last === code)) return;
-          last = code;
-          if (!continuous) { stopped = true; ctl.stop(); }
-          busy = true;
-          void Promise.resolve(handler.current(code)).finally(() => { busy = false; });
-        });
-        if (cancelled) controls.stop();
-      } catch {
-        if (!cancelled) setError("Не удалось получить доступ к камере. Проверьте разрешения браузера.");
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-      controls?.stop();
+    const video = videoRef.current;
+    if (!video) return;
+    let closed = false;
+    let stream: MediaStream | undefined;
+    let timer: ReturnType<typeof setTimeout>;
+    const stopCamera = () => {
+      stream?.getTracks().forEach(track => track.stop());
+      if (video.srcObject === stream) video.srcObject = null;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+
+    async function start(preview: HTMLVideoElement) {
+      let detector: NativeDetector | undefined;
+      try {
+        if (window.BarcodeDetector) detector = new window.BarcodeDetector();
+      } catch { /* Some browsers expose an unavailable detector. */ }
+      const loadReader = async () => new (await import("@zxing/browser")).BrowserMultiFormatReader();
+      let reader: Awaited<ReturnType<typeof loadReader>> | undefined;
+      // Start the camera permission prompt and decoder download independently.
+      const camera = navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 720 } },
+      }).then(result => {
+        stream = result;
+        if (closed) { stopCamera(); return; }
+        preview.srcObject = result;
+        return preview.play();
+      });
+      await Promise.all([camera, detector ? undefined : loadReader().then(result => { reader = result; })]);
+      if (closed) return;
+
+      const canvas = document.createElement("canvas");
+      const context = canvas.getContext("2d", { willReadFrequently: true });
+      if (!context) throw new Error("canvas unavailable");
+      let attempt = 0, last = "", absentSince = 0;
+      async function scan() {
+        if (closed) return;
+        let code = "";
+        let checkedWholeFrame = Boolean(detector);
+        if (preview.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA && preview.videoWidth) {
+          attempt++;
+          if (detector) {
+            try { code = (await detector.detect(preview))[0]?.rawValue || ""; }
+            catch { detector = undefined; }
+          }
+          // A native detector may support only some symbologies. Also try the software reader.
+          if (!code && !closed && (!detector || attempt % 8 === 0)) {
+            reader ??= await loadReader();
+            if (closed) return;
+            const width = preview.videoWidth, height = preview.videoHeight;
+            const crop = attempt % 4 !== 0;
+            checkedWholeFrame = !crop;
+            const w = crop ? Math.round(width * 0.9) : width;
+            const h = crop ? Math.round(height * 0.48) : height;
+            if (canvas.width !== w) canvas.width = w;
+            if (canvas.height !== h) canvas.height = h;
+            context!.drawImage(preview, (width - w) / 2, (height - h) / 2, w, h, 0, 0, w, h);
+            try {
+              code = reader.decodeFromCanvas(canvas).getText();
+              // Keep using the reader that recognised this label, including on repeat scans.
+              if (code) detector = undefined;
+            }
+            catch { /* No readable barcode in this frame. */ }
+          }
+          if (closed) return;
+          if (code) {
+            absentSince = 0;
+            if (last !== code) {
+              last = code;
+              if (!continuous) stopCamera();
+              await handler.current(code);
+              if (!continuous || closed) return;
+            }
+          } else {
+            absentSince ||= performance.now();
+            if (checkedWholeFrame && performance.now() - absentSince >= 350) last = "";
+          }
+        }
+        if (!closed) timer = setTimeout(() => void scan().catch(fail), 80);
+      }
+      await scan();
+    }
+    function fail() {
+      if (closed) return;
+      closed = true;
+      stopCamera();
+      setError("Не удалось запустить сканер. Проверьте доступ к камере и откройте сканер ещё раз.");
+    }
+    void start(video).catch(fail);
+    return () => {
+      closed = true;
+      clearTimeout(timer);
+      stopCamera();
+    };
   }, [continuous]);
 
   return createPortal(
@@ -77,7 +135,10 @@ export function BarcodeScannerModal({
       {error ? (
         <div className="text-amber-300 text-sm max-w-xs text-center">{error}</div>
       ) : (
-        <video ref={videoRef} className="w-full max-w-md rounded-lg border border-white/20" muted playsInline autoPlay />
+        <div className="relative w-full max-w-md">
+          <video ref={videoRef} className="block w-full rounded-lg border border-white/20" muted playsInline autoPlay />
+          <div aria-hidden="true" className="pointer-events-none absolute inset-x-[5%] inset-y-[26%] rounded border border-white/60" />
+        </div>
       )}
       <button
         onClick={onClose}

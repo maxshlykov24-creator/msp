@@ -3,7 +3,9 @@ import { runInNewContext } from "node:vm";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { loadCrmSnapshot, renderCrmAnalytics, snapshotPath } from "../src/services/crmAnalyticsReport.ts";
+import { loadCrmSnapshot, readCrmAnalytics, renderCrmAnalytics, snapshotPath } from "../src/services/crmAnalyticsReport.ts";
+
+import { overviewFigures } from "../reports/crm-analytics-calc.mjs";
 
 const dir = new URL("../reports/", import.meta.url);
 const files = {
@@ -52,6 +54,19 @@ const snapshot = {
     duplicate: false, owner: "Менеджер", unsorted: false, laneConflict: false,
   }],
 };
+const overviewDir = mkdtempSync(path.join(tmpdir(), "crm-overview-"));
+try {
+  const file = path.join(overviewDir, "snapshot.json");
+  writeFileSync(file, JSON.stringify(snapshot));
+  const compact = readCrmAnalytics(file, overviewFigures);
+  const payload = JSON.parse(compact.html.match(/window\.SNAPSHOT=(.*?);\n/)[1]);
+  assert.deepEqual(payload.deals, []);
+  assert.deepEqual(payload.meta.overview, overviewFigures(snapshot));
+  assert.equal(payload.meta.overview.closed, 1);
+  assert.equal(compact.mode, "review");
+} finally {
+  rmSync(overviewDir, { recursive: true, force: true });
+}
 const review = renderCrmAnalytics(snapshot, files);
 assert.equal(review.mode, "review");
 assert.equal(review.html.includes("function buildDeals"), false);

@@ -1,3 +1,5 @@
+import { gzip } from "node:zlib";
+import { promisify } from "node:util";
 import { readStageSla } from "../services/stageSla.js";
 import type { FastifyInstance } from "fastify";
 import { readCrmAnalytics } from "../services/crmAnalyticsReport.js";
@@ -7,19 +9,32 @@ import { dealStoreSchema } from "@kassa/shared";
 import { appendAudit } from "../services/audit.js";
 import { summary, cashShift, closeCashShift } from "../services/stats.js";
 
+const gzipAsync = promisify(gzip);
 const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const periodSchema = z.object({ from: day.optional(), to: day.optional() });
 
 export default async function statsRoutes(app: FastifyInstance) {
-  app.get("/stats/crm-preview", { preHandler: [app.requireAdmin] }, async (req, reply) => {
+  app.get<{ Querystring: { view?: string } }>("/stats/crm-preview", { preHandler: [app.requireAdmin] }, async (req, reply) => {
     reply.header("Cache-Control", "private, no-store");
     const user = await getUserById(req.user.sub);
     if (!user || user.role !== "admin" || user.mustChangePassword) {
       return reply.code(403).send({ message: "Доступ только для администратора с действующей учётной записью" });
     }
-    const report = readCrmAnalytics();
+    const overview = req.query.view === "overview"
+      ? (await import(new URL("../../reports/crm-analytics-calc.mjs", import.meta.url).href)).overviewFigures
+      : undefined;
+    const report = readCrmAnalytics(undefined, overview);
     if (report.mode === "demo") {
       return reply.code(503).send({ message: "Срез amoCRM недоступен. Обнови отчёт после следующей синхронизации." });
+    }
+    reply.header("Vary", "Accept-Encoding");
+    const acceptsGzip = req.headers["accept-encoding"]?.split(",").some(entry => {
+      const [encoding, weight] = entry.trim().toLowerCase().split(/\s*;\s*/);
+      return encoding === "gzip" && (!weight || Number(weight.replace(/^q=/, "")) > 0);
+    });
+    if (acceptsGzip) {
+      const compressed = await gzipAsync(JSON.stringify(report), { level: 4 });
+      return reply.type("application/json").header("Content-Encoding", "gzip").send(compressed);
     }
     return report;
   });
