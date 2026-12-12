@@ -60,5 +60,5 @@ while True:
     if watch and not job and (workshop_job is None or workshop_job.done()):
         if workshop_job is not None and workshop_job.exception():
             print('Не удалось обработать запрос цеха:',type(workshop_job.exception()).__name__,flush=True)
-        workshop_job=workshop_pool.submit(run_next,engine,os.environ,'/opt/kroy-app-stage/workshop-reader.lock')
+        workshop_job=workshop_pool.submit(run_next,engine,os.environ,'/opt/kroy-app-stage/sales-cache/workshop-reader.lock')
     time.sleep(3)

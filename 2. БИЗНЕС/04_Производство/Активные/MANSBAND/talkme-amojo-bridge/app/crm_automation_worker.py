@@ -285,7 +285,7 @@ def process_event(db, c, event: Event, catalog: a.Catalog, enabled_rules: frozen
             for rule in RULES:
                 if rule.id not in enabled_rules or not applicable(rule, lead, catalog):
                     continue
-                if creation and rule.id not in ("new", "qualify", "promise"):
+                if creation and rule.id not in ("new", "qualify", "promise", "wants_visit"):
                     continue  # Native rules audited as transition-only.
                 try:
                     available, due = task_times(rule, lead, datetime.fromtimestamp(event.at, timezone.utc))
@@ -578,12 +578,9 @@ def visit_tasks(db, c, now, live_from):
         return
     settings = CalendarSettings()
     def visit_current(lead, target):
-        stores = [v.get("enum_id") for field in lead.get("custom_fields_values") or []
-                  if field["field_id"] == 3158921 for v in field.get("values") or []]
         return (messaging_allowed(lead) and not lead.get("is_deleted")
                 and (lead.get("pipeline_id"), lead.get("status_id")) in calendar_scope(settings, "wants_visit_status")
-                and calendar_date(lead, settings.approximate_date_field) == target
-                and stores in ([4765787], [4765789]))
+                and calendar_date(lead, settings.approximate_date_field) == target)
     ids = frozenset({VISIT_TASK})
     reconcile_pending(db, c, ids)
     today = now.astimezone(a.MSK).date()
@@ -613,16 +610,20 @@ def visit_tasks(db, c, now, live_from):
         task.updated_at = now
         db.commit()
     rows = db.scalars(select(Job).where(Job.rule_id == "legacy-wants_visit",
-        Job.occurrence == today.isoformat(), Job.due_at <= now,
+        Job.state != "cancelled", Job.due_at <= now,
+        Job.due_at >= datetime.combine(today, time.min, a.MSK),
         Job.due_at >= datetime.fromtimestamp(live_from, timezone.utc)))
     for row in rows:
-        key = "visit:" + today.isoformat()
+        target = date.fromisoformat(row.occurrence)
+        if target < today:
+            continue
+        key = "visit:" + row.occurrence
         prior = db.scalar(select(a.TaskExecution).where(a.TaskExecution.rule_id == VISIT_TASK,
             a.TaskExecution.lead_id == row.lead_id, a.TaskExecution.occurrence == key))
         if prior and prior.state != "planned":
             continue
         def current(lead):
-            return visit_current(lead, today)
+            return visit_current(lead, target)
         lead = c.get(f"/api/v4/leads/{row.lead_id}")
         if not current(lead) or binding_issue(lead, c.kassa_state(row.lead_id)):
             continue
@@ -639,7 +640,8 @@ def visit_tasks(db, c, now, live_from):
         legacy = any(t.get("task_type_id") == 2 and t.get("text","").strip() == OLD_VISIT_TEXT
                      and (not t.get("is_completed") or datetime.fromtimestamp(t["created_at"], a.MSK).date()==today)
                      for t in existing)
-        job = prior or a.plan_task(db, VISIT_TASK, row.lead_id, key, text=VISIT_TEXT,
+        text = VISIT_TEXT if target == today else "Уточнить время визита на " + target.strftime("%d.%m.%Y") + " и назначить точную дату встречи"
+        job = prior or a.plan_task(db, VISIT_TASK, row.lead_id, key, text=text,
             due=now+timedelta(hours=3), responsible=lead["responsible_user_id"], task_type=2,
             available_at=now)
         if legacy:
@@ -874,6 +876,11 @@ def dispatch(db, c, catalog, ids, *, cutover_at, pipelines=None):
             job.reason = "missing_required_date"
             db.commit()
             continue
+        if rule.id == "wants_visit" and a.field_date(lead, 3185681):
+            # The separate calendar obligation follows the actual visit date, even if it changes.
+            if job.state == "created":
+                a.complete_owned_task(db, job, c, "Примерная дата визита указана", preview=False)
+            continue
         if not shop_control_needed(rule.id, snapshot):
             if job.state == "created":
                 # Only a recorded completion/cancellation of the linked work
@@ -889,7 +896,9 @@ def dispatch(db, c, catalog, ids, *, cutover_at, pipelines=None):
             job.reason = "no_pending_kassa_work"
             db.commit()
             continue
-        current = lambda value: value.get("pipeline_id") == event.after["pipeline_id"] and applicable(rule, value, catalog)
+        current = lambda value: (value.get("pipeline_id") == event.after["pipeline_id"]
+                                 and applicable(rule, value, catalog)
+                                 and (rule.id != "wants_visit" or not a.field_date(value, 3185681)))
         responsible = int(lead.get("responsible_user_id") or 0)
         task_text = None
         if rule.id == "promise" and snapshot.get("bindings"):
