@@ -306,9 +306,12 @@ def record_messages(db,body):
             identity_ids.append(identity_key(str(m.get('chatType'))+':phone',incoming_phone))
         candidate_ids=set(db.scalars(select(Identity.recipient_id).where(Identity.id.in_(identity_ids))))
         category = classify(m.get('text'))
-        account = outbound_account(db, now()) if category=='unsubscribe' else None
-        verified_optout = (account and account==m.get('channelId') and m.get('chatType')=='max'
-                           and bool(incoming_phone) and 10 <= len(phone(incoming_phone)) <= 15)
+        verified_optout = False
+        if category=='unsubscribe' and incoming_phone and 10 <= len(phone(incoming_phone)) <= 15:
+            # Excluding a transport from advertising must not exclude its opt-outs.
+            routing = db.get(Control, DEAL_ROUTING)
+            source = (routing.data.get('channels') or {}).get(m.get('chatType'), {}) if routing else {}
+            verified_optout = bool(source.get('channel') and source['channel']==m.get('channelId'))
         if verified_optout:
             candidate_ids.update(db.scalars(select(Recipient.id).where(Recipient.campaign==CAMPAIGN,
                                  Recipient.person==key(incoming_phone))))
@@ -964,15 +967,21 @@ def delivery_results(db, jobs, parts, stamp):
         attempts = by_person[j.id]
         sent = {p.kind for p in attempts if p.state=='sent'}
         proof = {p.kind for p in attempts if p.message_id in delivered}
+        confirmed_positions = {p.position for p in attempts if p.kind=='text' and p.message_id in delivered}
+        delivered_bundle = any(p.kind=='photo' and p.message_id in delivered and p.position in confirmed_positions
+                               for p in attempts)
+        sent_positions = {p.position for p in attempts if p.kind=='text' and (p.state=='sent' or p.message_id in delivered)}
+        sent_bundle = any(p.kind=='photo' and (p.state=='sent' or p.message_id in delivered) and p.position in sent_positions
+                          for p in attempts)
         if 'text' in proof:
             text_receipts.add(j.id)
         if j.classification=='unsubscribe' or 'unsubscribe-'+j.person in unsubscribed:
             outcome = 'unsubscribe'
         elif j.classification=='refusal':
             outcome = 'refusal'
-        elif {'text','photo'} <= proof:
+        elif delivered_bundle:
             outcome = 'bundle_delivered'
-        elif {'text','photo'} <= (sent | proof):
+        elif sent_bundle:
             outcome = 'bundle_sent_delivery_unconfirmed'
         elif sent or proof or j.sent_at:
             outcome = 'partial_bundle'
@@ -1653,7 +1662,12 @@ def queue_status(state: str='', page: int=1, segment: int=0, search: str=''):
             query=query.where(Recipient.id.in_(live_purchases))
         elif state=='replies':query=query.where(Recipient.replied_at.is_not(None))
         elif state=='sent':query=query.where(Recipient.sent_at.is_not(None))
-        elif state=='delivered':query=query.where(Recipient.sent_at.is_not(None),Recipient.id.in_(select(Part.recipient_id).where(Part.kind=='photo',Part.state=='sent')))
+        elif state=='delivered':
+            from app.reservation_reminders import ReminderEvent
+            proven = select(Part.recipient_id).join(ReminderEvent,ReminderEvent.message_id==Part.message_id).where(
+                Part.kind.in_(('text','photo')), ReminderEvent.status.in_(('delivered','read'))).group_by(
+                Part.recipient_id,Part.position).having(func.count(Part.kind.distinct())==2)
+            query=query.where(Recipient.id.in_(proven))
         elif state=='excluded':query=query.where(Recipient.state.in_(['excluded','duplicate']))
         elif state in ('interest','refusal','unsubscribe','review'):query=query.where(Recipient.classification==state)
         elif state:query=query.where(Recipient.state==state)

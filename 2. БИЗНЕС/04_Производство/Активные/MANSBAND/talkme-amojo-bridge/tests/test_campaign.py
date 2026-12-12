@@ -893,11 +893,12 @@ def test_wrong_source_and_global_halt_prevent_even_direct_send(db,max_window,mon
     assert not n.calls and not n.c.wz.posts
 
 
-def test_unsubscribe_before_first_contact_is_durable_and_deduplicated(db, max_window):
+@pytest.mark.parametrize('transport,channel',[('max','two'),('telegram','one')])
+def test_unsubscribe_before_first_contact_is_durable_and_deduplicated(db, max_window,transport,channel):
     n, _ = max_window
     n.j.test=False
     db.commit()
-    msg={'messageId':'opt','channelId':'two','chatType':'max','chatId':'remote-id','isEcho':False,
+    msg={'messageId':'opt','channelId':channel,'chatType':transport,'chatId':'remote-id','isEcho':False,
          'dateTime':m.now().isoformat(),'contact':{'phone':n.j.snapshot['phone']},'text':'СТОП'}
     m.record_messages(db,{'messages':[msg,msg]})
     assert db.get(m.Control,'unsubscribe-'+n.j.person)
