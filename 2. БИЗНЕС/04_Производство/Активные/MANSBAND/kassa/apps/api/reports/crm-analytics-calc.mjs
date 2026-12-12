@@ -953,7 +953,7 @@ export function callbackMetrics(snapshot, period, owner) {
     reached: rows.filter(row => timely(row, row.reached)),
     pending: rows.filter(row => !timely(row, row.attempt) && row.due >= cutoff),
     expired: rows.filter(row => !timely(row, row.attempt) && row.due < cutoff),
-    unassigned: rows.filter(row => !row.owner || row.ambiguous),
+    unassigned: rows.filter(row => !row.owner || row.ambiguous || row.reviewAt <= cutoff),
     cutoff,
   };
 }

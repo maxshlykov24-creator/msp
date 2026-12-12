@@ -6,7 +6,7 @@ import {
   overdueTasks, periodBounds, periodCovered, qualOutsideTarget, queueArchiveStart, queueAt, queueHistory, stageAt, zonedParts, zonedTimeToUtc,
 } from "../reports/crm-analytics-calc.mjs";
 import { collectTouch } from "./crm-analytics-touch.mjs";
-import { makeCallSnapshot } from "./crm-analytics-calls.mjs";
+import { makeProviderSnapshot, relateCalls, providerCall } from "./crm-analytics-calls.mjs";
 import { callbackMetrics } from "../reports/crm-analytics-calc.mjs";
 
 const TZ = "Europe/Moscow";
@@ -108,6 +108,7 @@ const touchDeals = [31, 32, 33, 34, 35, 36, 37, 38].map(id => ({
   id, pipelineId: SALES, result: "Успех", created: purchaseAt * 1000, closed: purchaseAt * 1000, history: [],
 }));
 const touchOptions = {
+  callFacts:{from:0,through:purchaseAt*1000+1,facts:[]},
   testKassaNumbers: new Set(), testLeadIds: new Set(),
   readCash: async () => touchDeals.filter(({id}) => id !== 37).map(({id}) => ({
     number: id, amo_lead_id: id, created_lead: id, movement: id === 34,
@@ -125,7 +126,7 @@ const touchOptions = {
       rows = [{ entity_id: id, entity_type: "lead", type: "lead_added", created_at: purchaseAt }];
       if (id === 35) rows.push({ entity_id: id, entity_type: "lead", type: "outgoing_chat_message", created_at: purchaseAt + 5 });
     }
-    if (route === "/contacts") rows = [{ id: Number(query.query.slice(-2)) + 100,
+    if (route === "/contacts") rows = [{ id: Number(query.query.slice(-2)) + 100, created_at:purchaseAt-60,
       custom_fields_values: [{ field_code: "PHONE", values: [{ value: query.query }] }] }];
     if (route === "/contacts/132/links") rows = [{ to_entity_type: "leads", to_entity_id: 91 }];
     if (route === "/leads/91/notes") rows = [{ entity_id: 91, note_type: "call_in", created_at: purchaseAt - 3 * 365 * 86400 }];
@@ -478,18 +479,21 @@ assert.equal(overdueTasks([openTask],TZ,atMsk("01","23:59:59")+999).length,0);
 
 const callDay = Date.parse("2026-12-02T00:00:00+03:00");
 const callHour = 3600000;
-const note = (id, hours, inbound, status, kind = "contacts", entity = 1) => ({ kind, note: {
-  id, entity_id: entity, note_type: inbound ? "call_in" : "call_out",
-  created_at: (callDay + hours * callHour) / 1000, created_by: 2, responsible_user_id: 1,
-  params: { uniq: id, source: "Телфин", call_status: status, phone: "+79990000001", duration: 12 },
-} });
-const calls = makeCallSnapshot([note("a",22,true,6),note("a",22,true,6,"leads",4),note("b",23,true,6),
-  note("first",23.5,false,6),note("second",32,false,4),note("retry",33,false,4),
-  note("no-link",36,true,4),note("test",38,true,6,"leads",9)],
-{from:callDay,through:callDay + 50*callHour,testLeadIds:new Set([9])});
+const phone = "+79990000001";
+const ev = (id,h,inbound,result) => ({id,at:callDay+h*callHour,end:callDay+h*callHour+5000,
+  inbound,result,phone,external:true});
+const events = [ev("a",22,true,"answered"),ev("b",23,true,"failed"),ev("first",23.5,false,"busy"),
+  ev("second",32,false,"bridged"),ev("retry",33,false,"bridged"),ev("self",36,true,"bridged"),ev("test",38,true,"answered")];
+const notes=events.map((c,i)=>({uniq:c.id,at:c.at,inbound:c.inbound,kind:"leads",entity:c.id==="test"?9:4,owner:1,phone,noteId:i+1}));
+const matches=relateCalls(events,notes,new Set([9]));
+const {snapshot:calls,audit:callAudit}=makeProviderSnapshot(events,matches,callDay,callDay+50*callHour);
+assert.equal(callAudit.filter(r=>r.decision==="test").length,1);
+assert.equal(calls.inbound,3);
+assert.equal(calls.outgoing,3);
+assert.throws(()=>providerCall({flow:"in"}));
 const callPeriod = {from:callDay,cut:callDay + 24*callHour};
 const sameDay = callbackMetrics(calls,callPeriod,"all");
-assert.deepEqual(sameDay.missed.map(row => row.id),["in:a","in:b"]);
+assert.deepEqual(sameDay.missed.map(row => row.id),["a","b"]);
 assert.equal(sameDay.attempted.length,1);
 assert.equal(sameDay.reached.length,0);
 assert.equal(sameDay.pending.length,1);
@@ -499,3 +503,20 @@ assert.equal(new Set(sameDay.missed.flatMap(row => row.history.map(event => even
 const extendedPeriodCalls = callbackMetrics(calls, { ...callPeriod, cut: callDay + 48 * callHour }, 1);
 assert.equal(extendedPeriodCalls.attempted.length, 2);
 assert.equal(extendedPeriodCalls.reached.length, 2);
+
+const snapshotAt = (events,links=new Map()) => makeProviderSnapshot(events,links,callDay,callDay+100*callHour).snapshot;
+const opening=ev("open",12,true,"answered");
+const nextDue=callDay+47*callHour;
+const exactDeadline={...ev("deadline",47,false,"bridged"),at:nextDue};
+const onTime=snapshotAt([opening,exactDeadline]);
+assert.equal(onTime.rows[0].reached.id,"deadline");
+const late=snapshotAt([opening,{...exactDeadline,at:nextDue+1}]);
+assert.equal(late.rows[0].attempt,undefined);
+assert.equal(late.rows[0].history[0].kind,"late");
+const unknownPhone=snapshotAt([{...opening,phone:""},exactDeadline]);
+assert.equal(unknownPhone.rows[0].history.length,0);
+const ambiguousLinks=new Map([["open",{owner:1,contacts:[11]}],["other",{contacts:[12]}]]);
+const disputed=snapshotAt([opening,ev("other",35,false,"bridged")],ambiguousLinks);
+assert.equal(callbackMetrics(disputed,callPeriod,"all").unassigned.length,0);
+assert.equal(callbackMetrics(disputed,{...callPeriod,cut:nextDue},"all").unassigned.length,1);
+assert.equal(disputed.rows[0].attempt,undefined);

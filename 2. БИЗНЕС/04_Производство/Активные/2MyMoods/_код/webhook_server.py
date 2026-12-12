@@ -127,6 +127,9 @@ def parse_events(raw: bytes, content_type: str) -> list[dict]:
 def _put_out(bucket: dict, idx: str, field: str, value) -> None:
     row = bucket.setdefault(idx, {})
     if "[" in field:
+        match=re.fullmatch(r'author\]\[(id|user_id|type)',field)
+        if match:
+            row.setdefault('author',{})[match[1]]=value
         return
     row[field] = value
 
@@ -583,11 +586,7 @@ class Handler(BaseHTTPRequestHandler):
         outgoing = parse_outgoing(raw, content_type)
         try:
             for row in outgoing:
-                text=row.get('text') or ''
-                record=wazzup_in.cdek_amo.capture_template_echo
-                if str(row.get('element_type')) in ('2','lead','leads'):
-                    record('amo',[row.get('element_id')],text)
-                record('amo-contact',[row.get('contact_id')],text)
+                wazzup_in.cdek_amo.capture_amo_outgoing(row)
         except (OSError,sqlite3.Error):
             self._send(503,b'retry')
             return

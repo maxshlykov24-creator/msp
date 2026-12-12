@@ -34,7 +34,7 @@ def backfill_numbers(s):
 
 def snapshot(s, item_id, location):
     b = get_balance(s, item_id, location)
-    return {'version': b.version, 'count': '0', 'expected': str(b.free + b.reserved) if b.known else None}
+    return {'version': b.version, 'observed_at':now().isoformat(), 'count': '0', 'expected': str(b.free + b.reserved) if b.known else None}
 
 
 def scan(s, d, barcode):
@@ -87,6 +87,7 @@ def count_command(s, doc, command, p):
             require(fresh['version'] == row['version'], 'После сверки были движения. Обнови затронутую строку')
             row.pop('recount_required')
         row['count'] = str(q)
+        row['observed_at']=now().isoformat()
     elif command == 'count.resolve':
         index = p['index']
         require(type(index) is int and 0 <= index < len(d['unknown']), 'Неизвестная строка сканирования')

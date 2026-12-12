@@ -1573,7 +1573,7 @@ async function loadShips() {
       <td><span class="badge mp">${esc(r.marketplace)}</span></td>
       <td>${esc((r.kind || "").toUpperCase())}</td>
       <td class="code">${esc(r.ext_id)}</td>
-      <td>${r.ms_url ? `<a class="ms-link" href="${esc(r.ms_url)}" target="_blank" rel="noopener">печать</a>` : `<span class="mute">—</span>`}</td>
+      <td>${r.ms_url ? `<a class="ms-link" href="${esc(r.ms_url)}" target="_blank" rel="noopener">печать</a>` : `<span class="mute">${esc(r.ms_issue || "—")}</span>`}</td>
       <td>${esc(r.shipped)}</td>
       <td>${esc(r.status)}</td>
       <td class="code">${esc(r.article)}</td>

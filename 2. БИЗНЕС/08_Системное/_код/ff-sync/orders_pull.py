@@ -14,7 +14,6 @@ from db import (
     barcode_norm,
     connect,
     db_path,
-    find_cache_group,
     get_client_by_id,
     get_order_log,
     get_setting,
@@ -88,22 +87,22 @@ def resolve_product(client_id, cabinet_id, ext_key=None, barcode=None, article=N
             return sku["ms_product_id"]
     if not barcode and not article:
         return None
-    candidates = set()
-    if barcode:
-        with closing(connect()) as db:
-            candidates.update(r[0] for r in db.execute(
-                "SELECT DISTINCT ms_product_id FROM sku_map WHERE client_id=? AND ext_barcode IN (?,?) "
-                "AND coalesce(ms_product_id,'')!=''", (client_id, barcode, barcode_norm(barcode))))
-    for hit in find_cache_group(client_id, barcode=barcode, article=None if barcode else article):
-        # Across cabinets an article alone cannot establish a variant's identity.
-        if not barcode and (hit["cabinet_id"] != cabinet_id or hit["ext_article"] != article):
-            continue
-        sku = get_sku(hit["cabinet_id"], hit["ext_key"])
-        if sku and sku["client_id"] == client_id and sku["ms_product_id"]:
-            candidates.add(sku["ms_product_id"])
-        elif not barcode:
-            return None
-    return candidates.pop() if len(candidates) == 1 else None
+    with closing(connect()) as db:
+        if barcode:
+            norm = barcode_norm(barcode)
+            ids = {r[0] for r in db.execute(
+                "SELECT ms_product_id FROM sku_map WHERE client_id=? AND ext_barcode IN (?,?) "
+                "UNION SELECT m.ms_product_id FROM catalog_cache c JOIN sku_map m "
+                "ON m.client_id=c.client_id AND m.cabinet_id=c.cabinet_id AND m.ext_key=c.ext_key "
+                "WHERE c.client_id=? AND c.barcode_norm=?",
+                (client_id, barcode, norm, client_id, norm)) if r[0]}
+        else:
+            ids = {r[0] for r in db.execute(
+                "SELECT DISTINCT m.ms_product_id FROM catalog_cache c LEFT JOIN sku_map m "
+                "ON m.client_id=c.client_id AND m.cabinet_id=c.cabinet_id AND m.ext_key=c.ext_key "
+                "WHERE c.client_id=? AND c.cabinet_id=? AND c.ext_article=?",
+                (client_id, cabinet_id, article))}
+    return ids.pop() if len(ids) == 1 else None
 
 
 def already_ok(cabinet_id, ext_id):
@@ -214,6 +213,13 @@ def create_order(client, cab, kind, ext_id, positions, posting, ship_date, statu
                 with closing(connect()) as conn:
                     closed = conn.execute("SELECT max(period_to) FROM invoices WHERE client_id=? AND coalesce(ms_invoice_id,'')!=''", (client["id"],)).fetchone()[0]
                 source_day = str(moment or ship_date or "")[:10]
+                start_day = get_setting("ms-orders:verified-start")
+                if start_day and source_day < start_day and prior is not None:
+                    with closing(connect()) as conn:
+                        old = conn.execute("SELECT status_group FROM shipments WHERE cabinet_id=? AND ext_id=? AND kind=?",
+                                           (cab["id"], ext_id, kind)).fetchone()
+                    if not old or old[0] not in ("new", "assembling", "ready"):
+                        raise OrderConflict("Предпросмотр восстановления старого заказа. Требуется решение по документу.")
                 if closed and (not source_day or source_day <= closed):
                     raise OrderConflict("Заказ относится к выставленному периоду. Нужна отдельная сверка.")
                 upsert_order_log(cab["id"], ext_id, None, "передача", "", now_iso())
@@ -274,54 +280,52 @@ def pull_wb_fbs(token, date_from, strict=False, on_new=None):
     out = list(pull_wb_new(token, strict=strict))
     if on_new is not None:
         on_new(out)
-    seen = {str(o.get("id") or "") for o in out}
-    nxt = 0
-    cursors = {0}
-    ts = int(date_from.timestamp())
-    while True:
-        try:
-            r = wb_read(
-                "GET",
-                WB_BASE + "/api/v3/orders",
-                request_fn=req,
-                headers=wb_headers(token),
-                params={"limit": 1000, "next": nxt, "dateFrom": ts},
-            )
-        except Exception as exc:
-            if strict:
-                raise RuntimeError("WB FBS: неполный список, ошибка соединения") from exc
-            print("WB FBS страница оборвалась, беру что успел: %s" % exc)
-            break
-        if r.status_code != 200:
-            if strict:
+    end = int(datetime.now(timezone.utc).timestamp())
+    start = int(date_from.timestamp())
+    if start < int(since_days(90).timestamp()):
+        raise RuntimeError("WB FBS: для начала пропущенного периода нужен архив заказов")
+    seen = {str(o["id"]) for o in out}
+    while start <= end:
+        until = min(start + 29 * 86400, end)
+        nxt, cursors = 0, {0}
+        while True:
+            r = wb_read("GET", WB_BASE + "/api/v3/orders", request_fn=req, headers=wb_headers(token),
+                        params={"limit":1000,"next":nxt,"dateFrom":start,"dateTo":until})
+            if r.status_code != 200:
                 raise RuntimeError("WB FBS: неполный список, HTTP %s" % r.status_code)
-            print("WB FBS %s %s" % (r.status_code, (r.text or "")[:180]))
+            data = r.json()
+            batch = data.get("orders") if isinstance(data, dict) else None
+            if not isinstance(batch, list):
+                raise RuntimeError("WB FBS: неполный ответ, список заданий отсутствует")
+            for order in batch:
+                ext = str(order.get("id") or "") if isinstance(order, dict) else ""
+                if not ext.isdigit() or int(ext) <= 0:
+                    raise RuntimeError("WB FBS: у задания отсутствует идентификатор")
+                if ext not in seen:
+                    seen.add(ext)
+                    out.append(order)
+            nxt = data.get("next")
+            if not batch:
+                break
+            if type(nxt) is not int or nxt < 0:
+                raise RuntimeError("WB FBS: у непустой страницы отсутствует курсор")
+            if not nxt:
+                break
+            if nxt in cursors:
+                raise RuntimeError("WB FBS: повтор курсора, история не загружена целиком")
+            cursors.add(nxt)
+            time.sleep(3.1)
+        if until == end:
             break
-        data = r.json()
-        if not isinstance(data, dict) or not isinstance(data.get('orders'), list):
-            raise RuntimeError('WB FBS: неполный ответ, список заданий отсутствует')
-        batch = data.get("orders") or []
-        for order in batch:
-            ext = str(order.get("id") or "") if isinstance(order, dict) else ""
-            if not ext.isdigit() or int(ext) <= 0:
-                raise RuntimeError("WB FBS: у задания отсутствует идентификатор")
-            if ext in seen:
-                continue
-            seen.add(ext)
-            out.append(order)
-        nxt = data.get("next")
-        if not batch or not nxt:
-            break
-        if nxt in cursors:
-            raise RuntimeError('WB FBS: повтор курсора, история не загружена целиком')
-        cursors.add(nxt)
-        time.sleep(3.1)
+        start = until
     return out
 
 
 def pull_wb_fbo(token, date_from, strict=False):
     """Одна страница за попытку. Потребители делят лимит статистики и полный снимок."""
     key = hashlib.sha256(token.encode()).hexdigest()[:24]
+    if date_from.date() < since_days(90).date():
+        raise RuntimeError("WB FBO: начало окна выходит за 90 дней доступной статистики")
     start = date_from.strftime("%Y-%m-%d")
     folder = Path(db_path()).parent / "wb-stat-pages"
     folder.mkdir(exist_ok=True, mode=0o700)
@@ -663,6 +667,8 @@ def update_order_backlog(client, cab, kind, rows):
 
 
 def _run(client_id=None):
+    if not get_setting("ms-orders:verified-start"):
+        set_setting("ms-orders:verified-start", datetime.now(MSK).date().isoformat())
     ensure_projects()
     created = 0
     for cab in list_cabinets():
@@ -712,12 +718,9 @@ def _run(client_id=None):
                 pending = update_order_backlog(client, cab, kind, rows)
                 issue = "В очереди на сопоставление или сверку: %d" % pending if pending else ""
                 record_sync(cab["id"], stream, issue, len(ids))
-
-
             except Exception as exc:
                 record_sync(cab["id"], stream, str(exc))
                 print("кабинет %s %s сбой: %s" % (cab["id"], stream, exc))
-
 
     print("заказов создано: %s" % created)
     return created

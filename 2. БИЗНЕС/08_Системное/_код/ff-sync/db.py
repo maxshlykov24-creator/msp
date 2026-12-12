@@ -1223,23 +1223,18 @@ def get_order_log(cabinet_id, ext_order_id):
 
 def upsert_order_log(cabinet_id, ext_order_id, ms_order_id, result, error, created_at):
     conn = connect()
-    existing = conn.execute(
-        "SELECT id FROM orders_log WHERE cabinet_id = ? AND ext_order_id = ?",
-        (cabinet_id, ext_order_id),
-    ).fetchone()
-    if existing:
-        conn.execute(
-            "UPDATE orders_log SET ms_order_id=?, result=?, error=?, created_at=? WHERE id=?",
-            (ms_order_id, result, error, created_at, existing["id"]),
-        )
-    else:
-        conn.execute(
-            "INSERT INTO orders_log (cabinet_id, ext_order_id, ms_order_id, result, error, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (cabinet_id, ext_order_id, ms_order_id, result, error, created_at),
-        )
-    conn.commit()
-    conn.close()
+    try:
+        with conn:
+            conn.execute(
+                "INSERT INTO orders_log(cabinet_id,ext_order_id,ms_order_id,result,error,created_at) VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(cabinet_id,ext_order_id) DO UPDATE SET ms_order_id=coalesce(excluded.ms_order_id,ms_order_id), "
+                "result=excluded.result,error=excluded.error,created_at=excluded.created_at",
+                (cabinet_id, ext_order_id, ms_order_id, result, error, created_at))
+            if result == "ok" and ms_order_id:
+                conn.execute("UPDATE shipments SET ms_order_id=? WHERE cabinet_id=? AND ext_id=? AND "
+                             "coalesce(ms_order_id,'')!=?", (ms_order_id, cabinet_id, ext_order_id, ms_order_id))
+    finally:
+        conn.close()
 
 
 # Поля отправления, которые приходят с площадки. work_state сюда не входит:
@@ -1937,8 +1932,9 @@ def scanit_query(raw):
 def list_shipments(client_id=None, marketplace="", kind="", marked=None, day_from="", day_to="", query=""):
     conn = connect()
     sql = (
-        "SELECT shipments.*, clients.name AS client_name FROM shipments "
-        "JOIN clients ON clients.id = shipments.client_id WHERE 1=1"
+        "SELECT shipments.*, clients.name AS client_name, ol.result AS order_result, ol.error AS order_error FROM shipments "
+        "JOIN clients ON clients.id = shipments.client_id LEFT JOIN orders_log ol "
+        "ON ol.cabinet_id=shipments.cabinet_id AND ol.ext_order_id=shipments.ext_id WHERE 1=1"
     )
     args = []
     # отменённые храним ради вкладки «Отменены» в Сборке, но в отгрузки и выгрузку

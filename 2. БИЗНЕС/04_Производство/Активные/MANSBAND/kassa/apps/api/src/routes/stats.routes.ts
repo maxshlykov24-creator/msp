@@ -2,7 +2,7 @@ import { gzip } from "node:zlib";
 import { promisify } from "node:util";
 import { readStageSla } from "../services/stageSla.js";
 import type { FastifyInstance } from "fastify";
-import { readCrmAnalytics } from "../services/crmAnalyticsReport.js";
+import { readCrmAnalytics, readTelphinCalls } from "../services/crmAnalyticsReport.js";
 import { getUserById } from "../services/auth.js";
 import { z } from "zod";
 import { dealStoreSchema } from "@kassa/shared";
@@ -14,11 +14,17 @@ const day = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const periodSchema = z.object({ from: day.optional(), to: day.optional() });
 
 export default async function statsRoutes(app: FastifyInstance) {
-  app.get<{ Querystring: { view?: string } }>("/stats/crm-preview", { preHandler: [app.requireAdmin] }, async (req, reply) => {
+  app.get<{ Querystring: { view?: string; through?: string } }>("/stats/crm-preview", { preHandler: [app.requireAdmin] }, async (req, reply) => {
     reply.header("Cache-Control", "private, no-store");
     const user = await getUserById(req.user.sub);
     if (!user || user.role !== "admin" || user.mustChangePassword) {
       return reply.code(403).send({ message: "Доступ только для администратора с действующей учётной записью" });
+    }
+    if (req.query.view === "calls") {
+      const snapshot = readTelphinCalls();
+      if (!snapshot) return reply.code(503).send({ message: "Срез Телфин недоступен" });
+      if (String(snapshot.through) === req.query.through) return { through: snapshot.through };
+      return { through: snapshot.through, snapshot };
     }
     const overview = req.query.view === "overview"
       ? (await import(new URL("../../reports/crm-analytics-calc.mjs", import.meta.url).href)).overviewFigures

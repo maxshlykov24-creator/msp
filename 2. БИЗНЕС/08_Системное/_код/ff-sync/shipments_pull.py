@@ -10,6 +10,7 @@ from db import (
     find_cache,
     get_client_by_id,
     get_order_log,
+    get_setting,
     get_shipments_by_ext,
     init_db,
     list_cabinets,
@@ -316,7 +317,7 @@ def pull_ozon_get(headers, kind, posting_number, strict=False):
     return None
 
 
-def ozon_exemplar_marks(detail, items):
+def ozon_exemplar_marks(detail, items, bindings=False):
     """Из posting/get берём КиЗ только у соответствующего SKU."""
     by_sku = {str(i["product_id"]): i["article"] for i in items}
     block = detail.get("product_exemplars")
@@ -338,10 +339,15 @@ def ozon_exemplar_marks(detail, items):
                 if m.get("mark_type") == "mandatory_mark":
                     add_mark(m.get("mark"), values)
             for code in uniq_marks(values):
-                if code in rows and rows[code]["article"] != by_sku[sku]:
-                    raise ValueError("Ozon: один КиЗ назначен разным товарам")
-                rows[code] = {"code": code, "gtin": gtin_of(code), "article": by_sku[sku]}
-    return list(rows.values())
+                target = (int(sku), str(ex.get("exemplar_id") or ""))
+                if code in rows and rows[code] != target:
+                    raise ValueError("Ozon: один КиЗ назначен разным экземплярам")
+                rows[code] = target
+    if bindings:
+        if any(not exemplar for sku, exemplar in rows.values()):
+            raise ValueError("Ozon не подтвердил экземпляр с КиЗ")
+        return sorted([sku, exemplar, code] for code, (sku, exemplar) in rows.items())
+    return [{"code":code, "gtin":gtin_of(code), "article":by_sku[str(sku)]} for code, (sku, _) in rows.items()]
 
 
 def ozon_marks(detail):
@@ -806,14 +812,17 @@ def _run(days, client_id=None, fbs_only=False, status_cache=None):
                 if cab["marketplace"] == "wb":
                     pull = pull_wb_fbs if kind == "fbs" else pull_wb_fbo
                     handler = handle_wb_fbs if kind == "fbs" else handle_wb_fbo
+                    ledger = json.loads(get_setting("sync:%s:%s" % (cab["id"], kind)) or "{}")
+                    last = ledger.get("success")
+                    window = min(start, datetime.fromisoformat(last.replace("Z", "+00:00")) - timedelta(days=1)) if last else start
                     if kind == 'fbs':
                         def save_new(rows):
                             nonlocal fresh_saved
                             fresh_saved = stage_wb_new(client, cab, rows)
                             record_sync(cab['id'], 'fbs_new', count=len(rows))
-                        rows = pull(cab['token'], start, strict=True, on_new=save_new)
+                        rows = pull(cab['token'], window, strict=True, on_new=save_new)
                     else:
-                        rows = pull(cab["token"], start, strict=True)
+                        rows = pull(cab["token"], window, strict=True)
                     n = handler(client, cab, rows, status_cache=cached) if cached is not None else handler(client, cab, rows)
                 else:
                     headers = ozon_headers(cab["client_id_ext"], cab["token"])

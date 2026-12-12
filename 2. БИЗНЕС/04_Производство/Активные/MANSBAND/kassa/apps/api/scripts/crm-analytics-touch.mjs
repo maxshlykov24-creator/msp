@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { REPORT_PIPELINES, WON, kassaNumberFromLink } from "../reports/crm-analytics-calc.mjs";
 
 const communication = new Set([
@@ -25,9 +27,22 @@ async function cashSales() {
   } finally { await db.end({ timeout: 1 }); }
 }
 
-export async function collectTouch(deals, { amo, pages, testKassaNumbers, testLeadIds, readCash = cashSales }) {
+function loadCallFacts() {
+  try {
+    const dir = process.env.CRM_ANALYTICS_DIR || "/root/.config/mansband";
+    return JSON.parse(readFileSync(path.join(dir,"telphin-touch.json"),"utf8"));
+  } catch { return null; }
+}
+
+export async function collectTouch(deals, { amo, pages, testKassaNumbers, testLeadIds, readCash = cashSales, callFacts = loadCallFacts() }) {
   const coverage = { candidates: 0, direct: 0, workflow: 0, prior: 0, unknown: 0, checkedAt: new Date().toISOString() };
   const incomplete = {};
+  const byPhone = new Map();
+  for (const fact of callFacts?.facts ?? []) {
+    const rows = byPhone.get(fact.phone) ?? [];
+    rows.push(fact);
+    byPhone.set(fact.phone, rows);
+  }
   function unknown(reason) {
     incomplete[reason] = (incomplete[reason] ?? 0) + 1;
     return "unknown";
@@ -106,6 +121,11 @@ export async function collectTouch(deals, { amo, pages, testKassaNumbers, testLe
     const found = await complete("/contacts", "contacts", { query, with: "leads" });
     const exact = found.filter(contact => contactPhones(contact).includes(number));
     if (!primary || !exact.some(contact => contact.id === primary.id)) return unknown("contact_identity");
+    const priorCalls = (byPhone.get(number) ?? []).filter(f => f.at < close * 1000);
+    const identified = f => f.link?.kind === "leads" && f.link.id === id ||
+      (f.contacts ?? []).length === 1 && f.contacts[0] === primary.id;
+    if (priorCalls.some(identified) || exact.length === 1 &&
+        priorCalls.some(f => !f.contacts?.length && !f.link)) return "prior";
     const priorLeads = new Set();
     for (const contact of exact) {
       const cid = Number(contact.id);
@@ -140,6 +160,9 @@ export async function collectTouch(deals, { amo, pages, testKassaNumbers, testLe
       }
     }
     if (incomplete) return unknown("old_lead_unavailable");
+    if (exact.length !== 1 || priorCalls.length) return unknown("shared_phone");
+    if (!callFacts || callFacts.through < close*1000 || !exact[0].created_at ||
+        callFacts.from > Math.min(exact[0].created_at, live.created_at)*1000) return unknown("call_coverage");
     return cashCreated ? "direct" : unknown("cash_creation");
   }
 

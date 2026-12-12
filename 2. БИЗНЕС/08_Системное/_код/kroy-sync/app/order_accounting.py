@@ -160,7 +160,7 @@ def covered_by_initial_count(s,market,ledger):
     if any(Decimal(r['quantity']) for r in ledger['reserved']):return False
     observations=[h['at'] for h in market.get('history',[]) if h['status'] in ('shipping','pickup','delivered','returned')]
     if not observations:return False
-    handed=datetime.fromisoformat(min(observations))
+    handed=datetime.fromisoformat(market.get('handed_at') or min(observations))
     initial = initial_times(s, ledger['location'])
     return bool(ledger['lines']) and all(
         line['item_id'] in initial and initial[line['item_id']] >= handed
@@ -184,7 +184,7 @@ def initial_times(s,location):
     for c in s.scalars(select(Entity).where(Entity.kind=='count',Entity.data['status'].as_string()=='posted',Entity.data['location'].as_string()==location)):
         if not c.data.get('posted_at'):continue
         for iid,row in c.data['items'].items():
-            if 'expected' in row and row['expected'] is None:add(iid,datetime.fromisoformat(c.data['posted_at']))
+            if 'expected' in row and row['expected'] is None:add(iid,datetime.fromisoformat(row.get('observed_at') or c.data['posted_at']))
     return dates
 
 

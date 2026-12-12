@@ -1,7 +1,8 @@
 """Apply one reviewed set of physical stock and frozen-quantity changes."""
 from decimal import Decimal
+from datetime import datetime, timezone
 from sqlalchemy import select
-from .db import Document, Entity, uid
+from .db import Document, Entity, Movement, uid, now
 from .service import require, get_item, get_balance, move, quantity, create_entity, save
 
 
@@ -9,6 +10,17 @@ def apply_changes(s, doc, payload):
     location, rows = payload.get('location'), payload.get('rows')
     require(isinstance(location, str) and location.strip() and ':' not in location, 'Выбери склад учёта', 422)
     require(isinstance(rows, list) and 0 < len(rows) <= 500, 'Выбери позиции', 422)
+    as_of = payload.get('as_of')
+    if as_of or payload.get('source')=='excel':
+        try:
+            counted = datetime.fromisoformat(as_of)
+        except (ValueError, TypeError):
+            require(False,'Укажи дату и время фактического подсчёта',422)
+        require(counted.tzinfo is not None and counted <= now(), 'Проверь время подсчёта',422)
+        changed_items = set(s.scalars(select(Movement.item_id).join(Document,Document.id==Movement.document_id).where(
+            Movement.location==location, Movement.item_id.in_([r['item_id'] for r in rows]),
+            Document.created_at>counted.astimezone(timezone.utc))))
+        require(not changed_items,'После подсчёта были движения. Сверь затронутые позиции и внеси актуальный пересчёт')
     seen, changes = set(), []
     for row in rows:
         item = get_item(s, row['item_id'])

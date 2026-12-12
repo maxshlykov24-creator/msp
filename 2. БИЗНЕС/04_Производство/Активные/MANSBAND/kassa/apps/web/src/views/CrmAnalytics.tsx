@@ -176,6 +176,13 @@ function CrmReport({ page }: { page: ReportPage | null }) {
     function receiveReportMessage(event: MessageEvent) {
       const source = iframe.current?.contentWindow;
       if (!source || event.source !== source) return;
+      if (event.data?.type === "kassa-report-calls") {
+        const through = Number(event.data.through) || 0;
+        api.get<{ snapshot?: unknown; through: number }>(`/stats/crm-preview?view=calls&through=${through}`)
+          .then(result => { if (iframe.current?.contentWindow === source) source.postMessage({ type: "kassa-report-calls-data", ...result }, "*"); })
+          .catch(() => { if (iframe.current?.contentWindow === source) source.postMessage({ type: "kassa-report-calls-data", failed: true }, "*"); });
+        return;
+      }
       if (event.data?.type === "kassa-report-sla") {
         const day = event.data.day;
         if (day !== "" && !validDay(day)) return;

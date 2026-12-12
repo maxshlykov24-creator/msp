@@ -732,7 +732,7 @@ def product_marked(row):
     return False
 
 
-def missing_mark_note(rows, moved=None):
+def missing_mark_note(rows, moved=None, bindings=None):
     """Текст отказа, если маркированный товар идёт дальше без кодов. Пусто, если можно.
 
     `moved` собирает отправления, которые Ozon уже увёл со сборки. Их статус
@@ -752,6 +752,11 @@ def missing_mark_note(rows, moved=None):
                     moved.append({"id": row["id"], "note": line})
                     continue
                 raise KizError(line)
+            if bindings is not None and "_remote_products" in remote:
+                products = remote["_remote_products"]
+                bindings[row["id"]] = sorted([int(p["product_id"]), str(ex["exemplar_id"]), m["mark"]]
+                    for p in products for ex in p["exemplars"] for m in _ozon_exemplar(ex)["marks"]
+                    if m["mark_type"] == "mandatory_mark")
             pair_code, pair_ext = _pair_who(row, cab)
             for mark in remote.get('_remote_marks') or []:
                 note = gtin_pairs.ship_stop(

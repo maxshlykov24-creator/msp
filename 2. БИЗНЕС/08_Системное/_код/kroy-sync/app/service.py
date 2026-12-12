@@ -475,16 +475,12 @@ def dispatch(s, doc, command, p):
         from . import workshop
         return (workshop.record if command=='workshop.record' else workshop.close)(s,doc,p)
     if command == 'finance.record':
-        require(p['kind'] in ('advance', 'payment', 'rate', 'correction'), 'Неизвестная финансовая запись', 422)
-        q = quantity(p['amount'], positive=False)
-        require(q == q.quantize(Decimal('.01')), 'Деньги: не более двух знаков', 422)
-        require(p['kind'] == 'correction' or q > 0, 'Нужна положительная сумма', 422)
-        require(p.get('effective_date'), 'Укажи дату действия', 422)
-        from datetime import date
-        date.fromisoformat(p['effective_date'])
-        require(not s.get(Entity,'workshop:'+p['effective_date'][:7]),'Месяц уже закрыт')
-        e = create_entity(s, doc, 'finance', {**p, 'amount': str(q), 'calculation_status': 'rules_pending'})
-        return {'id': e.id, 'final_payable': None, 'message': 'Правила расчёта цеха не подтверждены'}
+        from . import workshop
+        require(p.get('kind') in ('advance','payment','rate','correction'),'Неизвестная финансовая запись',422)
+        legacy = dict(p)
+        legacy.setdefault('reference', s.get(Document,doc).reason)
+        result=workshop.record(s,doc,legacy)
+        return {**result,'final_payable':None,'message':'Запись сохранена в ведомости цеха'}
     raise DomainError('Команда не реализована', 422)
 
 

@@ -152,13 +152,28 @@ def source(lead):
     return str(vals[0].get('value') or '').strip() if len(vals) == 1 else ('#ambiguous' if vals else '')
 
 
-def missing_shipment_track(lead):
-    if lead.get('status_id') != SHIPPED or source(lead):
-        return False
+def shipping_via_cdek(lead):
     methods = [str(v.get('value') or '').strip().casefold()
                for f in lead.get('custom_fields_values') or [] if f.get('field_id') == SHIPPING_METHOD
                for v in f.get('values') or []]
-    return any('сдэк' in val or 'cdek' in val for val in methods)
+    return len(methods) == 1 and ('сдэк' in methods[0] or 'cdek' in methods[0])
+
+
+def missing_shipment_track(lead):
+    return lead.get('status_id') == SHIPPED and not source(lead) and shipping_via_cdek(lead)
+
+
+def linked_order(lead):
+    ids = {
+        match.lower()
+        for f in lead.get('custom_fields_values') or []
+        if f.get('field_id') in (929049, 929081)
+        for v in f.get('values') or []
+        for match in re.findall(UID, str(v.get('value', '')), re.I)
+    }
+    if len(ids) > 1:
+        return 'ambiguous'
+    return next(iter(ids), '')
 
 
 def open_shipments(api, stages, missing=None):
@@ -333,7 +348,12 @@ def write_changes(api, lead, changes, won, notice=None):
         key, payload = notice
         with database() as db:
             db.execute('begin immediate')
-            existing = db.execute("select k from kv where k like 'handover:%' and json_extract(v,'$.lead')=? and coalesce(json_extract(v,'$.pilot'),0)=0 limit 1", (lid,)).fetchone()
+            order_id=payload.get('order') or ''
+            if order_id=='ambiguous':
+                order_id=''
+            existing=db.execute("select k from kv where k like 'handover:%' and "
+                                "(json_extract(v,'$.lead')=? or (?!='' and json_extract(v,'$.order')=?)) and "
+                                "coalesce(json_extract(v,'$.pilot'),0)=0 limit 1",(lid,order_id,order_id)).fetchone()
             if existing is None:
                 db.execute('insert or ignore into kv values (?,?)', (key, json.dumps(payload)))
     # Reconcile a lost HTTP response before attempting another write.
@@ -382,6 +402,7 @@ def message_text(api, name=''):
 
 def workspace_env():
     import importlib.util
+
     path = Path(__file__).with_name('lib.py')
     if not path.is_file():
         path = Path('/opt/2my/_код/lib.py')
@@ -395,9 +416,12 @@ def wz_request(method, path, body=None):
     key = workspace_env().get('WAZZUP_API_KEY')
     if not key:
         raise SyncError('wazzup_key_missing')
-    req = urllib.request.Request('https://api.wazzup24.com/v3/' + path,
-              data=json.dumps(body, ensure_ascii=False).encode() if body is not None else None,
-              method=method, headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'})
+    req = urllib.request.Request(
+        'https://api.wazzup24.com/v3/' + path,
+        data=json.dumps(body, ensure_ascii=False).encode() if body is not None else None,
+        method=method,
+        headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'},
+    )
     try:
         with urllib.request.build_opener(NoRedirect()).open(req, timeout=15) as res:
             return res.status, json.load(res)
@@ -408,59 +432,162 @@ def wz_request(method, path, body=None):
             return exc.code, {}
 
 
+def report_missing_tracks(api):
+    now = time.time()
+    for lid in get('missing_tracks', []):
+        key = 'missing-track-note:' + str(lid)
+        prev = get(key, {})
+        if prev.get('recorded') or prev.get('retry_at', 0) > now:
+            continue
+        # Recheck the live record immediately before a manager-facing write.
+        if not missing_shipment_track(fresh(api, lid)):
+            continue
+        text = (
+            'СДЭК · Для проверки вручения нужен трек-номер. '
+            'Внесите номер накладной этого заказа в поле «Трек-номер».'
+        )
+        notes = notes_for(api, lid)
+        if any(n.get('params', {}).get('text') == text for n in notes):
+            put(key, {'recorded': True})
+            continue
+        put(key, {'attempted': True, 'retry_at': now + 600})
+        if not prev.get('attempted'):
+            crm(api, 'POST', f'leads/{lid}/notes', [{'note_type': 'common', 'params': {'text': text}}])
+            if any(n.get('params', {}).get('text') == text for n in notes_for(api, lid)):
+                put(key, {'recorded': True})
+
+
+def whatsapp_consent(api, job, phone):
+    if get('wa-consent:' + str(job['contact'])) == phone:
+        return True
+    # A manager can record an actual opt-in in the specific deal. The number is
+    # included so changing the contact's phone cannot transfer a previous opt-in.
+    marker = 'Клиент разрешил написать в WhatsApp по заказу на номер +' + phone
+    return any(
+        n.get('entity_id') == job['lead']
+        and n.get('created_by', 0) > 0
+        and (n.get('params') or {}).get('text', '').strip() == marker
+        for n in notes_for(api, job['lead'])
+    )
+
+
 def has_handover_text(text):
-    return (isinstance(text, str) and text.startswith('Здравствуйте')
-            and 'Надеемся, ваше новое изделие 2MY' in text and 'ценн' in text
-            and text.rstrip().endswith('команда 2MY'))
+    return (
+        isinstance(text, str)
+        and text.startswith('Здравствуйте')
+        and 'Надеемся, ваше новое изделие 2MY' in text
+        and 'ценн' in text
+        and text.rstrip().endswith('команда 2MY')
+    )
 
 
 def echo_key(kind, identity):
-    return 'template-echo:'+hashlib.sha256((kind+':'+str(identity)).encode()).hexdigest()
+    return 'template-echo:' + hashlib.sha256((kind + ':' + str(identity)).encode()).hexdigest()
 
 
 def capture_template_echo(kind, ids, text):
     if not has_handover_text(text):
         return False
     for identity in set(str(i) for i in ids if i):
-        put(echo_key(kind,identity),int(time.time()))
+        put(echo_key(kind, identity), int(time.time()))
     return True
+
+
+def capture_amo_outgoing(row):
+    text = row.get('text') or ''
+    if not has_handover_text(text):
+        return
+    if not str(row.get('contact_id', '')).isdigit():
+        return
+    cid = int(row['contact_id'])
+    lid = (
+        int(row['element_id'])
+        if str(row.get('element_id', '')).isdigit() and str(row.get('element_type')) in ('2', 'lead', 'leads')
+        else None
+    )
+    # Keep only verified bot echoes for reconciliation. A user's own outgoing
+    # template with the same text blocks automation for this order.
+    author = row.get('author') or {}
+    if (
+        lid
+        and isinstance(author, dict)
+        and author.get('type') in ('bot', 'robot')
+        and not author.get('user_id')
+    ):
+        with database() as db:
+            db.execute('begin immediate')
+            matches = db.execute(
+                "select k,v from kv where k like 'handover:%' and json_extract(v,'$.lead')=? "
+                "and json_extract(v,'$.contact')=? and json_extract(v,'$.channel')=? "
+                "and json_extract(v,'$.state') in ('requesting','waiting')",
+                (lid, cid, IG),
+            ).fetchall()
+            if len(matches) == 1:
+                key, raw = matches[0]
+                job = json.loads(raw)
+                if (
+                    str(row.get('talk_id')) == str(job['history']['talk'])
+                    and row.get('origin') == HANDOVER_CHANNELS[IG]
+                    and str(row.get('created_at', '')).isdigit()
+                    and int(row['created_at']) >= job['started_at'] - 2
+                    and row.get('id')
+                ):
+                    job['amo_message_id'] = str(row['id'])
+                    db.execute('update kv set v=? where k=?', (json.dumps(job), key))
+                    return
+    capture_template_echo('amo', [lid], text)
+    capture_template_echo('amo-contact', [cid], text)
 
 
 def handover_echo(msg):
     if has_handover_text(msg.get('text')):
         return True
-    mid=msg.get('messageId') or msg.get('id')
-    if not mid or not re.fullmatch(UID,str(mid)):
+    mid = msg.get('messageId') or msg.get('id')
+    if not mid or not re.fullmatch(UID, str(mid)):
         return False
     with database() as db:
-        return bool(db.execute("select 1 from kv where k like 'handover:%' and "
-                               "json_extract(v,'$.message_id')=? limit 1",(mid,)).fetchone())
+        return bool(
+            db.execute(
+                "select 1 from kv where k like 'handover:%' and json_extract(v,'$.message_id')=? limit 1",
+                (mid,),
+            ).fetchone()
+        )
 
 
 def record_receipts(body):
     # Called synchronously before HTTP acknowledgement, including when the send
     # response has not arrived yet. Store only transport IDs, not chat content.
     for msg in body.get('messages') or []:
-        if isinstance(msg,dict) and msg.get('channelId') in WZ_CHANNELS.values() and (
-                msg.get('isEcho') is True or msg.get('status') in ('sent','delivered','read','outbound')):
-            capture_template_echo('wz',[msg.get('chatId'),(msg.get('contact') or {}).get('phone')],msg.get('text'))
+        if (
+            isinstance(msg, dict)
+            and msg.get('channelId') in WZ_CHANNELS.values()
+            and (msg.get('isEcho') is True or msg.get('status') in ('sent', 'delivered', 'read', 'outbound'))
+        ):
+            capture_template_echo(
+                'wz', [msg.get('chatId'), (msg.get('contact') or {}).get('phone')], msg.get('text')
+            )
     statuses = list(body.get('statuses') or [])
-    statuses.extend(m for m in body.get('messages') or [] if isinstance(m, dict)
-                    and m.get('status') in ('sent','delivered','read','error'))
+    statuses.extend(
+        m
+        for m in body.get('messages') or []
+        if isinstance(m, dict) and m.get('status') in ('sent', 'delivered', 'read', 'error')
+    )
     if not statuses:
         return
     with database() as db:
         db.execute('begin immediate')
-        if not db.execute("select 1 from kv where k like 'handover:%' and "
-                          "json_extract(v,'$.state') in ('requesting','waiting','sent','needs_review') limit 1").fetchone():
+        if not db.execute(
+            "select 1 from kv where k like 'handover:%' and "
+            "json_extract(v,'$.state') in ('requesting','waiting','sent','needs_review') limit 1"
+        ).fetchone():
             return
         now = time.time()
-        db.execute("delete from kv where k like 'receipt:%' and json_extract(v,'$.at')<?", (now-7*86400,))
+        db.execute("delete from kv where k like 'receipt:%' and json_extract(v,'$.at')<?", (now - 7 * 86400,))
         for s in statuses:
             if not isinstance(s, dict):
                 continue
             mid, status = s.get('messageId'), s.get('status')
-            if not re.fullmatch(UID, str(mid or '')) or status not in ('sent','delivered','read','error'):
+            if not re.fullmatch(UID, str(mid or '')) or status not in ('sent', 'delivered', 'read', 'error'):
                 continue
             key = 'receipt:' + mid
             old = db.execute('select v from kv where k=?', (key,)).fetchone()
@@ -469,7 +596,7 @@ def record_receipts(body):
             facts[status] = True
             if status == 'error':
                 err = s.get('error') or {}
-                facts['code'] = str(err.get('error','') if isinstance(err,dict) else '')[:100].upper()
+                facts['code'] = str(err.get('error', '') if isinstance(err, dict) else '')[:100].upper()
             db.execute('insert or replace into kv values (?,?)', (key, json.dumps(facts)))
 
 
@@ -492,35 +619,44 @@ def one_phone(contact):
 
 
 def deal_contact(api, job):
-    lead = crm(api,'GET',f"leads/{job['lead']}?with=contacts")
-    if (lead.get('id') != job['lead'] or lead.get('pipeline_id') != SALES or lead.get('is_deleted')
-            or (not job.get('pilot') and (lead.get('status_id') != WON or source(lead) != job['number']))):
+    lead = crm(api, 'GET', f'leads/{job["lead"]}?with=contacts')
+    if (
+        lead.get('id') != job['lead']
+        or lead.get('pipeline_id') != SALES
+        or lead.get('is_deleted')
+        or (not job.get('pilot') and (lead.get('status_id') != WON or source(lead) != job['number']))
+    ):
         raise SyncError('sale_changed')
-    contacts = lead.get('_embedded',{}).get('contacts',[])
-    main = [c['id'] for c in contacts if c.get('is_main') or len(contacts)==1]
-    if len(main)!=1:
+    contacts = lead.get('_embedded', {}).get('contacts', [])
+    main = [c['id'] for c in contacts if c.get('is_main') or len(contacts) == 1]
+    if len(main) != 1:
         raise SyncError('no_unique_contact')
-    person = crm(api,'GET',f'contacts/{main[0]}?with=leads')
+    person = crm(api, 'GET', f'contacts/{main[0]}?with=leads')
     if person.get('id') != main[0] or (job.get('contact') and person['id'] != job['contact']):
         raise SyncError('contact_changed')
-    return lead,person
+    return lead, person
 
 
-def talk_history(api, lid, cid):
+def talk_history(api, lid, cid, ignore=()):
     talks = {}
     instagram_chats = set()
     for page in range(1, 101):
-        data=crm(api,'GET',f'talks?filter[contact_id]={cid}&limit=100&page={page}')
-        rows=data.get('_embedded',{}).get('talks',[])
+        data = crm(api, 'GET', f'talks?filter[contact_id]={cid}&limit=100&page={page}')
+        rows = data.get('_embedded', {}).get('talks', [])
         for t in rows:
-            if t.get('contact_id')!=cid:
+            if t.get('contact_id') != cid:
                 raise SyncError('talk_filter_mismatch')
-            if t.get('source_id')==IG and t.get('chat_id'):
+            if t.get('source_id') == IG and t.get('chat_id'):
                 instagram_chats.add(t['chat_id'])
-            if (t.get('entity_id')==lid and t.get('entity_type') in ('lead','leads') and t.get('chat_id')
-                    and t.get('source_id') in HANDOVER_CHANNELS and t.get('origin')==HANDOVER_CHANNELS[t['source_id']]):
-                talks[t['talk_id']]=t
-        if not data.get('_links',{}).get('next') and len(rows)<100:
+            if (
+                t.get('entity_id') == lid
+                and t.get('entity_type') in ('lead', 'leads')
+                and t.get('chat_id')
+                and t.get('source_id') in HANDOVER_CHANNELS
+                and t.get('origin') == HANDOVER_CHANNELS[t['source_id']]
+            ):
+                talks[t['talk_id']] = t
+        if not data.get('_links', {}).get('next') and len(rows) < 100:
             break
     else:
         raise SyncError('incomplete_talk_scan')
@@ -528,292 +664,421 @@ def talk_history(api, lid, cid):
         raise SyncError('no_previous_chat')
     # amo's combined entity and chat-event filters omit actual messages in this
     # tenant. Scan the time-ordered chat events and verify both deal and talk.
-    lower=min(int(t['created_at']) for t in talks.values())
+    lower = min(int(t['created_at']) for t in talks.values())
+    upper = int(time.time())
     latest = {}
     inbound_ig = {}
-    for typ in ('incoming_chat_message','outgoing_chat_message'):
-        last_stamp=None
+    for typ in ('incoming_chat_message', 'outgoing_chat_message'):
+        last_stamp = None
         for page in range(1, 101):
-            data=crm(api,'GET',f'events?filter[type]={typ}&filter[created_at][from]={lower}&limit=100&page={page}')
-            rows=data.get('_embedded',{}).get('events',[])
+            data = crm(
+                api,
+                'GET',
+                f'events?filter[type]={typ}&filter[created_at][from]={lower}&filter[created_at][to]={upper}&limit=100&page={page}',
+            )
+            rows = data.get('_embedded', {}).get('events', [])
             for e in rows:
-                stamp=e['created_at']
-                if e.get('type')!=typ or (last_stamp is not None and stamp>last_stamp):
+                stamp = e['created_at']
+                if e.get('type') != typ or (last_stamp is not None and stamp > last_stamp):
                     raise SyncError('message_history_order_unknown')
-                last_stamp=stamp
-                if e.get('entity_type')!='lead' or e.get('entity_id')!=lid:
+                last_stamp = stamp
+                if e.get('entity_type') != 'lead' or e.get('entity_id') != lid:
                     continue
                 for val in e.get('value_after') or []:
-                    msg=val.get('message',{}); t=talks.get(msg.get('talk_id'))
-                    if not t or msg.get('origin')!=t['origin']:
+                    msg = val.get('message', {})
+                    t = talks.get(msg.get('talk_id'))
+                    if (
+                        not t
+                        or msg.get('origin') != t['origin']
+                        or (typ == 'outgoing_chat_message' and msg.get('id') in ignore)
+                    ):
                         continue
-                    marker=(stamp,t['talk_id'],str(msg.get('id') or ''))
+                    marker = (stamp, t['talk_id'], str(msg.get('id') or ''))
                     if not marker[2]:
                         raise SyncError('message_identity_unknown')
-                    old=latest.get(t['talk_id'])
-                    if old is None or stamp>old[0]:
-                        latest[t['talk_id']]=marker
-                    if typ=='incoming_chat_message' and t['source_id']==IG:
-                        inbound_ig[t['talk_id']]=max(stamp,inbound_ig.get(t['talk_id'],0))
-            if not data.get('_links',{}).get('next') and len(rows)<100:
+                    old = latest.get(t['talk_id'])
+                    if old is None or stamp > old[0]:
+                        latest[t['talk_id']] = marker
+                    if typ == 'incoming_chat_message' and t['source_id'] == IG:
+                        inbound_ig[t['talk_id']] = max(stamp, inbound_ig.get(t['talk_id'], 0))
+            if not data.get('_links', {}).get('next') and len(rows) < 100:
                 break
             # Once the newest matching event and its timestamp ties are behind
             # us, older rows of this stream cannot change the chosen channel.
-            if latest and last_stamp < max(v[0] for v in latest.values()) and (
-                    typ=='outgoing_chat_message' or not any(t['source_id']==IG for t in talks.values())
-                    or all(tid in inbound_ig for tid,t in talks.items() if t['source_id']==IG)):
+            if (
+                latest
+                and last_stamp < max(v[0] for v in latest.values())
+                and (
+                    typ == 'outgoing_chat_message'
+                    or not any(t['source_id'] == IG for t in talks.values())
+                    or all(tid in inbound_ig for tid, t in talks.items() if t['source_id'] == IG)
+                )
+            ):
                 break
         else:
             raise SyncError('incomplete_message_history')
     if not latest:
         raise SyncError('no_verified_messages')
-    newest=max(v[0] for v in latest.values())
-    last=[v for v in latest.values() if v[0]==newest]
-    if len(last)!=1:
+    newest = max(v[0] for v in latest.values())
+    last = [v for v in latest.values() if v[0] == newest]
+    if len(last) != 1:
         raise SyncError('ambiguous_last_chat')
-    stamp,tid,mid=last[0]
-    if talks[tid]['source_id']==IG and len(instagram_chats)!=1:
+    stamp, tid, mid = last[0]
+    if talks[tid]['source_id'] == IG and len(instagram_chats) != 1:
         raise SyncError('multiple_instagram_recipient_chats')
-    return {'source':talks[tid]['source_id'],'talk':tid,'message':mid,
-            'at':stamp,'ig_in':inbound_ig.get(tid,0)}
+    return {
+        'source': talks[tid]['source_id'],
+        'talk': tid,
+        'message': mid,
+        'at': stamp,
+        'ig_in': inbound_ig.get(tid, 0),
+    }
 
 
-def notes_for(api,lid):
-    rows=[]
-    for page in range(1,101):
-        data=crm(api,'GET',f'leads/{lid}/notes?filter[note_type]=common&limit=250&page={page}')
-        part=data.get('_embedded',{}).get('notes',[]); rows.extend(part)
-        if not data.get('_links',{}).get('next') and len(part)<250:
+def notes_for(api, lid):
+    rows = []
+    for page in range(1, 101):
+        data = crm(api, 'GET', f'leads/{lid}/notes?filter[note_type]=common&limit=250&page={page}')
+        part = data.get('_embedded', {}).get('notes', [])
+        rows.extend(part)
+        if not data.get('_links', {}).get('next') and len(part) < 250:
             return rows
     raise SyncError('incomplete_notes')
 
 
 def handover_script(api):
-    body=message_text(api,'{{contact.first_name}}')
+    body = message_text(api, '{{contact.first_name}}')
+
     def send(text):
-        return {'handler':'send_external_message','params':{
-            'message':{'type':'external','text':text},
-            'recipient':{'type':'main_contact','way_of_communication':'last_active'},
-            'channels':[{'id':IG}], 'on_error':{'handler':'goto','params':{'step':1,'type':'question'}}}}
-    finish={'handler':'goto','params':{'step':2,'type':'finish'}}
-    note={'handler':'action','params':{'name':'add_note','params':{
-        'element_type':2,'note_type':4,'text':IG_REFUSAL}}}
-    branches=[{'handler':'condition','params':{'term1':'{{contact.first_name}}','term2':'',
-              'operation':op,'result':[send(text)]}} for op,text in
-              [('!=',body),('=',message_text(api))]]
-    return {'0':{'question':branches+[finish]},'1':{'question':[note,finish]},
-            '2':{'finish':[]},'conversation':False}
+        return {
+            'handler': 'send_external_message',
+            'params': {
+                'message': {'type': 'external', 'text': text},
+                'recipient': {'type': 'main_contact', 'way_of_communication': 'last_active'},
+                'channels': [{'id': IG}],
+                'on_error': {'handler': 'goto', 'params': {'step': 1, 'type': 'question'}},
+            },
+        }
+
+    finish = {'handler': 'goto', 'params': {'step': 0, 'type': 'finish'}}
+    note = {
+        'handler': 'action',
+        'params': {'name': 'add_note', 'params': {'element_type': 2, 'note_type': 4, 'text': IG_REFUSAL}},
+    }
+    branches = [
+        {
+            'handler': 'condition',
+            'params': {
+                'term1': '{{contact.first_name}}',
+                'term2': '',
+                'operation': op,
+                'result': [send(text)],
+            },
+        }
+        for op, text in [('!=', body), ('=', message_text(api))]
+    ]
+    return {'0': {'question': branches + [finish]}, '1': {'question': [note, finish]}, 'conversation': False}
 
 
 def handover_pilot(api, lid, cid, channel, pilot_id):
     # Only an explicitly requested CLI action may create a pilot; it never changes the deal stage.
-    if channel not in HANDOVER_CHANNELS or not re.fullmatch(r'[A-Za-z0-9_-]{1,40}',pilot_id or ''):
+    if channel not in HANDOVER_CHANNELS or not re.fullmatch(r'[A-Za-z0-9_-]{1,40}', pilot_id or ''):
         raise SyncError('invalid_pilot')
-    key='handover:pilot-'+pilot_id
-    existing=get(key)
+    key = 'handover:pilot-' + pilot_id
+    existing = get(key)
     if existing:
-        if (existing['lead'],existing['contact'],existing['history']['source'])!=(lid,cid,channel):
+        if (existing['lead'], existing['contact'], existing['history']['source']) != (lid, cid, channel):
             raise SyncError('pilot_identity_changed')
         return key
-    stamp=int(time.time())
-    job={'state':'ready','lead':lid,'contact':cid,'pilot':True,'number':'','created_at':stamp,
-         'handed_at':stamp,'bot':(get('handover_bot') or {}).get('id'),
-         'history':{'source':channel,'ig_in':0,'message':'pilot','at':stamp,'talk':0}}
-    _,contact=deal_contact(api,job)
-    if channel==IG:
-        hist=talk_history(api,lid,cid)
-        if hist['source']!=IG:
+    stamp = int(time.time())
+    job = {
+        'state': 'ready',
+        'lead': lid,
+        'contact': cid,
+        'pilot': True,
+        'number': '',
+        'created_at': stamp,
+        'handed_at': stamp,
+        'bot': (get('handover_bot') or {}).get('id'),
+        'history': {'source': channel, 'ig_in': 0, 'message': 'pilot', 'at': stamp, 'talk': 0},
+    }
+    _, contact = deal_contact(api, job)
+    if channel == IG:
+        hist = talk_history(api, lid, cid)
+        if hist['source'] != IG:
             raise SyncError('no_exact_instagram_conversation')
-        job['history']=hist
+        job['history'] = hist
     with database() as db:
-        db.execute('insert or ignore into kv values (?,?)',(key,json.dumps(job)))
+        db.execute('insert or ignore into kv values (?,?)', (key, json.dumps(job)))
     return key
 
 
-def crm_ticket(api,key,job):
-    state=job['state']
-    labels={'delivered':'доставлено','needs_review':'нужна проверка','skipped':'пропуск',
-            'sent':'отправлено','waiting':'принято сервисом'}
-    if state not in labels or job.get('noted_state')==state:
+def crm_ticket(api, key, job):
+    state = job['state']
+    labels = {
+        'delivered': 'доставлено',
+        'needs_review': 'нужна проверка',
+        'skipped': 'пропуск',
+        'sent': 'отправлено',
+        'waiting': 'принято сервисом',
+    }
+    if state not in labels or job.get('noted_state') == state:
         return
-    channel={IG:'Instagram',TG:'Telegram',WA:'WhatsApp'}.get(job.get('channel'),'канал не выбран')
-    text=f"СДЭК 2MY · {channel} · {labels[state]}."
+    channel = {IG: 'Instagram', TG: 'Telegram', WA: 'WhatsApp'}.get(job.get('channel'), 'канал не выбран')
+    text = f'СДЭК 2MY · {channel} · {labels[state]}.'
     if job.get('reason'):
-        text+=' '+str(job['reason'])
-    text+=' ['+key+':'+state+']'
-    notes=notes_for(api,job['lead'])
-    if not any(n.get('params',{}).get('text')==text for n in notes):
+        text += ' ' + str(job['reason'])
+    text += ' [' + key + ':' + state + ']'
+    notes = notes_for(api, job['lead'])
+    if not any(n.get('params', {}).get('text') == text for n in notes):
         # A lost response can be reconciled by the exact marker on a later read.
-        if job.get('note_attempt_state')==state:
+        if job.get('note_attempt_state') == state:
             return
-        if not move_notice(key,job['lead'],state,state,note_attempt_state=state):
+        if not move_notice(key, job['lead'], state, state, note_attempt_state=state):
             return
-        crm(api,'POST',f"leads/{job['lead']}/notes",[{'note_type':'common','params':{'text':text}}])
-    move_notice(key,job['lead'],state,state,noted_state=state)
+        crm(api, 'POST', f'leads/{job["lead"]}/notes', [{'note_type': 'common', 'params': {'text': text}}])
+    move_notice(key, job['lead'], state, state, noted_state=state)
 
 
 def publish_handover_states(api):
     with database() as db:
-        rows=db.execute("select k,v from kv where k like 'handover:%' and "
+        rows = db.execute(
+            "select k,v from kv where k like 'handover:%' and "
             "json_extract(v,'$.state') in ('delivered','needs_review','skipped','sent','waiting') "
             "and coalesce(json_extract(v,'$.noted_state'),'')!=json_extract(v,'$.state') "
-            "and coalesce(json_extract(v,'$.note_retry_at'),0)<=? limit 10",(time.time(),)).fetchall()
-    for key,val in rows:
-        job=json.loads(val)
+            "and coalesce(json_extract(v,'$.note_retry_at'),0)<=? limit 10",
+            (time.time(),),
+        ).fetchall()
+    for key, val in rows:
+        job = json.loads(val)
         try:
-            crm_ticket(api,key,job)
-        except (OSError,ValueError,SyncError):
+            crm_ticket(api, key, job)
+        except (OSError, ValueError, SyncError):
             pass
-        move_notice(key,job['lead'],job['state'],job['state'],note_retry_at=time.time()+300)
+        move_notice(key, job['lead'], job['state'], job['state'], note_retry_at=time.time() + 300)
 
 
 def bind_handover(api, bot_id):
-    bot=crm(api,'GET',f'bots/{bot_id}')
-    if not bot_id or bot.get('id')!=bot_id or bot.get('name')!=HANDOVER_NAME or bot.get('settings',{}).get('active') is not True:
+    bot = crm(api, 'GET', f'bots/{bot_id}')
+    if (
+        not bot_id
+        or bot.get('id') != bot_id
+        or bot.get('name') != HANDOVER_NAME
+        or bot.get('settings', {}).get('active') is not True
+    ):
         raise SyncError('unexpected_handover_bot')
-    old=get('handover_bot',{})
-    if old.get('id') not in (None,bot_id):
+    old = get('handover_bot', {})
+    if old.get('id') not in (None, bot_id):
         raise SyncError('different_handover_bot_already_bound')
     if not old:
-        put('handover_bot',{'id':bot_id,'since':time.time(),'mode':'pilot'})
+        put('handover_bot', {'id': bot_id, 'since': time.time(), 'mode': 'pilot'})
 
 
-def next_attempt(api,key,job):
-    lid, state=job['lead'],job['state']
-    def move(new,**kw):
-        return move_notice(key,lid,state,new,**kw)
-    if state in ('requesting','stage_pending'):
-        if time.time()-job.get('started_at',job['created_at'])>=180:
-            move('needs_review',reason='unknown_after_interruption')
+def next_attempt(api, key, job):
+    lid, state = job['lead'], job['state']
+
+    def move(new, **kw):
+        return move_notice(key, lid, state, new, **kw)
+
+    if state in ('requesting', 'stage_pending'):
+        if time.time() - job.get('started_at', job['created_at']) >= 180:
+            move('needs_review', reason='unknown_after_interruption')
         return
-    channel=job.get('channel')
-    if state=='needs_review':
-        receipt=get('receipt:'+job['message_id'],{}) if job.get('message_id') else {}
+    channel = job.get('channel')
+    if state == 'needs_review':
+        receipt = get('receipt:' + job['message_id'], {}) if job.get('message_id') else {}
         if receipt.get('delivered') or receipt.get('read'):
-            move('delivered',reason='late_provider_receipt')
+            move('delivered', reason='late_provider_receipt')
         return
-    if state in ('waiting','sent'):
-        if channel==IG:
-            notes=notes_for(api,lid)
-            matches=[n for n in notes if n.get('entity_id')==lid and n.get('id',0)>job['note_floor']
-                     and n.get('created_at',0)>=job['started_at']-2
-                     and n.get('params',{}).get('text')==IG_REFUSAL and n.get('created_by')==0]
-            if len(matches)==1 and job['history'].get('ig_in') and job['started_at']-job['history']['ig_in']>86400:
-                move('reserve_tg',reason='instagram_send_refused',refusal_note=matches[0]['id'])
+    if state in ('waiting', 'sent'):
+        if channel == IG:
+            notes = notes_for(api, lid)
+            matches = [
+                n
+                for n in notes
+                if n.get('entity_id') == lid
+                and n.get('id', 0) > job['note_floor']
+                and n.get('created_at', 0) >= job['started_at'] - 2
+                and n.get('params', {}).get('text') == IG_REFUSAL
+                and n.get('created_by') == 0
+            ]
+            if (
+                len(matches) == 1
+                and job['history'].get('ig_in')
+                and job['started_at'] - job['history']['ig_in'] > 86400
+            ):
+                move('reserve_tg', reason='instagram_send_refused', refusal_note=matches[0]['id'])
             elif matches:
-                move('needs_review',reason='instagram_failure_outside_reserve_rule')
-            elif time.time()-job['started_at']>1800:
-                move('needs_review',reason='instagram_receipt_unconfirmed')
+                move('needs_review', reason='instagram_failure_outside_reserve_rule')
+            elif time.time() - job['started_at'] > 1800:
+                move('needs_review', reason='instagram_receipt_unconfirmed')
             return
-        receipt=get('receipt:'+job['message_id'],{})
+        receipt = get('receipt:' + job['message_id'], {})
         if receipt.get('delivered') or receipt.get('read'):
-            move('delivered',reason='provider_receipt')
+            move('delivered', reason='provider_receipt')
         elif receipt.get('error'):
-            next_state=('reserve_wa' if channel==TG and job.get('reserve') and not receipt.get('sent')
-                        and receipt.get('code') in RECIPIENT_ERRORS else 'needs_review')
-            move(next_state,reason=receipt.get('code') or 'provider_error')
-        elif receipt.get('sent') and state=='waiting':
-            move('sent',reason='provider_sent')
-        elif time.time()-job['started_at']>NOTICE_AGE:
-            move('needs_review',reason='delivery_unconfirmed')
+            next_state = (
+                'reserve_wa'
+                if channel == TG
+                and job.get('reserve')
+                and not receipt.get('sent')
+                and receipt.get('code') in RECIPIENT_ERRORS
+                else 'needs_review'
+            )
+            move(next_state, reason=receipt.get('code') or 'provider_error')
+        elif receipt.get('sent') and state == 'waiting':
+            move('sent', reason='provider_sent')
+        elif time.time() - job['started_at'] > NOTICE_AGE:
+            move('needs_review', reason='delivery_unconfirmed')
         return
-    if time.time()-job['handed_at']>NOTICE_AGE:
-        move('needs_review',reason='late_handover')
+    if time.time() - job['handed_at'] > NOTICE_AGE:
+        move('needs_review', reason='late_handover')
         return
-    lead,person=deal_contact(api,job)
+    if job.get('order') == 'ambiguous':
+        move('needs_review', reason='ambiguous_sales_order')
+        return
+    lead, person = deal_contact(api, job)
+    if not job.get('pilot') and (not shipping_via_cdek(lead) or linked_order(lead) != job.get('order', '')):
+        move('needs_review', reason='shipping_method_or_order_changed')
+        return
     if job.get('pilot'):
         # A specifically authorized internal recipient and route; never chosen by live customers.
-        hist=job['history']
+        hist = job['history']
     else:
-        hist=talk_history(api,lid,person['id'])
-    reserve=state in ('reserve_tg','reserve_wa')
-    phone=one_phone(person)
-    if reserve and (hist!=job['history'] or phone!=job.get('phone')):
-        move('needs_review',reason='dialog_or_phone_changed')
+        hist = talk_history(
+            api, lid, person['id'], [x for x in (job.get('message_id'), job.get('amo_message_id')) if x]
+        )
+    reserve = state in ('reserve_tg', 'reserve_wa')
+    phone = one_phone(person)
+    if reserve and (hist != job['history'] or phone != job.get('phone')):
+        move('needs_review', reason='dialog_or_phone_changed')
         return
     if reserve and not phone:
-        move('skipped',reason='no_verified_phone')
+        move('skipped', reason='no_verified_phone')
         return
-    channel={ 'reserve_tg':TG,'reserve_wa':WA}.get(state,hist['source'])
+    channel = {'reserve_tg': TG, 'reserve_wa': WA}.get(state, hist['source'])
     if not job.get('pilot'):
-        if any(get(echo_key(kind,ident),0)>=job['handed_at'] for kind,ident in
-               [('wz',phone),('amo',lid),('amo-contact',person['id'])] if ident):
-            move('needs_review',reason='handover_text_already_seen')
+        if any(
+            get(echo_key(kind, ident), 0) >= job['handed_at']
+            for kind, ident in [('wz', phone), ('amo', lid), ('amo-contact', person['id'])]
+            if ident
+        ):
+            move('needs_review', reason='handover_text_already_seen')
             return
-        for link in person.get('_embedded',{}).get('leads',[]):
-            if link['id']==lid:
+        for link in person.get('_embedded', {}).get('leads', []):
+            if link['id'] == lid:
                 continue
-            other=fresh(api,link['id'])
-            if other.get('status_id') in (88727570,80719358):
-                move('needs_review',reason='other_fresh_deal_may_be_promoted')
+            other = fresh(api, link['id'])
+            if other.get('status_id') in (88727570, 80719358):
+                move('needs_review', reason='other_fresh_deal_may_be_promoted')
                 return
-    text=message_text(api,person.get('first_name'))
-    args={'channel':channel,'contact':person['id'],'history':hist,'phone':phone,'reserve':reserve,
-          'started_at':int(time.time()),'reason':None}
-    if channel==IG:
-        args['note_floor']=max((n['id'] for n in notes_for(api,lid)),default=0)
+    text = message_text(api, person.get('first_name'))
+    args = {
+        'channel': channel,
+        'contact': person['id'],
+        'history': hist,
+        'phone': phone,
+        'reserve': reserve,
+        'started_at': int(time.time()),
+        'reason': None,
+    }
+    if channel == IG:
+        args['note_floor'] = max((n['id'] for n in notes_for(api, lid)), default=0)
         if not job.get('bot'):
-            move('needs_review',reason='instagram_bot_missing')
+            move('needs_review', reason='instagram_bot_missing')
             return
     else:
-        data={'channelId':WZ_CHANNELS[channel], 'chatType':'telegram' if channel==TG else 'whatsapp',
-              'text':text,'clearUnanswered':False,'crmMessageId':'2my:'+key+':'+str(channel)}
-        if channel==TG and not reserve:
-            ids={str(v['value']) for f in person.get('custom_fields_values') or []
-                 if f.get('field_id')==936125 for v in f.get('values') or []}
-            if len(ids)!=1 or not re.fullmatch(r'[1-9]\d{3,19}',next(iter(ids),'')):
-                move('needs_review',reason='no_verified_telegram_chat')
+        data = {
+            'channelId': WZ_CHANNELS[channel],
+            'chatType': 'telegram' if channel == TG else 'whatsapp',
+            'text': text,
+            'clearUnanswered': False,
+            'crmMessageId': '2my:' + key + ':' + str(channel),
+        }
+        if channel == TG and not reserve:
+            ids = {
+                str(v['value'])
+                for f in person.get('custom_fields_values') or []
+                if f.get('field_id') == 936125
+                for v in f.get('values') or []
+            }
+            if len(ids) != 1 or not re.fullmatch(r'[1-9]\d{3,19}', next(iter(ids), '')):
+                move('needs_review', reason='no_verified_telegram_chat')
                 return
-            data['chatId']=ids.pop()
+            data['chatId'] = ids.pop()
         elif phone:
-            if channel==WA and reserve and not (job.get('pilot') or get('wa-consent:'+str(person['id']))==phone):
-                move('needs_review',reason='whatsapp_first_contact_consent_unconfirmed')
+            if channel == WA and reserve and not (job.get('pilot') or whatsapp_consent(api, job, phone)):
+                move('needs_review', reason='whatsapp_first_contact_consent_unconfirmed')
                 return
-            data['phone' if channel==TG else 'chatId']=phone
+            data['phone' if channel == TG else 'chatId'] = phone
         else:
-            move('skipped',reason='no_verified_phone')
+            move('skipped', reason='no_verified_phone')
             return
-    if not move('requesting',**args):
+    if not move('requesting', **args):
         return
     try:
-        if channel==IG:
-            code,response=api.req('POST',f"/api/v4/bots/{job['bot']}/run",{'entity_id':lid,'entity_type':'leads'})
-            if code==202:
-                move_notice(key,lid,'requesting','waiting',reason='instagram_bot_accepted')
+        if channel == IG:
+            code, response = api.req(
+                'POST', f'/api/v4/bots/{job["bot"]}/run', {'entity_id': lid, 'entity_type': 'leads'}
+            )
+            if code == 202:
+                move_notice(key, lid, 'requesting', 'waiting', reason='instagram_bot_accepted')
                 return
         else:
-            code,response=wz_request('POST','message',data)
-            if code in (200,201) and re.fullmatch(UID,str(response.get('messageId') or '')):
-                move_notice(key,lid,'requesting','waiting',message_id=response['messageId'])
+            code, response = wz_request('POST', 'message', data)
+            if code in (200, 201) and re.fullmatch(UID, str(response.get('messageId') or '')):
+                move_notice(key, lid, 'requesting', 'waiting', message_id=response['messageId'])
                 return
-        err=str(response.get('error') or '') if isinstance(response,dict) else ''
-        new='reserve_wa' if reserve and channel==TG and code in (400,404,422) and err.upper() in RECIPIENT_ERRORS else 'needs_review'
-        move_notice(key,lid,'requesting',new,http=code,reason=err[:100] or 'provider_refused_or_unknown')
-    except (OSError,ValueError,SyncError):
-        move_notice(key,lid,'requesting','needs_review',reason='provider_result_unknown')
+        err = str(response.get('error') or '') if isinstance(response, dict) else ''
+        new = (
+            'reserve_wa'
+            if reserve and channel == TG and code in (400, 404, 422) and err.upper() in RECIPIENT_ERRORS
+            else 'needs_review'
+        )
+        move_notice(key, lid, 'requesting', new, http=code, reason=err[:100] or 'provider_refused_or_unknown')
+    except (OSError, ValueError, SyncError):
+        move_notice(key, lid, 'requesting', 'needs_review', reason='provider_result_unknown')
 
 
 def dispatch_handovers(api):
-    config=get('handover_bot') or {}
+    config = get('handover_bot') or {}
     with database() as db:
-        rows=db.execute("select k,v from kv where k like 'handover:%' and (json_extract(v,'$.state') in "
-             "('stage_pending','ready','requesting','waiting','sent','reserve_tg','reserve_wa') or "
-             "(json_extract(v,'$.state')='needs_review' and json_extract(v,'$.message_id') is not null "
-             "and json_extract(v,'$.started_at')>strftime('%s','now')-604800)) "
-             "and coalesce(json_extract(v,'$.retry_at'),0)<=? order by coalesce(json_extract(v,'$.retry_at'),0),rowid limit 25",
-             (time.time(),)).fetchall()
-    for key,value in rows:
-        job=json.loads(value); state=job['state']
-        if state in ('ready','reserve_tg','reserve_wa') and not job.get('pilot') and config.get('mode')!='live':
+        rows = db.execute(
+            "select k,v from kv where k like 'handover:%' and (json_extract(v,'$.state') in "
+            "('stage_pending','ready','requesting','waiting','sent','reserve_tg','reserve_wa') or "
+            "(json_extract(v,'$.state')='needs_review' and json_extract(v,'$.message_id') is not null "
+            "and json_extract(v,'$.started_at')>strftime('%s','now')-604800)) "
+            "and coalesce(json_extract(v,'$.retry_at'),0)<=? order by coalesce(json_extract(v,'$.retry_at'),0),rowid limit 25",
+            (time.time(),),
+        ).fetchall()
+    for key, value in rows:
+        job = json.loads(value)
+        state = job['state']
+        if (
+            state in ('ready', 'reserve_tg', 'reserve_wa')
+            and not job.get('pilot')
+            and config.get('mode') != 'live'
+        ):
             continue
-        if state not in ('ready','reserve_tg','reserve_wa'):
-            move_notice(key,job['lead'],state,state,retry_at=time.time()+60)
+        if state not in ('ready', 'reserve_tg', 'reserve_wa'):
+            move_notice(key, job['lead'], state, state, retry_at=time.time() + 60)
         try:
-            next_attempt(api,key,job)
-        except (SyncError,OSError,ValueError,KeyError) as exc:
-            reason=exc.code if isinstance(exc,SyncError) else 'source_read_failed'
-            transient=reason in ('amo_unavailable','source_read_failed','amo_http_429') or reason.startswith('amo_http_5')
-            move_notice(key,job['lead'],state,state if transient else 'needs_review',reason=reason,retry_at=time.time()+120)
+            next_attempt(api, key, job)
+        except (SyncError, OSError, ValueError, KeyError) as exc:
+            reason = exc.code if isinstance(exc, SyncError) else 'source_read_failed'
+            transient = reason in (
+                'amo_unavailable',
+                'source_read_failed',
+                'amo_http_429',
+            ) or reason.startswith('amo_http_5')
+            move_notice(
+                key,
+                job['lead'],
+                state,
+                state if transient else 'needs_review',
+                reason=reason,
+                retry_at=time.time() + 120,
+            )
 
 
 def managed_values(saved):
@@ -873,9 +1138,10 @@ def sync_one(api, carrier, lead, duplicates, apply):
         put(lid, state)
         notice = None
         config = get('handover_bot') if won else None
-        if config and config.get('mode') == 'live' and handed_at >= config['since']:
+        if (config and config.get('mode') == 'live' and handed_at >= config['since']
+                and shipping_via_cdek(lead)):
             notice = ('handover:' + uid, {'state': 'stage_pending', 'lead': lid, 'number': number,
-                      'bot': config['id'], 'handed_at': handed_at, 'created_at': int(time.time())})
+                      'bot': config['id'], 'order': linked_order(lead), 'handed_at': handed_at, 'created_at': int(time.time())})
         write_changes(api, lead, changes, won, notice)
         owned.update(changes)
         put(lid, dict(state, owned=owned, pending={}, watch=not won, stage=WON if won else lead['status_id'],
@@ -976,7 +1242,9 @@ def record_poll(slot, result):
         row = db.execute("select v from kv where k='poll_history'").fetchone()
         history = json.loads(row[0]) if row else []
         history = [item for item in history if item['slot'] != slot]
-        history.append({'slot': slot, 'at': result['at'], 'checked': result['checked'],
+        failures=sum(reason in ('cdek_unavailable','amo_unavailable') or 'http_5' in reason or 'http_429' in reason
+                     for reason in result['issues'].values())
+        history.append({'reachable': not failures or failures < result['checked'], 'slot': slot, 'at': result['at'], 'checked': result['checked'],
                         'issues': len(result['issues'])})
         db.executemany('insert or replace into kv values (?,?)',
                        [('poll_history', json.dumps(history[-96:])), ('completed_poll', json.dumps(slot))])
@@ -984,8 +1252,9 @@ def record_poll(slot, result):
 
 def poll_status():
     history = get('poll_history', [])
+    successful = [row['at'] for row in history if row.get('reachable',True)]
     return {'interval_seconds': POLL_SECONDS, 'history': history[-8:],
-            'overdue': not history or time.time() - history[-1]['at'] >= 2 * POLL_SECONDS,
+            'overdue': not successful or time.time()-successful[-1]>=2*POLL_SECONDS,
             'missing_tracks': get('missing_tracks', [])}
 
 
@@ -1277,6 +1546,7 @@ def main():
                 try:
                     dispatch_handovers(client)
                     publish_handover_states(client)
+                    report_missing_tracks(client)
                 except Exception as exc:
                     print('Messaging retry:',type(exc).__name__,flush=True)
                 time.sleep(5)

@@ -41,20 +41,9 @@ def packages(products, split=True):
 
 
 def _shipment_units(detail):
-    from shipments_pull import ozon_composition
+    from shipments_pull import ozon_composition, ozon_exemplar_marks
     products = ozon_composition(detail.get("products"))
-    quantities = {p["product_id"]: p["qty"] for p in products}
-    marks = []
-    for prod in (detail.get("product_exemplars") or {}).get("products") or []:
-        sku = int(prod["sku"])
-        if sku not in quantities:
-            raise PackError("Ozon вернул экземпляр неизвестного SKU")
-        for ex in prod.get("exemplars") or []:
-            if ex.get("mandatory_mark"):
-                if not ex.get("exemplar_id") or not isinstance(ex["mandatory_mark"], str):
-                    raise PackError("Ozon не подтвердил экземпляр с КиЗ")
-                marks.append([sku, str(ex["exemplar_id"]), ex["mandatory_mark"]])
-    return quantities, sorted(marks)
+    return {p["product_id"]:p["qty"] for p in products}, ozon_exemplar_marks(detail, products, bindings=True)
 
 
 def _split_path(cab, posting):
@@ -97,7 +86,7 @@ def verify_split(cab, state):
     return numbers
 
 
-def ship_ozon(cab, posting, split=True):
+def ship_ozon(cab, posting, split=True, expected_marks=None):
     """Собрать отправление. Возвращает (список номеров после сборки, заметки)."""
     from shipments_pull import pull_ozon_get
     import wb_kiz_control as ledger
@@ -115,6 +104,8 @@ def ship_ozon(cab, posting, split=True):
     if detail.get("posting_number") != posting or detail.get("status") != "awaiting_packaging":
         raise PackError("Ozon не подтвердил готовность исходного отправления к сборке")
     quantities, marks = _shipment_units(detail)
+    if expected_marks is not None and marks != expected_marks:
+        raise PackError("КиЗ по экземплярам в отправлении и на странице проверки Ozon расходятся. Обнови КиЗ.")
     products = [{"product_id": sku, "quantity": qty} for sku, qty in quantities.items()]
     body = {"posting_number": posting, "packages": packages(products, split=split), "with": {"additional_data": False}}
     state = {"stage": "requested", "posting": posting, "packages": body["packages"], "marks": marks}

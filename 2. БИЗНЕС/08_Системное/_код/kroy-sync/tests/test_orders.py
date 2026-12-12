@@ -616,3 +616,26 @@ def test_wb_sales_batches_are_idempotent_and_keep_newest_revision(setup):
  with Session(engine) as s:
   assert s.scalar(select(func.count()).select_from(Entity).where(Entity.kind=='market_sale_raw'))==1001
   assert s.get(Entity,'raw:0').data['row']['value']=='new'
+
+
+
+@pytest.mark.parametrize('method',['stock.batch','stock.adjust'])
+def test_new_handover_after_initial_stock_even_for_an_older_order(setup,method):
+    from app.db import Item
+    from app.order_feed import set_sync
+    engine,_,cmd=setup
+    with transaction(engine) as s:
+        s.add(Item(id='fresh',name='Новое изделие',model='Тест',kind='garment',unit='piece',barcodes=[]))
+    set_sync(engine,'accounting-start',at=(now()-timedelta(hours=1)).isoformat())
+    if method=='stock.batch':
+        cmd(method,dict(location='own',rows=[dict(item_id='fresh',version=0,initial=True,total=10,frozen=0)]))
+    else:
+        cmd(method,dict(location='own',item_id='fresh',version=0,physical=10))
+    with transaction(engine) as s:
+        s.add(Entity(id='delivered-example',kind='market_order',version=1,data=dict(platform='ozon',scheme='fbs',account='test',source='ozon-fbs',
+            external_id='example',source_ref='example',created_at=(now()-timedelta(days=2)).isoformat(),status='delivered',handed_at=now().isoformat(),
+            status_verified=True,needs_mapping=False,history=[],lines=[dict(item_id='fresh',quantity=1)])))
+    reconcile(engine,'own')
+    reconcile(engine,'own')
+    assert balance(engine,'fresh')['free']==9
+    assert market(engine).data['accounting_state']=='shipped'

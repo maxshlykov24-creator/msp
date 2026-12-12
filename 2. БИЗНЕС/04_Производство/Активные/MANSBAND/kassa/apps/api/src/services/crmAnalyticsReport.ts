@@ -26,6 +26,15 @@ export function loadCrmSnapshot(file = snapshotPath()): CrmSnapshot | null {
   }
 }
 
+export function readTelphinCalls(dir = analyticsDir()) {
+  try {
+    const s = JSON.parse(readFileSync(path.join(dir, "telphin-calls.json"), "utf8"));
+    if (s.version === 2 && s.scope === "Телфин" && Array.isArray(s.rows) &&
+        Number.isSafeInteger(s.from) && Number.isSafeInteger(s.through) && s.from <= s.through) return s;
+  } catch { /* Freshness and absence are displayed separately. */ }
+  return null;
+}
+
 export function renderCrmAnalytics(
   snapshot: CrmSnapshot | null,
   files: { shell: string; calc: string; view: string },
@@ -48,13 +57,21 @@ export function readCrmAnalytics(file = snapshotPath(), overview?: (snapshot: Cr
     view: readFileSync(new URL("crm-analytics-view.js", dir), "utf8"),
   };
   const snapshot = loadCrmSnapshot(file);
-  if (!snapshot) return renderCrmAnalytics(null, files);
+  if (!snapshot) {
+    const calls = readTelphinCalls(path.dirname(file));
+    if (!calls) return renderCrmAnalytics(null, files);
+    const meta = { accepted: false, callsOnly: true, calls, timeZone: "Europe/Moscow", weekStartsOn: 1,
+      builtAt: new Date(calls.through).toISOString(),
+      week: { from: calls.through - 3600000, to: calls.through + 1, label: "Срез CRM недоступен" },
+      coverage: {}, liveStages: [], range: { from: calls.from, to: calls.through + 1, label: "Срез CRM недоступен" } };
+    return renderCrmAnalytics({ deals: [], meta }, files);
+  }
   if (overview && snapshot.meta) {
     const { accepted, timeZone, builtAt, week } = snapshot.meta;
     return renderCrmAnalytics({ deals: [], meta: { accepted, timeZone, builtAt, week, overview: overview(snapshot) } }, files);
   }
-  const attachments = { calls: "crm-analytics-calls.json", slaIncidents: "stage-sla-incidents.json" };
-  const extra: Record<string, unknown> = {};
+  const attachments = { slaIncidents: "stage-sla-incidents.json" };
+  const extra: Record<string, unknown> = { calls: readTelphinCalls(path.dirname(file)) };
   for (const [key, name] of Object.entries(attachments)) {
     try { extra[key] = JSON.parse(readFileSync(path.join(path.dirname(file), name), "utf8")); }
     catch { extra[key] = null; }

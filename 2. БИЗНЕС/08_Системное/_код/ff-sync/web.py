@@ -836,7 +836,8 @@ def shipments_list(
     for r in rows:
         qty += float(r["qty"] or 0)
         marks += int(r["marks_count"] or 0)
-        ms_id = r["ms_order_id"]
+        issue = r["order_error"] or r["order_result"] or "" if r["order_result"] not in ("ok", None) else ""
+        ms_id = r["ms_order_id"] if not issue else None
         out.append(
             {
                 "id": r["id"],
@@ -852,6 +853,7 @@ def shipments_list(
                 "qty": r["qty"],
                 "marks": r["marks_count"],
                 "ms_order_id": ms_id or "",
+                "ms_issue": issue,
                 "ms_url": order_app_url(ms_id),
             }
         )

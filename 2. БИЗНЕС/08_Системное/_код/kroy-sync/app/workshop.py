@@ -2,7 +2,7 @@
 import calendar
 import hashlib
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from zoneinfo import ZoneInfo
 from sqlalchemy import select
@@ -16,22 +16,62 @@ def month_bounds(month):
         require(False,'Укажи месяц в формате ГГГГ-ММ',422)
     return str(start),str(start.replace(day=calendar.monthrange(start.year,start.month)[1]))
 
+def reference_key(value):
+    return ' '.join(str(value or '').split()).casefold()
+
+
+def previous_close(s, month):
+    first = date.fromisoformat(month + '-01')
+    previous = str(first - timedelta(days=1))[:7]
+    return s.get(Entity, 'workshop:' + previous)
+
+
+def act_signature(snapshot,act):
+    return hashlib.sha256(json.dumps([snapshot.get('account'),act],sort_keys=True).encode()).hexdigest()
+
+
 def record(s,doc,p):
     kind=p['kind']
-    require(kind in ('receipt','rate','advance','payment','correction','opening','source_check'),'Неизвестный вид записи',422)
-    effective=date.fromisoformat(p['effective_date'])
+    require(kind in ('receipt','rate','advance','payment','correction','opening','source_check','act_review'),'Неизвестный вид записи',422)
+    try:
+        effective = date.fromisoformat(p.get('effective_date', ''))
+    except (TypeError, ValueError):
+        require(False, 'Укажи дату документа', 422)
     month=p.get('month',str(effective)[:7])
     month_bounds(month)
+    require(month == effective.isoformat()[:7], 'Дата должна входить в месяц записи', 422)
+    later = s.scalar(select(Entity.id).where(Entity.kind=='workshop_close', Entity.id>'workshop:'+month).limit(1))
+    require(not later, 'Более поздний месяц закрыт. Внеси корректировку в открытом периоде')
     require(not s.get(Entity,'workshop:'+month),'Месяц уже закрыт. Внеси корректировку в открытый период')
     ref=str(p.get('reference','')).strip()
     require(ref and len(ref)<=200,'Укажи документ или основание',422)
     data=dict(kind=kind,effective_date=str(effective),month=month,reference=ref)
     rows=[e.data for e in s.scalars(select(Entity).where(Entity.kind=='finance'))]
+    if kind=='act_review':
+        source=s.get(Entity,'workshop-feed:'+month+':ozon-fbo')
+        from .workshop_feeds import stored_snapshot
+        snap=stored_snapshot(s,source.data) if source else {}
+        act=next((a for a in snap.get('disputes',[]) if a['id']==p.get('act_id')),None)
+        require(act and act.get('complete') and act.get('state')=='ACCEPTED', 'Нужен полный состав согласованного акта')
+        stamp=act_signature(snap,act)
+        require(p.get('revision')==stamp,'Состав акта изменился. Проверь его заново')
+        treatment=p.get('treatment')
+        require(treatment in ('excluded','in_primary','manual_receipt'),'Укажи решение по акту',422)
+        require(treatment!='manual_receipt' or act.get('quantity',0)>0,'Безличка не начисляется',422)
+        data.update(act_id=act['id'],revision=stamp,treatment=treatment,account=snap.get('account'),recorded_at=datetime.now(ZoneInfo('UTC')).isoformat())
+        create_entity(s,doc,'finance',data)
+        return {'id':doc}
     if kind in ('rate','receipt'):
         item=get_item(s,p.get('item_id'))
         require(item.kind=='garment','Выбери изделие',422)
         require(str(effective)[:7]==month,'Дата должна входить в месяц записи',422)
         data['item_id']=item.id
+    if kind in ('source_check','receipt'):
+        channel = p.get('channel') if kind=='source_check' else str(p.get('platform'))+'-'+str(p.get('scheme'))
+        source = s.get(Entity,'workshop-feed:'+month+':'+str(channel))
+        account = ((source.data.get('snapshot') or source.data.get('progress') or {}).get('account') if source else None)
+        if account:
+            data['account'] = account
     if kind=='source_check':
         from .workshop_feeds import SOURCES
         channel=p.get('channel')
@@ -50,7 +90,7 @@ def record(s,doc,p):
         require(scheme in (None,'fbo','fbs'),'Проверь схему отгрузки',422)
         data.update(platform=p['platform'],scheme=scheme,quantity=str(gross-unidentified),
                     gross_quantity=str(gross),unidentified_quantity=str(unidentified))
-        require(not any(r.get('kind')==kind and all(r.get(k)==data[k] for k in ('platform','reference','item_id'))
+        require(not any(r.get('kind')==kind and all(r.get(k)==data[k] for k in ('platform','item_id')) and reference_key(r.get('reference'))==reference_key(ref) and (not data.get('account') or not r.get('account') or data['account']==r['account'])
                         and (not scheme or not r.get('scheme') or r['scheme']==scheme) for r in rows),'Такая строка акта уже внесена')
     else:
         amount=quantity(p.get('amount'),positive=False)
@@ -59,14 +99,15 @@ def record(s,doc,p):
         if kind=='rate':
             require(not any(r.get('kind')=='rate' and r.get('item_id')==data['item_id'] and r.get('effective_date')==data['effective_date'] for r in rows),'Ставка на эту дату уже есть')
         elif kind=='opening':
+            require(not previous_close(s,month), 'Сальдо перенесено из закрытого месяца. Используй корректировку')
             require(not any(r.get('kind')=='opening' and r.get('month')==month for r in rows),'Начальное сальдо уже внесено')
         else:
-            require(not any(r.get('reference')==ref and r.get('kind') in ('advance','payment','correction') for r in rows),'Документ уже учтён')
+            require(not any(reference_key(r.get('reference'))==reference_key(ref) and r.get('kind') in ('advance','payment','correction') for r in rows),'Документ уже учтён')
     create_entity(s,doc,'finance',data)
     return {'id':doc}
 
 def worksheet(s,month):
-    from .workshop_feeds import SOURCES
+    from .workshop_feeds import SOURCES,stored_snapshot
     start,end=month_bounds(month)
     closed=s.get(Entity,'workshop:'+month)
     if closed:return {**closed.data,'closed':True}
@@ -82,22 +123,57 @@ def worksheet(s,month):
         entry=s.get(Entity,'workshop-feed:'+month+':'+channel)
         feed=entry.data if entry else {}
         in_progress='snapshot' not in feed and bool(feed.get('progress'))
-        snapshot=(feed['progress'] if in_progress else feed.get('snapshot',{}))
+        snapshot=(feed['progress'] if in_progress else stored_snapshot(s,feed))
         lines=snapshot.get('rows',[])
         check=checks.get(channel,{})
         manual=check.get('basis')=='manual'
+        account = snapshot.get('account')
+        entries = [r for r in current if r['kind']=='receipt' and r.get('platform')+'-'+str(r.get('scheme'))==channel]
+        if account and any(r.get('account') and r['account']!=account for r in [*entries,check]):
+            problems.append(title+' — кабинет в документах отличается от выгрузки')
+        reviewed=[]
+        for act in snapshot.get('disputes',[]):
+            revision=act_signature(snapshot,act)
+            choices=[r for r in current if r['kind']=='act_review' and r.get('revision')==revision]
+            decision=max(choices,key=lambda r:r['recorded_at'],default={})
+            valid=bool(decision)
+            if decision.get('treatment')=='manual_receipt':
+                from collections import Counter
+                needed=Counter()
+                for line in act['items']:
+                    needed[line['item_id']]+=line['quantity']
+                provided=Counter()
+                for entry in entries:
+                    if reference_key(entry['reference'])==reference_key(act['reference']) and entry['effective_date']==act['date']:
+                        provided[entry['item_id']]+=Decimal(entry['quantity'])
+                valid=manual and bool(needed) and provided==needed and None not in needed
+            reviewed.append({**act,'revision':revision,'decision':decision.get('reference'),'resolved':valid})
+        unresolved=any(not a['resolved'] for a in reviewed)
+        issue_key='Дополнительных или несогласованных актов Ozon для сверки'
+        issues=dict(snapshot.get('issues',{}))
+        if reviewed and len(reviewed)==issues.get(issue_key) and not unresolved:
+            issues.pop(issue_key)
+        if unresolved:
+            problems.append(title+' — есть акты без подтверждённого решения')
         if manual:
-            entries=[r for r in current if r['kind']=='receipt' and r.get('platform')+'-'+str(r.get('scheme'))==channel]
-            units=sum(int(Decimal(r['quantity'])) for r in entries)
-            matched=units==check['units']
-            sources.append(dict(source=channel,title=title,state='ready' if matched else 'partial',at=check['recorded_at'],
-                       basis='manual',reference=check['reference'],units=units,unidentified=sum(int(Decimal(r.get('unidentified_quantity',0))) for r in entries),
-                       issues={} if matched else {'К внесению по актам, шт. (итог)':check['units']}))
-            continue
-        sources.append(dict(source=channel,title=title,state=feed.get('state','empty'),at=feed.get('progress_at') if in_progress else feed.get('verified_at'),
-                            incomplete=in_progress,
-                            error=feed.get('error'),issues=snapshot.get('issues',{}),unidentified=snapshot.get('unidentified'),
-                            units=sum(r['quantity'] for r in lines) if snapshot else None))
+            units = sum(int(Decimal(r['quantity'])) for r in entries)
+            detail = {(reference_key(r['reference']),r['item_id'],r['effective_date']): Decimal(r['quantity']) for r in entries}
+            matched = units==check['units'] and all(
+                detail.get((reference_key(r['reference']),r['item_id'],r['effective_date']))==Decimal(str(r['quantity']))
+                for r in lines)
+            waiting = feed.get('state') in ('queued','running') or in_progress
+            disputed = unresolved or bool(issues.get(issue_key))
+            if not matched:
+                problems.append(title+' — ручные строки и полный комплект актов расходятся')
+            sources.append(dict(source=channel,title=title,state='ready' if matched and not waiting and not disputed else 'partial',
+                at=check['recorded_at'],basis='manual',reference=check['reference'],units=units,
+                unidentified=sum(int(Decimal(r.get('unidentified_quantity',0))) for r in entries),
+                disputes=reviewed,issues=issues if disputed else {}))
+        else:
+            sources.append(dict(source=channel,title=title,state=('ready' if reviewed and not issues and not unresolved and feed.get('state')=='partial' else feed.get('state','empty')),at=feed.get('progress_at') if in_progress else feed.get('verified_at'),
+                                incomplete=in_progress, disputes=reviewed,
+                                error=feed.get('error'),issues=issues,unidentified=snapshot.get('unidentified'),
+                                units=sum(r['quantity'] for r in lines) if snapshot else None))
         platform,scheme=channel.split('-')
         for line in lines:
             key=hashlib.sha256(json.dumps([channel,line['reference'],line['item_id'],line['effective_date']]).encode()).hexdigest()
@@ -107,12 +183,20 @@ def worksheet(s,month):
         if src['state']!='ready':problems.append(src['title']+' — '+(src.get('error') or 'не все приёмки подтверждены'))
         elif src['at'] and datetime.fromisoformat(src['at']).astimezone(moscow).date().isoformat()<=end<str(datetime.now(moscow).date()):
             problems.append('Обнови отгрузки после завершения месяца')
-    docs={(r['platform'],r['scheme'],str(r['reference']).strip().casefold(),r['item_id']):r for r in auto}
+    docs={(r['platform'],r['scheme'],reference_key(r['reference']),r['item_id']):r for r in auto}
     extra=[]
+    seen_manual=set()
     for r in current:
+        if r.get('month',month)!=str(r.get('effective_date',''))[:7]:
+            problems.append('Сверь дату и месяц документа: '+str(r.get('reference','')))
         if r['kind']=='receipt':
+            row_key=(r.get('account'),r['platform'],r.get('scheme'),reference_key(r['reference']),r['item_id'])
+            if row_key in seen_manual:
+                problems.append('Повтор ручной строки: '+r['reference'])
+                continue
+            seen_manual.add(row_key)
             schemes=[r['scheme']] if r.get('scheme') else ['fbs','fbo']
-            matches=[docs[k] for scheme in schemes if (k:=(r['platform'],scheme,r['reference'].strip().casefold(),r['item_id'])) in docs]
+            matches=[docs[k] for scheme in schemes if (k:=(r['platform'],scheme,reference_key(r['reference']),r['item_id'])) in docs]
             same=matches[0] if len(matches)==1 else None
             if same:
                 if Decimal(str(same['quantity']))!=Decimal(r['quantity']) or same['effective_date']!=r['effective_date']:
@@ -133,17 +217,30 @@ def worksheet(s,month):
     if not receipts and not all(src['state']=='ready' for src in sources):problems.append('Нет подтверждённых приёмок за месяц')
     if any(not r.get('reference') for r in current if r['kind']!='rate'):problems.append('Проверь основания прежних записей')
     monthly_problems=list(problems)
-    if not any(r['kind']=='opening' for r in current):problems.append('Укажи начальное сальдо, включая нулевое')
+    prior = previous_close(s, month)
+    opening = next((r for r in current if r['kind']=='opening'),None)
+    if not prior:
+        earlier = s.scalar(select(Entity.id).where(Entity.kind=='workshop_close',Entity.id<'workshop:'+month).limit(1))
+        if earlier:
+            problems.append('Сначала закрой предыдущий месяц для переноса сальдо')
+        elif not opening:
+            problems.append('Укажи начальное сальдо, включая нулевое')
+    elif opening and Decimal(opening['amount'])!=Decimal(prior.data['balance']):
+        problems.append('Внесённое сальдо расходится с закрытым месяцем. Нужна сверка')
     sums={k:sum((Decimal(r['amount']) for r in current if r['kind']==k),Decimal(0)) for k in ('advance','payment','correction','opening')}
+    if prior:
+        sums['opening']=Decimal(prior.data['balance'])
     accrued=sum((Decimal(r['accrual']) for r in receipts if r['accrual'] is not None),Decimal(0))
     total=sums['opening']+accrued+sums['correction']-sums['advance']-sums['payment']
-    report=dict(month=month,closed=False,receipts=receipts,entries=current,accrued=str(accrued),problems=list(dict.fromkeys(problems)),
+    report=dict(month=month,closed=False,opening_from=prior.data['month'] if prior else None,receipts=receipts,entries=current,accrued=str(accrued),problems=list(dict.fromkeys(problems)),
                 sources=sources,monthly_due=None if monthly_problems else str(total-sums['opening']),
                 totals={k:str(v) for k,v in sums.items()},balance=None if problems else str(total))
     report['fingerprint']=hashlib.sha256(json.dumps(report,sort_keys=True).encode()).hexdigest()
     return report
 
 def close(s,doc,p):
+    later=s.scalar(select(Entity.id).where(Entity.kind=='workshop_close',Entity.id>'workshop:'+p['month']).limit(1))
+    require(not later,'Более поздний месяц уже закрыт')
     report=worksheet(s,p['month'])
     require(not report['closed'] and not report['problems'] and p.get('confirmed') is True,'Сначала проверь полноту месяца и правила расчёта')
     require(month_bounds(p['month'])[1]<str(datetime.now(ZoneInfo('Europe/Moscow')).date()),'Месяц ещё не закончился')

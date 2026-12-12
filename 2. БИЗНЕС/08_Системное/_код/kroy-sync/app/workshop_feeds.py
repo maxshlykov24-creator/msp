@@ -46,7 +46,7 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 class Reader:
-    def __init__(self, source, env, request_id=None):
+    def __init__(self, source, env, request_id=None, cached_only=False):
         self.source = source
         self.host = {'wb-fbs': 'marketplace-api.wildberries.ru', 'wb-fbo': 'supplies-api.wildberries.ru',
                      'ozon-fbo': 'api-seller.ozon.ru'}.get(source)
@@ -56,6 +56,7 @@ class Reader:
         self.last = 0.0
         self.cache = Path(env['KROY_SALES_CACHE'])/'workshop-acts' if source=='ozon-fbo' and env.get('KROY_SALES_CACHE') else None
         self.request_id = request_id
+        self.cached_only = cached_only
         self.saved_pages = 0
 
     def save_cache(self, dest, result):
@@ -70,7 +71,7 @@ class Reader:
         if self.cache:
             identity=[2,self.headers['Client-Id'],path,body,revision]
             dest=self.cache/(hashlib.sha256(json.dumps(identity,sort_keys=True).encode()).hexdigest()+'.json')
-            if dest.exists() and time.time()-dest.stat().st_mtime<86400:
+            if dest.exists() and (self.cached_only or time.time()-dest.stat().st_mtime<86400):
                 return json.loads(dest.read_text())
         result=self.read(path,body)
         if path.endswith('/summary/get'):
@@ -106,6 +107,8 @@ class Reader:
         return self.request(path,body,**params)
 
     def request(self, path, body=None, **params):
+        if self.cached_only:
+            raise SourceError('В сохранённом комплекте нет нужной страницы')
         url = 'https://' + self.host + path + ('?' + urlencode(params) if params else '')
         request = Request(url, data=json.dumps(body).encode() if body is not None else None,
                           headers={**self.headers, 'Content-Type': 'application/json'})
@@ -147,6 +150,7 @@ class ShipmentRows:
         self.counts = Counter()
         self.problems = Counter()
         self.unidentified = 0
+        self.disputes = []
 
     def add(self, when, reference, item, units):
         if not when.startswith(self.month) or not reference or type(units) is not int or units < 0:
@@ -159,7 +163,7 @@ class ShipmentRows:
     def result(self):
         return {'rows': [dict(effective_date=d, reference=r, item_id=i, quantity=n)
                          for (d,r,i),n in sorted(self.counts.items())],
-                'issues': dict(self.problems), 'unidentified': self.unidentified}
+                'issues': dict(self.problems), 'unidentified': self.unidentified, **({'disputes':self.disputes} if self.disputes else {})}
 
 
 def linked(lookups, barcode, sku=None):
@@ -294,12 +298,22 @@ def ozon_fbo(rows,reader,lookup):
                         aid=act['act_id']
                         if aid in seen_acts:raise SourceError('Ozon повторил акт.')
                         seen_acts.add(aid)
-                        if act['type']!='ACCEPTANCE' or act['act_state']!='ACCEPTED' or not supply['is_agreement_completed']:
-                            rows.problems['Дополнительных или несогласованных актов Ozon для сверки']+=1
-                            continue
                         if product is None:
                             product=reader.act('/v1/supply-order/act/product/get',{'supply_id':sid},order['state_updated_date'])
                         if product['supply_id']!=sid:raise SourceError('Ozon не подтвердил номер поставки для товаров в акте.')
+                        if act['type']!='ACCEPTANCE' or act['act_state']!='ACCEPTED' or not supply['is_agreement_completed']:
+                            parts=[p for p in product['supply_acts'] if p['act_id']==aid and p['type']==act['type']]
+                            summary=act['summary']
+                            details=[dict(item_id=linked(lookup,line['sku_info'].get('barcode'),line['sku_info'].get('sku')),
+                                          sku=str(line['sku_info'].get('sku','')),quantity=line['fact_quantity']) for part in parts for line in part['items']]
+                            dispute=dict(id=str(aid),reference=act['act_number'],supply=str(sid),type=act['type'],state=act['act_state'],date=when,
+                                quantity=summary.get('fact_quantity'),unidentified=summary.get('unidentified_quantity'),items=details,
+                                complete=len(parts)==1 and sum(x['quantity'] for x in details)==summary.get('fact_quantity')
+                                    and parts[0].get('unidentified_quantity')==summary.get('unidentified_quantity'),
+                                primary=[a['act_number'] for a in supply['supply_acts'] if a['type']=='ACCEPTANCE' and a['act_id']!=aid])
+                            rows.disputes.append(dispute)
+                            rows.problems['Дополнительных или несогласованных актов Ozon для сверки']+=1
+                            continue
                         parts=[p for p in product['supply_acts'] if p['act_id']==aid and p['type']=='ACCEPTANCE']
                         if len(parts)!=1:raise SourceError('Ozon не вернул состав запрошенного акта.')
                         part=parts[0]
@@ -316,19 +330,42 @@ def ozon_fbo(rows,reader,lookup):
         if not cursor:raise SourceError('Нет продолжения списка поставок Ozon.')
 
 
+def stored_snapshot(s,feed):
+    snapshot=feed.get('snapshot') or {}
+    issue='Дополнительных или несогласованных актов Ozon для сверки'
+    if ('disputes' in snapshot or feed.get('source')!='ozon-fbo' or not snapshot.get('issues',{}).get(issue)
+            or not feed.get('requested_at') or not os.environ.get('KROY_SALES_CACHE') or not os.environ.get('OZON_CLIENT_ID')):
+        return snapshot
+    account=os.environ['OZON_CLIENT_ID']
+    env={'OZON_CLIENT_ID':account,'OZON_API_KEY':'','KROY_SALES_CACHE':os.environ['KROY_SALES_CACHE']}
+    reader=Reader('ozon-fbo',env,(feed['month'],feed['requested_at']),cached_only=True)
+    archived=ShipmentRows(feed['month'])
+    try:
+        ozon_fbo(archived,reader,index(s,account))
+    except (SourceError,OSError,ValueError,KeyError,TypeError):
+        return snapshot
+    result=archived.result()
+    keys=('rows','issues','unidentified')
+    if all(result.get(k)==snapshot.get(k) for k in keys):
+        return {**snapshot,'account':account,'disputes':result.get('disputes',[])}
+    return snapshot
+
+
 def read_source(engine,month,source,env,request_id=None):
     rows=ShipmentRows(month)
-    if source=='ozon-fbs':ozon_fbs(engine,rows,str(env['OZON_CLIENT_ID']))
-    elif source=='wb-fbs':
+    if source.startswith('wb-'):
         from .order_sync import hashlib_account
         with Session(engine) as session:
             identity=session.get(Entity,'order-sync:wb-identity')
             if not identity or not identity.data.get('account') or identity.data.get('token_fingerprint')!=hashlib_account(env['WB_TOKEN']):
                 raise SourceError('Кабинет по действующему ключу WB ещё не подтверждён.')
             account=identity.data['account']
-        wb_fbs(engine,rows,Reader(source,env),account)
     else:
-        with Session(engine) as session:lookup=index(session)
+        account=str(env['OZON_CLIENT_ID'])
+    if source=='ozon-fbs':ozon_fbs(engine,rows,account)
+    elif source=='wb-fbs':wb_fbs(engine,rows,Reader(source,env),account)
+    else:
+        with Session(engine) as session:lookup=index(session,account)
         if source=='wb-fbo':wb_fbo(rows,Reader(source,env),lookup)
         else:
             reader=Reader(source,env,request_id)
@@ -336,10 +373,10 @@ def read_source(engine,month,source,env,request_id=None):
                 ozon_fbo(rows,reader,lookup)
             except RateLimited as err:
                 err.advanced=reader.saved_pages>0
-                if rows.counts or rows.unidentified:
-                    err.progress=rows.result()
+                if rows.counts or rows.unidentified or rows.disputes:
+                    err.progress={**rows.result(),'account':account}
                 raise
-    result=rows.result()
+    result={**rows.result(),'account':account}
     if source.endswith('-fbs'):result['unidentified']=None
     return result
 
@@ -402,6 +439,8 @@ def _run_next(engine,env,recover):
         run=now().isoformat();e.data={**e.data,'state':'running','started_at':run,'retry_at':None,'error':None,'interruptions':interruptions};e.version+=1
     try:
         snapshot=read_source(engine,month,source,env,request_id)
+        if not snapshot['issues']:
+            snapshot['complete_at']=now().isoformat()
         result={'state':'partial' if snapshot['issues'] else 'ready','snapshot':snapshot,'progress':None,'verified_at':now().isoformat(),'error':None}
     except RateLimited as err:
         if err.advanced or (err.progress and len(err.progress['rows'])>len(previous_progress.get('rows',[]))):

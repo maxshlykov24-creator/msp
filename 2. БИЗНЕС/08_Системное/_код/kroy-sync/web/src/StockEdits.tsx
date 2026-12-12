@@ -43,6 +43,7 @@ function importStockRows(sheet:unknown[][],items:Row[],mappings:Row[]):StockRow[
 export function StockEdits({items,location,api,cmd,close}:{items:Row[];location:string;api:(p:string)=>Promise<Row[]>;cmd:(c:string,p:any,id:string,reason:string)=>Promise<void>;close:()=>void}){
  const [lines,setLines]=useState<Line[]>([]),[batches,setBatches]=useState<Row[]>([]),[review,setReview]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState(''),[reason,setReason]=useState(''),[op,setOp]=useState('');
  const [fileRows,setFileRows]=useState<StockRow[]|null>(null),[fileName,setFileName]=useState(''),[skip,setSkip]=useState(false),[fileNote,setFileNote]=useState('');
+ const [countedAt,setCountedAt]=useState('');
  const garments=items.filter(i=>i.kind==='garment');
  async function readStockFile(file:File){
   setBusy(true);setError('');setSkip(false);
@@ -81,9 +82,10 @@ export function StockEdits({items,location,api,cmd,close}:{items:Row[];location:
  const lots=(l:Line)=>batches.filter(b=>b.item_id===l.item.id&&b.location===location&&Number(b.remaining)>0);
  function release(l:Line){return l.ice<=Number(l.frozen)?{}:lots(l).length===1?{[lots(l)[0].id]:String(l.ice-Number(l.frozen))}:Object.fromEntries(Object.entries(l.releases).filter(([,v])=>Number(v)>0))}
  const changed=lines.filter(l=>!l.known||Number(l.total)!==l.before||Number(l.frozen)!==l.ice);
- function preview(){setError('');for(const l of lines){if(!/^\d+$/.test(l.total)||!/^\d+$/.test(l.frozen)||Number(l.total)<Number(l.frozen)+l.reserved){setError('Проверь остаток, резерв и заморозку: '+l.item.name);return}if(l.ice>Number(l.frozen)&&Object.values(release(l)).reduce((sum,v)=>sum+Number(v),0)!==l.ice-Number(l.frozen)){setError('Выбери партии для разморозки');return}}setOp(crypto.randomUUID());setReview(true)}
- async function commit(){if(busy)return;setBusy(true);try{await cmd('stock.batch',{location,rows:changed.map(l=>({item_id:l.item.id,version:l.version,initial:!l.known,total:l.total,frozen:l.frozen,releases:release(l)}))},op,reason.trim());close()}catch(e){setError((e as Error).message)}finally{setBusy(false)}}
+ function preview(){setError('');if(fileNote&&(!countedAt||!Number.isFinite(Date.parse(countedAt+'+03:00')))){setError('Укажи дату и время фактического подсчёта');return}for(const l of lines){if(!/^\d+$/.test(l.total)||!/^\d+$/.test(l.frozen)||Number(l.total)<Number(l.frozen)+l.reserved){setError('Проверь остаток, резерв и заморозку: '+l.item.name);return}if(l.ice>Number(l.frozen)&&Object.values(release(l)).reduce((sum,v)=>sum+Number(v),0)!==l.ice-Number(l.frozen)){setError('Выбери партии для разморозки');return}}setOp(crypto.randomUUID());setReview(true)}
+ async function commit(){if(busy)return;setBusy(true);try{await cmd('stock.batch',{location,...(fileNote?{source:'excel',as_of:new Date(countedAt+'+03:00').toISOString()}:{}),rows:changed.map(l=>({item_id:l.item.id,version:l.version,initial:!l.known,total:l.total,frozen:l.frozen,releases:release(l)}))},op,reason.trim());close()}catch(e){setError((e as Error).message)}finally{setBusy(false)}}
  return <DialogFrame title={review?'Проверить изменения':'Редактировать остатки'} busy={busy} close={close}><div className="stock-edit-stack">
+ {fileNote&&<label>Время фактического подсчёта, МСК<input type="datetime-local" required disabled={review||busy} value={countedAt} onChange={e=>setCountedAt(e.target.value)}/></label>}
  {!review&&!fileRows&&!lines.length&&<label>Загрузить остатки из Excel<input type="file" accept=".xlsx" disabled={busy||!location} onChange={e=>{const f=e.target.files?.[0];e.target.value='';if(f)void readStockFile(f)}}/></label>}
  {fileRows&&<section className="stock-edit-stack"><h3>{fileName}</h3><p>Строк в файле: {fileRows.length}. Сопоставлено: {fileRows.length-missing}. Требуют выбора: {missing}.</p>
  {fileRows.filter(r=>!r.automatic).map(r=><div key={r.row}><strong>Строка {r.row} · {r.article}</strong><p>{r.barcode} · {r.total} шт.</p><ProductPicker label={'Изделие для строки '+r.row} items={garments} value={r.itemId} onChange={id=>{setSkip(false);setError('');setFileRows(fileRows.map(v=>v.row===r.row?{...v,itemId:id}:v))}}/></div>)}

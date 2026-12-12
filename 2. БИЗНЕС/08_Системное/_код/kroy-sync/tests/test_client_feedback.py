@@ -228,3 +228,76 @@ def test_workshop_receipt_rate_date_advance_and_closed_snapshot(setup):
     cmd('workshop.close',dict(month='2026-09',confirmed=True,fingerprint=r['fingerprint']))
     with pytest.raises(DomainError):add('advance','02','Платёж 2',amount='1')
     with Session(engine) as s:assert worksheet(s,'2026-09')['closed']
+
+
+
+def test_recount_after_shipment_keeps_other_items(setup):
+    engine,_,cmd=setup
+    c=cmd('count.create',dict(mode='scanned',location='own',barcode='001'))
+    def step(command,**fields):
+        nonlocal c
+        c=cmd('count.'+command,dict(id=c['id'],version=c['version'],**fields))
+    step('set',item_id='s',quantity=10)
+    step('scan',barcode='002')
+    step('finish')
+    order=cmd('order.create',dict(platform='manual',account='test',external_id='during-count',location='own',lines=[dict(item_id='s',quantity=3)]))
+    cmd('order.ship',dict(id=order['id'],version=order['version']))
+    step('refresh')
+    with pytest.raises(DomainError):step('post')
+    with pytest.raises(DomainError):step('finish')
+    assert balance(engine)['free']==7
+    step('set',item_id='s',quantity=7)
+    step('finish')
+    step('post',action='replace')
+    assert balance(engine)['free']==7 and balance(engine,'m')['free']==1
+
+
+def test_manual_zero_retains_automatic_receipt_and_blocks_close(setup):
+    from app.workshop_feeds import SOURCES
+    from app.db import transaction
+    engine,_,cmd=setup
+    month='2026-09'
+    day=month+'-01'
+    cmd('workshop.refresh',{'month':month})
+    with transaction(engine) as s:
+        for source in SOURCES:
+            e=s.get(Entity,'workshop-feed:'+month+':'+source)
+            lines=[dict(item_id='s',reference='Акт 1',quantity=10,effective_date=day)] if source=='ozon-fbo' else []
+            e.data={**e.data,'state':'ready','verified_at':'2026-10-02T08:00:00Z','snapshot':{'rows':lines}}
+    for kind,fields in [('rate',dict(item_id='s',amount=100)),('opening',dict(amount=0)),
+                        ('source_check',dict(channel='ozon-fbo',basis='manual',units=0))]:
+        cmd('workshop.record',dict(kind=kind,reference=kind,effective_date=day,**fields))
+    with Session(engine) as s:w=worksheet(s,month)
+    assert w['monthly_due'] is None and Decimal(w['accrued'])==1000
+    with pytest.raises(DomainError):cmd('workshop.close',dict(month=month,confirmed=True,fingerprint=w['fingerprint']))
+
+
+def test_duplicate_receipt_and_cross_month_payment_on_both_entrypoints(setup):
+    engine,_,cmd=setup
+    row=dict(kind='receipt',reference='Акт  1',month='2026-09',effective_date='2026-09-01',platform='wb',scheme='fbs',item_id='s',quantity=8)
+    cmd('workshop.record',row)
+    with pytest.raises(DomainError):cmd('workshop.record',{**row,'reference':'акт 1'})
+    for command in ('finance.record','workshop.record'):
+        with pytest.raises(DomainError):cmd(command,dict(kind='advance',reference='Аванс',month='2026-09',effective_date='2026-10-01',amount=100))
+    with Session(engine) as s:
+        w=worksheet(s,'2026-09')
+        assert sum(Decimal(r['quantity']) for r in w['receipts'])==8 and Decimal(w['totals']['advance'])==0
+
+
+def test_monthly_balance_is_carried_once(setup):
+    from app.workshop_feeds import SOURCES
+    engine,_,cmd=setup
+    for month in ('2026-09','2026-10'):
+        day=month+'-01'
+        if month=='2026-09':
+            cmd('workshop.record',dict(kind='opening',effective_date=day,amount=500,reference='Сальдо'))
+        else:
+            with pytest.raises(DomainError):
+                cmd('workshop.record',dict(kind='opening',effective_date=day,amount=0,reference='Другой остаток'))
+            cmd('workshop.record',dict(kind='correction',effective_date=day,amount=-10,reference='Согласованный перерасчёт'))
+        for source in SOURCES:
+            cmd('workshop.record',dict(kind='source_check',effective_date=day,reference=source,channel=source,basis='manual',units=0))
+        with Session(engine) as s:w=worksheet(s,month)
+        assert not w['problems'] and Decimal(w['totals']['opening'])==500
+        closed=cmd('workshop.close',dict(month=month,confirmed=True,fingerprint=w['fingerprint']))
+        assert Decimal(closed['balance'])==(500 if month=='2026-09' else 490)

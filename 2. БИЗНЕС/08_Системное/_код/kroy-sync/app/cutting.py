@@ -4,7 +4,8 @@ import json
 from datetime import datetime, timedelta, date
 from decimal import Decimal, ROUND_CEILING
 from zoneinfo import ZoneInfo
-from sqlalchemy import select
+from types import SimpleNamespace
+from sqlalchemy import JSON, func, select, true, type_coerce
 from .db import Balance, Entity, Item, User, now
 from .service import require
 MSK = ZoneInfo('Europe/Moscow')
@@ -21,6 +22,37 @@ def parameters(raw):
     imports=raw.get('report_ids',{})
     require(isinstance(imports,dict) and set(imports)<={'wb','ozon'} and all(isinstance(v,str) for v in imports.values()),'Проверь выбранные отчёты',422)
     return dict(**({'report_ids':imports} if imports else {}),start=str(start), end=str(end), horizon=horizon, target_date=str(target), location=raw['location'], include_uncertain=sorted(set(raw.get('include_uncertain', []))), include_fbo=raw.get('include_fbo') is True)
+
+
+def sales_windows(s, start, end):
+    fields = ('platform','start','end','at','source','covered_items','complete','verified',
+              'blocked_items','not_listed_items','catalog_matches')
+    query = select(Entity.id, Entity.version, *(Entity.data[k] for k in fields),
+                   func.json_array_length(Entity.data['events'])).where(
+        Entity.kind=='sales_window', Entity.data['start'].as_string()<=start,
+        Entity.data['end'].as_string()>=end)
+    windows = []
+    for key, version, *values in s.execute(query):
+        data={key:value for key,value in zip(fields,values) if value is not None}
+        data['has_events']=bool(values[-1])
+        windows.append(SimpleNamespace(id=key,version=version,data=data))
+    return windows
+
+
+def window_sales(s, window_id, item_ids, start, end):
+    expand = func.json_array_elements if s.get_bind().dialect.name=='postgresql' else func.json_each
+    events = expand(Entity.data['events']).table_valued('value').alias('sale_event')
+    event = type_coerce(events.c.value, JSON)
+    item = event['item_id'].as_string()
+    kind = event['kind'].as_string()
+    day = event['date'].as_string()
+    query = select(item,kind,func.sum(event['quantity'].as_integer())).select_from(Entity).join(events,true()).where(
+        Entity.id==window_id,item.in_(item_ids),day>=start,day<=end).group_by(item,kind)
+    totals={}
+    for iid,event_kind,units in s.execute(query):
+        tally=totals.setdefault(iid,[0,0])
+        tally[0 if event_kind=='sale' else 1]+=int(units)
+    return totals
 
 
 def calculate(s, raw):
@@ -69,7 +101,8 @@ def calculate(s, raw):
             selected = e.id in p['include_uncertain'] and uncertain and (not due or due <= p['target_date'])
             coverage[line['item_id']].append(dict(id=e.id, kind=e.kind, title=d.get('title', 'Замороженный выпуск'), quantity=line['quantity'], secured=str(secured), included_quantity=str(quantity if selected else secured if eligible else 0), date=due, included=eligible or selected, uncertain=uncertain, manual=selected))
         if touched: versions.append([e.id, e.version])
-    windows = list(s.scalars(select(Entity).where(Entity.kind == 'sales_window')))
+    windows = sales_windows(s,p['start'],p['end'])
+    sales_totals = {}
     mappings = {(e.data.get('platform'), e.data.get('item_id')): e.data for e in s.scalars(select(Entity).where(Entity.kind == 'mapping'))}
     status = s.get(Entity, 'cutting-sales-status')
     source_status = status.data.get('platforms', {}) if status else {}
@@ -96,17 +129,18 @@ def calculate(s, raw):
             candidates = [w for w in windows if w.data.get('platform') == platform and w.data['start'] <= p['start'] and w.data['end'] >= p['end'] and w.data.get('complete') and w.data.get('verified') and iid in w.data.get('covered_items', [])]
             w = max(candidates, key=lambda w: w.data['at'], default=None)
             # A newer pull with no events at all must not turn an older verified period into known zeros.
-            if w and not w.data.get('events'):
-                richer=[c for c in candidates if c.data.get('events')]
+            if w and not w.data['has_events']:
+                richer=[c for c in candidates if c.data['has_events']]
                 if richer:
                     w=max(richer, key=lambda c: c.data['at']); kept_previous_sales=True
             sales = returns = 0
             if w:
-                used_windows[w.id]=w.data
-                for event in w.data['events']:
-                    if event['item_id'] == iid and p['start'] <= event['date'] <= p['end']:
-                        if event['kind'] == 'sale': sales += event['quantity']
-                        else: returns += event['quantity']
+                if w.id not in sales_totals:
+                    sales_totals[w.id]=window_sales(s,w.id,ids,p['start'],p['end'])
+                    keys=('catalog_proof','unmatched','unmatched_by_day','unmatched_rows')
+                    gaps=s.execute(select(*(Entity.data[k] for k in keys)).where(Entity.id==w.id)).one()
+                    used_windows[w.id]={'platform':platform,**dict(zip(keys,gaps))}
+                sales,returns=sales_totals[w.id].get(iid,(0,0))
                 versions.append([w.id, w.version])
             reason = None
             if not w:

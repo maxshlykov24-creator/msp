@@ -125,7 +125,8 @@ function showReadingGuide() {
 }
 const empty = (text) => `<div class="empty"><strong>Нет записей</strong>${text}</div>`;
 const coveragePeriod = meta.range ?? meta.week;
-const presetBounds = (kind, date) => periodBounds(kind, date, builtAt, tz, meta.weekStartsOn);
+const reportThrough = () => page === "quality" && meta.calls ? Math.max(builtAt,meta.calls.through + 1) : builtAt;
+const presetBounds = (kind, date) => periodBounds(kind, date, reportThrough(), tz, meta.weekStartsOn);
 const queuePeriod = { kind: "week", date: builtAt - 1, range: null };
 const logisticsDefaultLane = "on";
 const logisticsState = { kind: "week", date: builtAt - 1, range: null, lane: logisticsDefaultLane, selection: "presence" };
@@ -275,7 +276,7 @@ function segment(key, options, target = state) {
     const active = target[key] === value && (key !== "kind" || !target.range);
     return `<button type="button" aria-pressed="${active}" ${reg(() => {
       if (key === "kind") {
-        if (target === state && (state.range || value === "year")) state.date = builtAt;
+        if (target === state && (state.range || value === "year")) state.date = reportThrough();
         if (target === logisticsState && (target.range || value === "year")) target.date = builtAt - 1;
         target.range = null;
       }
@@ -307,11 +308,12 @@ function toolbar() {
   const period = bounds();
   const target = periodState();
   const queue = page === "queue";
-  const min = dayKey(queue ? queueFrom : coveragePeriod.from);
-  const max = dayKey((queue ? builtAt : Math.min(builtAt, coveragePeriod.to)) - 1);
+  const first = page === "quality" && meta.calls ? Math.min(meta.calls.from,coveragePeriod.from) : coveragePeriod.from;
+  const min = dayKey(queue ? queueFrom : first);
+  const max = dayKey((page === "quality" && meta.calls ? reportThrough() : queue ? builtAt : Math.min(builtAt, coveragePeriod.to)) - 1);
   const current = { from: dayKey(period.from), to: dayKey(Math.max(period.from, period.cut - 1)) };
-  const backDisabled = (!queue && target.range) || period.from <= (queue ? queueFrom : coveragePeriod.from) ? "disabled" : "";
-  const forwardDisabled = (!queue && target.range) || period.to >= builtAt ? "disabled" : "";
+  const backDisabled = (!queue && target.range) || period.from <= (queue ? queueFrom : first) ? "disabled" : "";
+  const forwardDisabled = (!queue && target.range) || period.to >= reportThrough() ? "disabled" : "";
   const presets = segment("kind", [["day", "День"], ["week", "Неделя"], ["month", "Месяц"], ["year", "Год"]], target);
   const fields = [["from", "От"], ["to", "До"]].map(([key, label]) =>
     `<label class="range-date"><span>${label}</span><input class="date" type="date" name="${key}" min="${min}" max="${max}" value="${esc(current[key])}" required></label>`
@@ -631,10 +633,45 @@ window.addEventListener("message", event => {
 setInterval(() => {
   if (["quality", "queue"].includes(page) && !document.hidden) requestSla();
 }, 60000);
+let callsFailed = false;
+let callsRequestedAt = 0;
+function requestCalls() {
+  if (!embedded || page !== "quality" || document.hidden || Date.now() - callsRequestedAt < 55000) return;
+  callsRequestedAt = Date.now();
+  parent.postMessage({ type: "kassa-report-calls", through: meta.calls?.through || 0 }, "*");
+}
+setInterval(requestCalls, 60000);
+document.addEventListener("visibilitychange", requestCalls);
+window.addEventListener("message", event => {
+  if (event.source !== parent || event.data?.type !== "kassa-report-calls-data") return;
+  const next = event.data.snapshot;
+  const updated = next?.version === 2 && next.through > (meta.calls?.through || 0);
+  const failed = !!event.data.failed;
+  if (updated) meta.calls = next;
+  if (!updated && failed === callsFailed) return;
+  callsFailed = failed;
+  if (page !== "quality") return;
+  const panel = document.getElementById("call-history");
+  if (panel) {
+    for (const control of panel.querySelectorAll("[data-act]")) actions.delete(control.dataset.act);
+    panel.outerHTML = callHistory(bounds());
+  }
+  // Existing calendar controls remain focused and keep their selected dates.
+  for (const field of document.querySelectorAll("#report-range input[type=date]"))
+    field.max = dayKey(reportThrough() - 1);
+  if (!state.range) {
+    const forward = document.querySelector('button[aria-label="Следующий период"]');
+    if (forward) forward.disabled = bounds().to >= reportThrough();
+  }
+});
 function callHistory(period) {
+  requestCalls();
+  return '<div id="call-history">' + renderCallHistory(period) + '</div>';
+}
+function renderCallHistory(period) {
   const title = "Пропущенные звонки и перезвоны";
   const snapshot = meta.calls;
-  if (!snapshot) return panel(title, "", '<p class="note">Нет данных о звонках.</p>');
+  if (!snapshot) return panel(title, "", '<p class="note">Проверенный срез Телфин недоступен.</p>');
   const callPeriod = { ...period, cut: Math.min(period.to, snapshot.through + 1) };
   const availableFrom = Math.max(period.from, snapshot.from);
   if (callPeriod.cut <= availableFrom) {
@@ -650,15 +687,15 @@ function callHistory(period) {
     const history = row.history.filter(item => item.at <= stats.cutoff).map(item =>
       `<li>${esc(kinds[item.kind])} · ${stamp(item.at)} · ${esc(who(item.actor))}${item.kind === "incoming" ? "" : item.reached ? " · разговор состоялся" : " · без разговора"}</li>`).join("");
     return `<div class="dlgrow" data-call-id="${esc(row.id)}"><span>${link}<br>${stamp(row.at)} · ${esc(who(row.owner))}
-      ${row.ambiguous ? "<br>Связь требует проверки" : ""}${history ? '<ul class="reasonlist">'+history+'</ul>' : ""}</span><strong>Срок ${stamp(row.due)}</strong></div>`;
+      ${(row.ambiguous || row.reviewAt <= stats.cutoff) ? "<br>Связь требует проверки" : ""}${history ? '<ul class="reasonlist">'+history+'</ul>' : ""}</span><strong>Срок ${stamp(row.due)}</strong></div>`;
   }).join("") || empty("За выбранный период звонков нет."));
   const cards = [["Пропущено", "missed", false], ["Перезвонили в срок", "attempted", true], ["Дозвонились в срок", "reached", true],
     ["Ещё в сроке", "pending", false], ["Срок истёк без попытки", "expired", false], ["На проверку", "unassigned", false]];
   const coverage = availableFrom > period.from || callPeriod.cut < period.cut
     ? `Данные с ${stamp(availableFrom)} по ${stamp(callPeriod.cut - 1)} МСК.` : "";
-  const stale = Date.now() - snapshot.through > 26 * 3600000;
-  const notice = [coverage, stale ? "Обновление задержано." : ""].filter(Boolean).join(" ");
-  return panel(title, "По дате звонка и ответственному в amoCRM. Статус на конец периода.", `${notice ? `<p class="note">${notice}</p>` : ""}<div class="metrics">${cards.map(([name,key,ratio]) => {
+  const stale = Date.now() - snapshot.through > 32 * 60000;
+  const notice = [coverage, snapshot.crmThrough < snapshot.through - 32*60000 ? "Привязки CRM обновляются с задержкой." : "", stale || callsFailed ? "Обновление задержано." : ""].filter(Boolean).join(" ");
+  return panel(title, `Телфин · срез ${stamp(snapshot.through)} МСК. Статус на конец периода.`, `${notice ? `<p class="note">${notice}</p>` : ""}<div class="metrics">${cards.map(([name,key,ratio]) => {
     const sub = key === "missed" && state.manager !== "all" ? `из ${fmt(totalMissed)} за период` : null;
     return metric(name, fmt(stats[key].length), ratio ? percent(stats[key].length,stats.missed.length) + " от пропущенных" : sub, () => showCalls(name, stats[key]));
   }).join("")}</div>`);
@@ -1180,7 +1217,7 @@ function render() {
   const inCrm = ["quality", "general", "effect"].includes(page);
   const report = inCrm || ["log", "queue"].includes(page);
   const crumbs = embedded ? "" : `<nav class="crumbs" aria-label="Путь раздела"><span>Касса</span>${ic("right")}${page === "home" ? "<b>Статистика</b>" : `<button data-page="home">Статистика</button>${ic("right")}<b>${titles[page]}</b>`}</nav>`;
-  const content = { home, quality: qualityReport, general: generalReport, effect: () => funnelReport(false), log: () => funnelReport(true), queue: queueReport }[page];
+  const content = meta.callsOnly && page !== "quality" ? () => empty("Срез CRM недоступен. Звонки доступны в разделе «Качество».") : { home, quality: qualityReport, general: generalReport, effect: () => funnelReport(false), log: () => funnelReport(true), queue: queueReport }[page];
   app.innerHTML = crumbs + `<header class="intro"><h1>${titles[page]}</h1></header>` +
     (inCrm ? `<nav class="subnav" aria-label="Отчёты CRM">${[["general", "Общая статистика"], ["quality", "Качество"], ["effect", "Эффективность"]].map(([key, label]) => `<button data-page="${key}" ${page === key ? 'aria-current="page"' : ""}>${label}</button>`).join("")}</nav>` : "") +
     (report ? toolbar() : "") + content() + `<footer class="footer"><div class="flex">

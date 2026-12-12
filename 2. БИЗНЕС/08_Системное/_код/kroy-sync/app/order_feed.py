@@ -32,7 +32,7 @@ def stable_id(platform, account, scheme, external):
     return 'market-order:'+hashlib.sha256(json.dumps([platform,account,'' if platform=='wb' else scheme,str(external)],ensure_ascii=False).encode()).hexdigest()
 
 
-def index(s):
+def index(s,account=None):
     codes=defaultdict(set);skus=defaultdict(set);variants=defaultdict(set)
     for item_id,barcodes in s.execute(select(Item.id,Item.barcodes).where(Item.kind=='garment')):
         for code in barcodes: codes[str(code)].add(item_id)
@@ -46,7 +46,9 @@ def index(s):
                 variants[str(c.get('variant_id'))].add(d['item_id'])
                 for code in c.get('market_barcodes',[]):codes[str(code)].add(d['item_id'])
     for e in s.scalars(select(Entity).where(Entity.kind=='market_identity')):
-        d=e.data;target=codes if d['identity_kind']=='barcode' else skus if d['identity_kind']=='ozon_sku' else variants
+        d=e.data
+        if account is not None and d.get('account')!=account:continue
+        target=codes if d['identity_kind']=='barcode' else skus if d['identity_kind']=='ozon_sku' else variants
         target[d['value']].add(d['item_id'])
     # Fresh sales-verified identities include archived SKUs.
     # Sales windows also contain the full sales history. Only SKU links belong in this index.
@@ -96,7 +98,7 @@ def normalized(platform,scheme,raw,account,lookups,source):
 def ingest(engine,platform,scheme,account,rows,source,observed_at=None,only_new=False):
     at=timestamp(observed_at) if observed_at else now().isoformat();changed=created=0
     with transaction(engine) as s:
-        lookups=index(s)
+        lookups=index(s,account)
         for raw in rows:
             d=normalized(platform,scheme,raw,account,lookups,source)
             identity=d['source_ref'] if platform=='wb' else d['external_id']
