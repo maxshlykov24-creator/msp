@@ -1,5 +1,5 @@
 import { useDayStore } from "./components/DayStore";
-import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { dealEditVersion, mansbandPayoutAmount } from "@kassa/shared";
 import type { Certificate, Deal, QueueItem, SaryPayout, Store } from "./data/types";
 import { CERTIFICATES, DEALS, QUEUE, SARY } from "./data/mock";
@@ -52,6 +52,28 @@ interface StoreState {
   findSlivByPhone: (phone: string) => Deal | undefined;
 }
 
+const dirtyForms = new Set<symbol>();
+export function clearFormGuards() { dirtyForms.clear(); }
+export function confirmFormLeave() {
+  if (!dirtyForms.size) return true;
+  if (!window.confirm("Выйти и потерять несохранённые изменения?")) return false;
+  clearFormGuards();
+  return true;
+}
+export function useFormGuard(dirty: boolean) {
+  const id = useRef(Symbol());
+  useEffect(() => {
+    const key = id.current;
+    if (!dirty) return;
+    dirtyForms.add(key);
+    const leave = (e: BeforeUnloadEvent) => {
+      if (dirtyForms.has(key)) { e.preventDefault(); e.returnValue = ""; }
+    };
+    window.addEventListener("beforeunload", leave);
+    return () => { dirtyForms.delete(key); window.removeEventListener("beforeunload", leave); };
+  }, [dirty]);
+}
+
 const Ctx = createContext<StoreState | null>(null);
 
 /** Консультант на форме (#new) — не трогаем фоновые списки, чтобы ничего не «слетело». */
@@ -89,11 +111,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   },[pendingPrefix]);
   const isLogist = user?.role === "logist";
   const [deals, setDeals] = useState<Deal[]>(USE_MOCK ? DEALS : []);
+  const currentDeals = useRef(deals);
+  currentDeals.current = deals;
   const [dealsLoading, setDealsLoading] = useState(!USE_MOCK);
   const [certificates, setCertificates] = useState<Certificate[]>(USE_MOCK ? CERTIFICATES : []);
   const [queue, setQueue] = useState<QueueItem[]>(USE_MOCK ? QUEUE : []);
   const [sary, setSary] = useState<SaryPayout[]>(USE_MOCK ? SARY : []);
-  const { store: activeStore } = useDayStore();
+  const { store: activeStore, day: checkoutDay } = useDayStore();
   const [activeConsultant, setActiveConsultant] = useState<string>("Матвей");
 
   // Загрузка реальных данных + подписка на WebSocket (только не в мок-режиме).
@@ -110,9 +134,11 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     const reloadRelated = () => {
       const current = route();
       if (!["queue", "misha", "tasks"].includes(current)) return;
+      const before = new Map(currentDeals.current.map(row => [row.number, row]));
       api.get<Deal[]>("/deals").then(rows => { if (live && route() === current) setDeals(prev => {
+        const changed = new Map(prev.filter(d => before.get(d.number) !== d).map(d => [d.number,d]));
         const seen = new Set(rows.map(row => row.number));
-        return [...prev.filter(row => !seen.has(row.number)), ...rows];
+        return [...prev.filter(row => !seen.has(row.number)), ...rows.map(row => changed.get(row.number) ?? row)];
       }); }).catch(() => {});
     };
     const upsertDeal = (deal: Deal) => {
@@ -126,13 +152,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     };
     const reloadOneDeal = (number: number) => {
       if (isDealFormOpen()) return;
+      const previous = currentDeals.current.find(d => d.number === number);
       const gen = (dealFetchGen.get(number) ?? 0) + 1;
       dealFetchGen.set(number, gen);
       api
         .get<Deal>(`/deals/${number}`)
         .then((deal) => {
           if (!live || dealFetchGen.get(number) !== gen) return;
-          upsertDeal(deal);
+          if (currentDeals.current.find(d => d.number === number) === previous) upsertDeal(deal);
         })
         .catch(() => {});
     };
@@ -293,7 +320,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const key = sessionStorage.getItem(slot) ?? id;
         sessionStorage.setItem(slot,key);
         try {
-          const saved = await api.post<Deal>("/deals?background=1", {...d,id:key,idempotencyKey:key,photos});
+          const saved = await api.post<Deal>("/deals?background=1", {...d,id:key,idempotencyKey:key,photos,checkoutDay});
           sessionStorage.removeItem(slot);
           setDeals(prev => [saved, ...prev.filter(row => row.number !== saved.number && row.id !== saved.id)]);
           setRestoredNumber(saved.number);
@@ -576,7 +603,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         );
       },
     }),
-    [deals, dealsLoading, certificates, queue, sary, activeStore, activeConsultant, pendingPrefix]
+    [deals, dealsLoading, certificates, queue, sary, activeStore, activeConsultant, pendingPrefix, checkoutDay]
   );
 
   return <Ctx.Provider value={value}>{restoredNumber && <div role="status" className="p-3 text-center">Заявка №{restoredNumber} сохранена в кассе. <button onClick={()=>setRestoredNumber(undefined)}>Закрыть</button></div>}{children}</Ctx.Provider>;

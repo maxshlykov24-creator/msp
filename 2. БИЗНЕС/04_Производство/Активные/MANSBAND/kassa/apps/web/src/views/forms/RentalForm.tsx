@@ -79,13 +79,13 @@ export function RentalForm({ onDone, onBack = onDone }: { onDone: () => void; on
     let active = true;
     function apply(found: Deal | null | undefined) {
       if (!active) return;
-    if (found && found.id !== slivFound?.id) {
-      setSlivFound(found);
-      setConsultants((prev) => (prev.referredBy ? prev : { ...prev, referredBy: found.consultant }));
-      if (!meetingDate && found.meetingDate) setMeetingDate(found.meetingDate);
-    } else if (!found) {
-      setSlivFound(null);
-    }
+      if (found && found.id !== slivFound?.id) {
+        setSlivFound(found);
+        setConsultants((prev) => (prev.referredBy ? prev : { ...prev, referredBy: found.consultant }));
+        if (found.meetingDate) setMeetingDate(current => current || found.meetingDate!);
+      } else if (!found) {
+        setSlivFound(null);
+      }
     }
     const cached = findSlivByPhone(client.phone);
     apply(cached);

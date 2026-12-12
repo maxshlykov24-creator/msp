@@ -10,7 +10,7 @@ const FINANCE_QUEUE_ROLES = ["finance", "rop", "admin"];
 const LOGIST_ROUTES: Partial<Record<string, ReadonlySet<string>>> = {
   GET: new Set([
     "/users/me/day-store", "/auth/me", "/deals", "/deals/board", "/deals/amo", "/deals/search", "/deals/:ref",
-    "/deals/:ref/item-state", "/users/directory", "/tasks", "/tasks/:id", "/stats/summary",
+    "/deals/:ref/linked-returns", "/deals/:ref/item-state", "/users/directory", "/tasks", "/tasks/:id", "/stats/summary",
     "/catalog/references", "/catalog/barcode", "/push/key", "/catalog/search", "/catalog/browse", "/catalog/:productId/stock",
     "/catalog/label-templates", "/suits/completeness", "/suits/half-sets",
     "/suits/breaks", "/suits/stock-stats",

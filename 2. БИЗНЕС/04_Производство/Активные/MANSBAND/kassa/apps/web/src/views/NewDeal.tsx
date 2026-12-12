@@ -87,7 +87,7 @@ export function NewDeal({
 
   const sourceDeal =
     sourceDealNumber != null
-      ? deals.find((d) => d.number === sourceDealNumber) ?? fetchedSource
+      ? deals.find((d) => d.number === sourceDealNumber) ?? (fetchedSource?.number === sourceDealNumber ? fetchedSource : null)
       : null;
 
   // Исходная заявка могла не быть в локальном списке — подтягиваем по номеру.

@@ -16,7 +16,7 @@ import { HIDDEN_STAGES, PURPOSES, SALE_STAGES } from "../../data/mock";
 import { consultantNames, useStaffDirectory } from "../../auth/staffDirectory";
 import { CHANNEL_GROUPS } from "../../lib/selectGroups";
 import { dateCompact, dateRu, formatPhone, money, moneyPlain } from "../../lib/format";
-import { useStore } from "../../store";
+import { useStore, useFormGuard, confirmFormLeave, clearFormGuards } from "../../store";
 import type { CartItem, Deal, Payment, Payout } from "../../data/types";
 import {
   SARY_BONUS,
@@ -1314,18 +1314,26 @@ export function PhotoField({
   const [busy, setBusy] = useState(false);
 
   const [photoError, setPhotoError] = useState("");
-  async function handleFiles(files: FileList | null) {
-    if (!files || files.length === 0) return;
+  const [retryFiles, setRetryFiles] = useState<File[]>([]);
+  const latestPhotos = useRef(photos);
+  latestPhotos.current = photos;
+  async function handleFiles(files: FileList | File[] | null) {
+    if (!files?.length || busy) return;
     setBusy(true);
+    setPhotoError("");
+    const failures: File[] = [];
     try {
-      setPhotoError("");
-      const added = await filesToAttachments(files, photos);
-      onChange([...photos, ...added]);
-    } catch (error) {
-      setPhotoError(error instanceof Error ? error.message : "Не удалось прочитать фото");
-    } finally {
-      setBusy(false);
-    }
+      for (const file of Array.from(files)) {
+        try {
+          const added = await filesToAttachments([file], latestPhotos.current);
+          latestPhotos.current = [...latestPhotos.current, ...added];
+          onChange(latestPhotos.current);
+        } catch (error) {
+          failures.push(file);
+          setPhotoError(error instanceof Error ? error.message : "Не удалось прочитать фото");
+        }
+      }
+    } finally { setRetryFiles(failures); setBusy(false); }
   }
 
   function remove(id: string) {
@@ -1338,7 +1346,7 @@ export function PhotoField({
         {label} {required && <span className="text-gold">*</span>}
       </div>
 
-      {photoError && <p role="alert" className="text-amber-300">{photoError}</p>}
+      {photoError && <p role="alert" className="text-amber-300">{photoError} {retryFiles.map(file => file.name).join(", ")} <button type="button" disabled={busy} onClick={() => void handleFiles(retryFiles)}>Повторить</button></p>}
       {photos.length > 0 && (
         <div className="flex flex-wrap gap-2 mb-3">
           {photos.map((p) => (
@@ -1575,11 +1583,14 @@ export function FormShell({
   embedded?: boolean;
 }) {
   const rootRef = useRef<HTMLDivElement>(null);
+  const [edited, setEdited] = useState(false);
+  useFormGuard(edited);
   const hasDock = !!(summary || footer);
   const missing = (missingRequired ?? []).filter(Boolean);
   return (
     <div
       ref={rootRef}
+      onInputCapture={() => setEdited(true)} onChangeCapture={() => setEdited(true)}
       data-reveal-root=""
       className={`max-w-3xl mx-auto ${
         hasDock ? "md:pb-36" : ""
@@ -1588,7 +1599,7 @@ export function FormShell({
       <RevealScope rootRef={rootRef}>
       {!embedded && (
         <button
-          onClick={onBack}
+          onClick={() => { if (confirmFormLeave()) onBack(); }}
           type="button"
           className="inline-flex items-center gap-1.5 text-mute hover:text-white text-sm mb-2 md:mb-4"
         >
@@ -1658,6 +1669,7 @@ export function useSaved() {
     try {
       await action();
       setSaved(true);
+      clearFormGuards();
       onDone();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Не удалось сохранить заявку");

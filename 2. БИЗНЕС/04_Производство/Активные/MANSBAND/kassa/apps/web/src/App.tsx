@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { TaskPushButton } from "./components/TaskPushButton";
 import { USE_MOCK } from "./api/client";
-import { StoreProvider } from "./store";
+import { StoreProvider, confirmFormLeave } from "./store";
 import { useAuth } from "./auth/AuthContext";
 import { Layout, SHOW_SHIFT_CLOSE, type Route } from "./components/Layout";
 import type { DealKind } from "./data/types";
@@ -211,7 +211,12 @@ export default function App() {
   const route = blocked ? "board" : state.route;
 
   useEffect(() => {
-    const onHash = () => setState(parseHash());
+    let accepted = location.hash;
+    const onHash = () => {
+      if (!confirmFormLeave()) { history.replaceState(null, "", location.pathname + location.search + accepted); return; }
+      accepted = location.hash;
+      setState(parseHash());
+    };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
@@ -229,15 +234,18 @@ export default function App() {
   }, [state.route, boardHome]);
 
   const setRoute = (r: Route) => {
+    if (!confirmFormLeave()) return;
     setNavSeq((n) => n + 1);
     setState({ ...EMPTY, route: r });
     window.location.hash = r;
   };
   const goBoard = (group: string, status: string) => {
+    if (!confirmFormLeave()) return;
     setState({ ...EMPTY, route: "board", boardGroup: group, boardStatus: status });
     window.location.hash = `board/${group}/${status}`;
   };
   const goNew = (kind?: DealKind, sourceNumber?: number) => {
+    if (!confirmFormLeave()) return;
     setNavSeq((n) => n + 1);
     const hash = kind
       ? sourceNumber != null

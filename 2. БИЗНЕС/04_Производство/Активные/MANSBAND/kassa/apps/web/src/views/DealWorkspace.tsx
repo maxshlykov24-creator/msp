@@ -5,7 +5,7 @@ import { canCancelMoney, holdPaymentError, isPaidHold, amoOtlozhka, AUTOMATIC_HO
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeft, Store } from "lucide-react";
 import type { CartItem, Deal, Payment } from "../data/types";
-import { useStore } from "../store";
+import { useStore, useFormGuard, confirmFormLeave } from "../store";
 import { useAuth } from "../auth/AuthContext";
 import { FUNNEL_LABEL, KIND_LABEL } from "../lib/labels";
 import { Button, Card, Field, Modal, StageBadge } from "../components/ui";
@@ -369,6 +369,7 @@ export function DealWorkspace({
       returnInfo,
     }) !== baseline;
 
+  useFormGuard(dirty);
   const { total, paid } = useMemo(() => recalculateDealTotals(live, {
     ...(feePatch !== undefined ? { suitSurcharge: feePatch } : {}),
     items,
@@ -586,7 +587,16 @@ export function DealWorkspace({
   }
 
   const canReturnExchange = !readOnly && live.stage === "Успех" && ["sale", "company", "delivery", "exchange"].includes(live.kind);
-  const linkedReturns = deals.filter(
+  const [loadedReturns, setLoadedReturns] = useState<Deal[]>([]);
+  useEffect(() => {
+    setLoadedReturns([]);
+    if (USE_MOCK || live.stage !== "Успех") return;
+    const controller = new AbortController();
+    api.get<Deal[]>("/deals/" + live.number + "/linked-returns", controller.signal)
+      .then(rows => { if (!controller.signal.aborted) setLoadedReturns(rows); }).catch(() => {});
+    return () => controller.abort();
+  }, [live.number, live.stage]);
+  const linkedReturns = [...new Map([...loadedReturns, ...deals].map(d => [d.number,d])).values()].filter(
     (d) => d.linkedDealNumber === live.number && (d.kind === "refund" || d.kind === "exchange")
   );
 
@@ -636,7 +646,7 @@ export function DealWorkspace({
       {!hideBack && (
         <button
           type="button"
-          onClick={onClose}
+          onClick={() => { if (confirmFormLeave()) onClose(); }}
           className="inline-flex items-center gap-1.5 text-mute hover:text-white text-sm mb-4"
         >
           <ArrowLeft size={16} /> {backLabel}
@@ -1033,7 +1043,7 @@ export function DealWorkspace({
             {!readOnly && <Button variant="subtle" disabled={!canEdit || !baseFilled || saving || !dirty} onClick={() => void saveAll()}>
               {savedFlash ? "Сохранено" : saving ? "Сохраняем…" : "Сохранить"}
             </Button>}
-            <Button variant="subtle" onClick={onClose}>
+            <Button variant="subtle" onClick={() => { if (confirmFormLeave()) onClose(); }}>
               Закрыть
             </Button>
             {showSuccess && (

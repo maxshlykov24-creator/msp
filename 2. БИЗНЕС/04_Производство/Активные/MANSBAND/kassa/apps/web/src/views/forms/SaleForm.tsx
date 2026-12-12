@@ -101,16 +101,16 @@ export function SaleForm({ onDone, onBack = onDone }: { onDone: () => void; onBa
     let active = true;
     function apply(found: Deal | null | undefined) {
       if (!active) return;
-    if (found && found.id !== slivFound?.id) {
-      setSlivFound(found);
-      setConsultants((prev) => (prev.referredBy ? prev : { ...prev, referredBy: found.consultant }));
-      if (!meetingDate) {
-        if (found.meetingDate) setMeetingDate(found.meetingDate);
-        else if (found.createdAt) setMeetingDate(found.createdAt.slice(0, 10));
+      if (found && found.id !== slivFound?.id) {
+        setSlivFound(found);
+        setConsultants((prev) => (prev.referredBy ? prev : { ...prev, referredBy: found.consultant }));
+        if (!meetingDate) {
+          if (found.meetingDate) setMeetingDate(found.meetingDate);
+          else if (found.createdAt) setMeetingDate(found.createdAt.slice(0, 10));
+        }
+      } else if (!found) {
+        setSlivFound(null);
       }
-    } else if (!found) {
-      setSlivFound(null);
-    }
     }
     const cached = findSlivByPhone(client.phone);
     apply(cached);

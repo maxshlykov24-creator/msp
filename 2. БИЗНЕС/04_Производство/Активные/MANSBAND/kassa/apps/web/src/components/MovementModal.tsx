@@ -337,10 +337,6 @@ export function MovementModal({
       }
       const summaries: string[] = [];
       const receiptSlots: string[] = [];
-      const groups = chosen.map(row => [row.from, row.productId, row.qty]).sort();
-      const slot = "kassa:movement:" + user?.id + ":" + shortIdempotencyKey("batch", activeStore, String(activeDealNumber), target, JSON.stringify(groups));
-      const attempt = sessionStorage.getItem(slot) ?? crypto.randomUUID();
-      sessionStorage.setItem(slot, attempt);
       for (const [from, group] of bySource) {
         const positions = group.map((row) => {
           const item = items.find((it) => it.productId === row.productId)!;
@@ -353,34 +349,36 @@ export function MovementModal({
             setError("Не найдены склады МойСклад — обновите справочники");
             return;
           }
-          const ids = positions.map((p) => p.productId).sort().join(",");
-          const keyPrefix = activeDealNumber != null ? `deal-move:${activeDealNumber}` : "free-move";
-          const groupSlot = slot + ":" + shortIdempotencyKey("group", from, target);
+          const contents = positions.map(p => [p.productId,p.quantity]).sort();
+          const groupSlot = "kassa:movement:" + user?.id + ":" +
+            shortIdempotencyKey("group", activeStore, String(activeDealNumber), from, target, JSON.stringify(contents));
           receiptSlots.push(groupSlot);
-          if (sessionStorage.getItem(groupSlot) !== attempt) {
-          await api.post("/tasks/movement", {
-            kind: "movement",
-            idempotencyKey: shortIdempotencyKey(keyPrefix, ids, `${from}->${target}`, attempt),
-            title: taskTitle("movement", activeDealNumber),
-            store: activeStore,
-            assigneeRole: isCentralWarehouse(from) ? "logist" : "consultant",
-            ...(activeDealNumber != null ? { dealNumber: activeDealNumber } : {}),
-            fromStoreMsId,
-            toStoreMsId,
-            positions: positions.map((p) => ({
-              productId: p.productId,
-              quantity: p.quantity,
-              name: p.name,
-            })),
-            metadata: { from, to: target },
-          });
-          sessionStorage.setItem(groupSlot, attempt);
+          const receipt = sessionStorage.getItem(groupSlot);
+          if (receipt !== "confirmed") {
+            const attempt = receipt ?? crypto.randomUUID();
+            sessionStorage.setItem(groupSlot, attempt);
+            await api.post("/tasks/movement", {
+              kind: "movement",
+              idempotencyKey: "movement:" + attempt,
+              title: taskTitle("movement", activeDealNumber),
+              store: activeStore,
+              assigneeRole: isCentralWarehouse(from) ? "logist" : "consultant",
+              ...(activeDealNumber != null ? { dealNumber: activeDealNumber } : {}),
+              fromStoreMsId,
+              toStoreMsId,
+              positions: positions.map((p) => ({
+                productId: p.productId,
+                quantity: p.quantity,
+                name: p.name,
+              })),
+              metadata: { from, to: target },
+            });
+            sessionStorage.setItem(groupSlot, "confirmed");
           }
         }
         summaries.push(`${from} → ${target}: ${positions.map((p) => p.name).join(", ")}`);
       }
       for (const receipt of receiptSlots) sessionStorage.removeItem(receipt);
-      sessionStorage.removeItem(slot);
       setSuccess(summaries.join("; "));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Не удалось поставить задачу на перемещение");

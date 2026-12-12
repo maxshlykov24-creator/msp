@@ -359,7 +359,7 @@ export async function persist(deal: Deal, acceptCertificatePayments = false): Pr
 export async function reserveServerDeal(
   requested: Omit<Deal, "number" | "createdAt"> & { createdAt?: string },
   idempotencyKey: string,
-  options?: { checkoutUserId?: string; rejectNumber?: number; saveJob?: { actorId: string; who: string; role: string; photos: unknown[]; fulfill: boolean } }
+  options?: { checkoutUserId?: string; checkoutDay?: string; rejectNumber?: number; saveJob?: { actorId: string; who: string; role: string; photos: unknown[]; fulfill: boolean } }
 ): Promise<{ deal: Deal; duplicate: boolean }> {
   // Группировка читает каталог отдельным запросом до блокировки нумератора.
   // Сохранённый чек при повторе возвращаем с первоначальными ценами.
@@ -380,6 +380,7 @@ export async function reserveServerDeal(
       .limit(1);
     if (existing[0]) return { deal: existing[0].data as Deal, duplicate: true };
 
+    if (options?.checkoutDay && options.checkoutDay !== moscowTodayYmd()) throw Object.assign(new Error("Начался новый день. Подтвердите магазин перед сохранением."), {statusCode:409});
     if (options?.checkoutUserId) await checkCheckoutStore(tx, options.checkoutUserId, requested);
 
     const removed = await tx.execute(sql`select 1 from removed_test_deals where operation_key = ${idempotencyKey}

@@ -13,7 +13,7 @@ type Assignment = { day: string; store: Showroom | null; validForMs: number };
 type Staff = { id: string; name: string; login: string; store: Showroom | null };
 type Directory = { day: string; staff: Staff[] };
 
-const Context = createContext<{ store: Showroom; change: () => void; refresh: () => Promise<void> } | null>(null);
+const Context = createContext<{ day: string; store: Showroom; change: () => void; refresh: () => Promise<void> } | null>(null);
 export function useDayStore() {
   const value = useContext(Context);
   if (!value) throw new Error("Сначала выберите магазин");
@@ -71,6 +71,7 @@ export function DayStoreGate({ children }: { children: ReactNode }) {
   const { user, logout } = useAuth();
   const [current, setCurrent] = useState<Assignment | null>(null);
   const latest = useRef<Assignment | null>(null);
+  const lastSelected = useRef<Assignment | null>(null);
   const sequence = useRef(0);
   const deadline = useRef(0);
   const [editing, setEditing] = useState(false);
@@ -84,6 +85,7 @@ export function DayStoreGate({ children }: { children: ReactNode }) {
       setEditing(false);
       setNotice(true);
     }
+    if (next.store) lastSelected.current = next;
     latest.current = next;
     setCurrent(next);
     setError("");
@@ -128,7 +130,7 @@ export function DayStoreGate({ children }: { children: ReactNode }) {
     return () => window.clearTimeout(timer);
   }, [current, refresh]);
 
-  if (!current) return <div className="min-h-screen grid place-content-center gap-3 p-5 text-center" role="status">
+  const waiting = <div className="min-h-screen grid place-content-center gap-3 p-5 text-center" role="status">
     {error ? <>{error}<Button onClick={refresh}>Повторить</Button><Button variant="ghost" onClick={logout}>Выйти из кассы</Button></> : "Загружаем магазин на сегодня…"}
   </div>;
   async function choose(store: Showroom) {
@@ -143,10 +145,13 @@ export function DayStoreGate({ children }: { children: ReactNode }) {
     } catch (e) { await refresh(); throw e; }
   }
   return <>
-    {current.store && <Context.Provider value={{ store: current.store, change: () => setEditing(true), refresh }}>{children}</Context.Provider>}
-    {(!current.store || (editing && user?.role === "admin")) && <StoreChoice key={current.day + current.store}
+    {lastSelected.current?.store && <div hidden={!current?.store}>
+      <Context.Provider value={{ day:lastSelected.current.day, store:lastSelected.current.store, change:() => setEditing(true), refresh }}>{children}</Context.Provider>
+    </div>}
+    {!current && waiting}
+    {current && (!current.store || (editing && user?.role === "admin")) && <StoreChoice key={current.day + current.store}
       current={current.store} onSave={choose} onLogout={current.store ? undefined : logout} onCancel={current.store ? () => setEditing(false) : undefined} />}
-    {current.store && notice && <Dialog onCancel={() => setNotice(false)}>
+    {current?.store && notice && <Dialog onCancel={() => setNotice(false)}>
       <h2 id="day-store-title" className="text-xl font-bold">Магазин на сегодня изменён</h2>
       <p className="my-4">Теперь ваш магазин — {names[current.store]}. Проверьте товары в открытой заявке перед сохранением.</p>
       <Button onClick={() => setNotice(false)}>Понятно</Button>

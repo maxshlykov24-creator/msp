@@ -99,9 +99,16 @@ async function enrichTaskPositionNames(list: Task[]): Promise<Task[]> {
   });
 }
 
-export async function boardTasks() {
-  const rows = await db.select().from(tasks).where(ne(tasks.kind, "sary_send"));
-  return rows.map(toTask);
+export async function boardTasks(): Promise<import("@kassa/shared").BoardTask[]> {
+  const rows = await db.select({
+    dealNumber: tasks.dealNumber, kind: tasks.kind, status: tasks.status, assigneeRole: tasks.assigneeRole,
+    store: tasks.store, completedAt: sql<string>`to_char(${tasks.completedAt} at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`,
+    metadata: sql<Record<string,unknown>>`jsonb_build_object('reservedUntil', ${tasks.metadata}->'reservedUntil',
+      'assigneeName', ${tasks.metadata}->'assigneeName', 'assigneeUserId', ${tasks.metadata}->'assigneeUserId')`,
+  }).from(tasks).where(ne(tasks.kind, "sary_send"));
+  return rows.map(row => ({ ...row, dealNumber: row.dealNumber ?? undefined, store: row.store ?? undefined,
+    kind: row.kind as Task["kind"], status: row.status as Task["status"], assigneeRole: row.assigneeRole as Task["assigneeRole"] }));
+
 }
 
 export async function listTasks(filters: {

@@ -142,7 +142,7 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
     return queueService.receiveCancelledRental(deal.number,req.user.name);
   });
   // Список заявок: локальное зеркало + amo (короткий потолок — иначе мобильный логин/первый экран стопорятся).
-  app.get("/deals/board", { preHandler: [app.authenticate] }, async (req, reply) => {
+  app.get("/deals/board", { preHandler: [app.authenticate] }, async (req) => {
     const q = req.query as Record<string, string>;
     const [rows, tasks, user] = await Promise.all([deals.compactBoard(req.user.role === "admin"), taskService.boardTasks(), getUserById(req.user.sub)]);
     const byDeal = new Map<number, typeof tasks>();
@@ -235,6 +235,12 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
 
   // Расположение позиций заявки (П3, созвон 20.08): состояние deal_item_state
   // для карточки — где физически лежит каждая позиция.
+  app.get("/deals/:ref/linked-returns", { preHandler: [app.authenticate] }, async (req, reply) => {
+    const source = await openDeal((req.params as {ref:string}).ref, req.user.role);
+    if (!source) return reply.code(404).send({message:"Заявка не найдена"});
+    return (await deals.linkedReturns(source)).filter(d => req.user.role === "admin" || !isTestDeal(d));
+  });
+
   app.get("/deals/:ref/item-state", { preHandler: [app.authenticate] }, async (req, reply) => {
     const { ref } = req.params as { ref: string };
     const deal = await openDeal(ref, req.user.role);
@@ -273,7 +279,7 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
     const operationKey = ["refund", "exchange"].includes(parsed.data.kind) && source
       ? `return-source:${source.id}` : `create:${parsed.data.idempotencyKey ?? parsed.data.id}`;
     return withOperationLock(operationKey, async () => {
-    const { photos, number: _ignoredNumber, createdAt, ...raw } = parsed.data;
+    const { photos, number: _ignoredNumber, createdAt, checkoutDay, ...raw } = parsed.data;
     const idempotencyKey = raw.idempotencyKey ?? raw.id!;
     const requested = raw as unknown as Omit<Deal, "number" | "createdAt">;
     requested.id = raw.id ?? idempotencyKey;
@@ -309,7 +315,7 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
       && (requested.total <= 0 || requested.paid >= requested.total) && FULFILLABLE.has(requested.kind)
       && (requested.kind !== "company" || requested.issued === true);
     const reserved = await deals.reserveServerDeal({ ...requested, createdAt }, idempotencyKey, {
-      checkoutUserId: req.user.sub,
+      checkoutUserId: req.user.sub, checkoutDay,
       saveJob: background ? {actorId:req.user.sub, who:req.user.name, role:req.user.role, photos:photos ?? [], fulfill:fulfillNow} : undefined
     });
     if (background && reserved.duplicate) {

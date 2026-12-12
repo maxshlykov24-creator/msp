@@ -412,6 +412,7 @@ export const createDealSchema = z
     number: z.number().int().nonnegative().optional(),
     linkedDealNumber: z.number().int().positive().optional(),
     createdAt: z.string().datetime().optional(),
+    checkoutDay: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
     funnel: z.enum(["offline", "online", "defects", "return"]),
     kind: dealKindSchema,
     // Пустой консультант допустим только для отложки/обещания от колл-менеджера —

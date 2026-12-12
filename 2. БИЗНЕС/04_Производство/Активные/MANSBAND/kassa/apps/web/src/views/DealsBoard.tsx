@@ -5,7 +5,7 @@ import { useAuth } from "../auth/AuthContext";
 import { consultantNames, useStaffDirectory } from "../auth/staffDirectory";
 import { api, USE_MOCK } from "../api/client";
 import { ArrowRight, Search, Filter, X, ChevronDown, ChevronUp } from "lucide-react";
-import { useStore } from "../store";
+import { useStore, confirmFormLeave } from "../store";
 import { money, shortDate, timeOf } from "../lib/format";
 import { Badge, Button, Modal, StageBadge, Select, opts } from "../components/ui";
 import { FUNNEL_LABEL, KIND_LABEL } from "../lib/labels";
@@ -118,6 +118,7 @@ export function DealsBoard({
    * фильтры среза.
    */
   function closeDeal() {
+    if (!confirmFormLeave()) return;
     setActive(null);
     if (origin) {
       // origin приходит одним сегментом: «tasks:crm:pending» → «tasks/crm/pending».

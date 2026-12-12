@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  catalogSearchSchema,
+  dealEditVersion, filterBoard, catalogSearchSchema,
   createDealSchema,
   updateDealSchema,
   EDWIN_EXPENSE_CATEGORIES,
@@ -712,4 +712,19 @@ test("безостаточные аксессуары сохраняют пла�
   const returned = {...source, number:901, linkedDealNumber:900, kind:"refund", items:[{...original[0], qty:1}, original[2]]};
   assert.deepEqual(returnableItems(source,[returned]).map(i => [i.productId,i.qty,cartLineTotal(i)]),
     [[tie.id,1,1500],[square.id,1,700]]);
+});
+
+test("версия карточки учитывает оплату и не зависит от порядка ключей JSON", () => {
+  const original = { payments: [{ id: "a", amount: 700 }], comment: "до" };
+  const version = dealEditVersion(original);
+  assert.deepEqual(dealEditVersion({ ...original, payments: [{ amount: 700, id: "a" }] }), version);
+  assert.notEqual(dealEditVersion({ ...original, payments: [] })["Оплата"], version["Оплата"]);
+  assert.notEqual(dealEditVersion({ ...original, comment: "после" })["Комментарий"], version["Комментарий"]);
+});
+
+test("доска находит старую заявку до разбивки на страницы и сохраняет порядок равных дат", () => {
+  const rows = Array.from({ length: 1001 }, (_, number) => ({ number, stage: "Успех", kind: "sale",
+    createdAt: "2026-12-12T09:00:00Z", clientName: number === 1 ? "Искомый" : "Клиент" }));
+  assert.equal(filterBoard(rows, {q:"искомый", status:"success"}, new Set())[0].number, 1);
+  assert.deepEqual(filterBoard(rows, {}, new Set()).slice(0, 2).map(d => d.number), [1000,999]);
 });
