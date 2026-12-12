@@ -130,6 +130,7 @@ export function PaymentBlock({
               const reserved = await api.get<Array<{ number: string; state: string }>>("/certificates/reserved?includeReviewed=1");
               const row = reserved.find(item => item.number === number);
               message = row?.state === "review_used" ? "Сертификат полностью погашен"
+                 : row?.state === "review_archived" ? "Номер в архиве. Основание указано в разделе «Сертификаты»."
                 : row?.state === "review_refunded" ? "Деньги за сертификат возвращены" : row
                 ? "Номер есть в реестре. Для оплаты нужно подтвердить остаток и срок действия в разделе «Сертификаты»."
                 : "Сертификат не найден";

@@ -36,10 +36,10 @@ interface ReviewRow {
 }
 const reviewActions = {
   comment: "Добавить сведения", confirm: "Подтвердить остаток", used: "Подтвердить полное погашение",
-  refunded: "Подтвердить полный возврат", reopen: "Вернуть на сверку",
+  refunded: "Подтвердить полный возврат", archive: "Перенести в архив", reopen: "Вернуть на сверку",
 };
 type Decision = keyof typeof reviewActions;
-const archivedReview = (row: ReviewRow) => row.state === "review_used" || row.state === "review_refunded";
+const archivedReview = (row: ReviewRow) => row.state === "review_used" || row.state === "review_refunded" || row.state === "review_archived";
 
 function ReviewDialog({row, admin, close, saved}: {
   row: ReviewRow; admin: boolean; close: () => void; saved: () => Promise<void>;
@@ -56,7 +56,7 @@ function ReviewDialog({row, admin, close, saved}: {
   const [error,setError] = useState("");
   const canSave = admin || !archivedReview(row);
   const options: Decision[] = archivedReview(row) ? ["reopen"] : admin && row.state === "reserved"
-    ? ["comment","confirm","used","refunded"] : ["comment"];
+    ? ["comment","confirm","used","refunded","archive"] : ["comment"];
   const confirmation = action === "confirm";
   async function submit(event: React.FormEvent) {
     event.preventDefault();
@@ -240,7 +240,7 @@ export function Certificates() {
       }}/>}
       {reviewed.length > 0 && <details className="card my-3 p-4" open={Boolean(numberQuery)}>
         <summary className="cursor-pointer font-semibold">Сверка завершена · {reviewed.length}</summary>
-        <ul className="mt-2 flex flex-wrap gap-2">{reviewed.map(row=><li key={row.number}><button type="button" className="rounded-lg border border-ink-600 px-3 py-2 underline" onClick={()=>setReview(row)}>{row.number} · {row.state === "review_used" ? "Погашен" : "Возврат"}</button></li>)}</ul>
+        <ul className="mt-2 flex flex-wrap gap-2">{reviewed.map(row=><li key={row.number}><button type="button" className="rounded-lg border border-ink-600 px-3 py-2 underline" onClick={()=>setReview(row)}>{row.number} · {row.state === "review_used" ? "Погашен" : row.state === "review_refunded" ? "Возврат" : "В архиве"}</button></li>)}</ul>
       </details>}
       {reservedError && <p role="alert" className="my-2 text-amber-300">{reservedError}</p>}
       {matchingReserved.length > 0 && (

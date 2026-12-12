@@ -27,7 +27,7 @@ export async function reservedNumbers(includeReviewed = false) {
   return Array.from(await db.execute(sql`SELECT number, note, state,
     CASE WHEN source_key ~ '^amo:32417154:[0-9]+$' THEN split_part(source_key, ':', 3) END AS "amoLeadId"
     FROM certificate_numbers WHERE state IN ('reserved','reserved_new')
-      OR (${includeReviewed} AND state IN ('review_used','review_refunded')) ORDER BY number`));
+      OR (${includeReviewed} AND state IN ('review_used','review_refunded','review_archived')) ORDER BY number`));
 }
 
 const amount = z.number().finite().nonnegative().max(21474836.47)
@@ -37,7 +37,7 @@ const confirmed = z.object({
   issuedAt: z.string(), validFrom: z.string(), validUntil: z.string(),
 });
 export const reviewSchema = z.object({
-  decision: z.enum(["comment","confirm","used","refunded","reopen"]),
+  decision: z.enum(["comment","confirm","used","refunded","archive","reopen"]),
   expectedNote: z.string(), expectedState: z.string(),
   evidence: z.string().trim().min(3, "Укажи документ или результат проверки").max(800),
   certificate: confirmed.optional(),
@@ -54,7 +54,7 @@ export async function reviewCertificate(raw: string, input: ReviewInput, actor: 
     const [row] = await tx.execute(sql`SELECT state,note,source_key FROM certificate_numbers WHERE number=${number} FOR UPDATE`);
     if (!row || row.state !== input.expectedState || row.note !== input.expectedNote)
       throw new Error("Запись изменилась. Обнови реестр и открой номер снова");
-    const archived = row.state === "review_used" || row.state === "review_refunded";
+    const archived = row.state === "review_used" || row.state === "review_refunded" || row.state === "review_archived";
     if (row.state !== "reserved" && row.state !== "reserved_new" && !archived)
       throw new Error("Сверка уже завершена");
     if ((archived && decision !== "reopen") || (!archived && decision === "reopen"))
@@ -64,12 +64,12 @@ export async function reviewCertificate(raw: string, input: ReviewInput, actor: 
     if ((await tx.select({number:certificates.number}).from(certificates).where(sql`${certificates.number}=${number}`)).length)
       throw new Error("Финансовая карточка уже существует");
     const state = cert ? "issued" : decision === "used" ? "review_used" : decision === "refunded" ? "review_refunded"
-      : decision === "reopen" ? "reserved" : String(row.state);
+      : decision === "archive" ? "review_archived" : decision === "reopen" ? "reserved" : String(row.state);
     if (cert) {
       await tx.insert(certificates).values({number, nominal: Math.round(cert.nominal * 100), balance: Math.round(cert.balance * 100),
         type: cert.type, issuedAt: cert.issuedAt, validFrom: cert.validFrom, validUntil: cert.validUntil, status: "active"});
     }
-    const descriptions = {comment:"Комментарий",confirm:"Остаток подтверждён",used:"Полностью погашен",refunded:"Деньги возвращены",reopen:"Возвращён на сверку"};
+    const descriptions = {comment:"Комментарий",confirm:"Остаток подтверждён",used:"Полностью погашен",refunded:"Деньги возвращены",archive:"Перенесён в архив",reopen:"Возвращён на сверку"};
     const note = [row.note, descriptions[decision] + " · " + evidence].filter(Boolean).join("\n");
     await tx.execute(sql`UPDATE certificate_numbers SET state=${state},note=${note} WHERE number=${number}`);
     await tx.insert(auditLog).values({actorId:actor.id,actorName:actor.name,actorRole:actor.role,
