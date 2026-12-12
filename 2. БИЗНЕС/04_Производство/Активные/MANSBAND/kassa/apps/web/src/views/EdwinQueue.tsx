@@ -1,5 +1,5 @@
 import { DatePicker } from "../components/DatePicker";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Send, Check, ArrowLeftRight, Banknote, Coins, ReceiptText, Plus, Trash2, Undo2, Wallet } from "lucide-react";
 import { useStore } from "../store";
 import { money, timeOf, shortDate } from "../lib/format";
@@ -150,6 +150,10 @@ export function EdwinQueue() {
   const [dealLoading, setDealLoading] = useState(false);
   const [dealError, setDealError] = useState<string | null>(null);
 
+  const expenseLock = useRef(false);
+  const [expenseBusy, setExpenseBusy] = useState(false);
+  const [expenseNotice, setExpenseNotice] = useState("");
+  const expenseSlot = "kassa:expense:" + user?.id;
   const [expenseOpen, setExpenseOpen] = useState(false);
   const [expenseCategory, setExpenseCategory] = useState<string>(EDWIN_EXPENSE_CATEGORIES[0]);
   const [expenseAmount, setExpenseAmount] = useState("");
@@ -350,7 +354,40 @@ export function EdwinQueue() {
     setExpenseError(null);
   }
 
+  function confirmedExpense() {
+    sessionStorage.removeItem(expenseSlot);
+    setExpenseOpen(false);
+    resetExpense();
+    loadBalances();
+  }
+
+  async function openExpense() {
+    if (expenseLock.current) return;
+    setExpenseNotice("");
+    const pending = sessionStorage.getItem(expenseSlot);
+    if (pending && !USE_MOCK) {
+      expenseLock.current = true;
+      setExpenseBusy(true);
+      try {
+        const { expense } = await api.get<{ expense: { amount: number } | null }>("/expenses/saved/" + pending);
+        if (expense) {
+          confirmedExpense();
+          setExpenseNotice("Расход сохранён · " + money(expense.amount));
+          return;
+        }
+      } catch {
+        setExpenseNotice("Не удалось проверить предыдущий расход. Повторите проверку.");
+        return;
+      } finally {
+        expenseLock.current = false;
+        setExpenseBusy(false);
+      }
+    }
+    setExpenseOpen(true);
+  }
+
   async function saveExpense() {
+    if (expenseLock.current) return;
     const amount = Number(expenseAmount);
     if (!amount || !expenseDate) return;
     if (expenseSplits.length === 0 && !expenseMethod) {
@@ -368,7 +405,12 @@ export function EdwinQueue() {
     setExpenseError(null);
     if (!USE_MOCK) {
       try {
+        expenseLock.current = true;
+        setExpenseBusy(true);
+        const operationId = sessionStorage.getItem(expenseSlot) ?? crypto.randomUUID();
+        sessionStorage.setItem(expenseSlot, operationId);
         await api.post("/expenses", {
+          operationId,
           category: expenseCategory,
           amount,
           account: expenseSplits[0]?.methodId ?? expenseMethod,
@@ -378,14 +420,21 @@ export function EdwinQueue() {
           description: expenseComment.trim() || undefined,
           spentAt: new Date(`${expenseDate}T12:00:00`).toISOString(),
         });
-      } catch {
-        setExpenseError("Не удалось сохранить расход — попробуйте ещё раз");
-        return;
+      } catch (error) {
+        const pending = sessionStorage.getItem(expenseSlot);
+        const receipt = pending && await api.get<{ expense: { amount: number } | null }>("/expenses/saved/" + pending).catch(() => null);
+        if (receipt && receipt.expense) {
+          setExpenseNotice("Расход сохранён · " + money(receipt.expense.amount));
+        } else {
+          setExpenseError(error instanceof Error ? error.message : "Не удалось подтвердить расход");
+          return;
+        }
+      } finally {
+        expenseLock.current = false;
+        setExpenseBusy(false);
       }
     }
-    setExpenseOpen(false);
-    resetExpense();
-    loadBalances();
+    confirmedExpense();
   }
 
   if (!allowed) {
@@ -428,7 +477,8 @@ export function EdwinQueue() {
           <Send className="text-gold" size={22} />
           <h1 className="text-2xl font-extrabold text-white">Очередь Эдвина</h1>
         </div>
-        <Button onClick={() => setExpenseOpen(true)}>
+        {expenseNotice && <span role="status" className="text-sm">{expenseNotice}</span>}
+        <Button disabled={expenseBusy} onClick={() => void openExpense()}>
           <Plus size={16} /> Расход
         </Button>
       </div>
@@ -896,7 +946,7 @@ export function EdwinQueue() {
         )}
       </Modal>
 
-      <Modal open={expenseOpen} onClose={() => setExpenseOpen(false)} title="Новый расход">
+      <Modal open={expenseOpen} onClose={() => { if (!expenseLock.current) setExpenseOpen(false); }} title="Новый расход">
         <div className="space-y-4">
           <label className="block">
             <div className="field-label">Статья расхода</div>
@@ -988,7 +1038,7 @@ export function EdwinQueue() {
           <div className="flex justify-end">
             <Button
               disabled={
-                !Number(expenseAmount) || !expenseDate ||
+                expenseBusy || !Number(expenseAmount) || !expenseDate ||
                 (expenseSplits.length === 0 ? !expenseMethod : expenseSplits.some((r) => !r.methodId))
               }
               onClick={() => void saveExpense()}

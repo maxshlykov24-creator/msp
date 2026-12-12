@@ -31,7 +31,9 @@ import {
   updateDealSchema,
   updateStageSchema,
 } from "@kassa/shared";
-import { taskTitle } from "@kassa/shared";
+import { getUserById } from "../services/auth.js";
+import { canAccessTask } from "./tasks.routes.js";
+import { filterBoard, isDealOverdue, isDealRelevantToUser, moscowTodayYmd, taskTitle } from "@kassa/shared";
 import type { Deal } from "@kassa/shared";
 import { jobState, savedByKey, retrySave } from "../services/dealSaveJobs.js";
 import * as deals from "../services/deals.js";
@@ -140,6 +142,29 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
     return queueService.receiveCancelledRental(deal.number,req.user.name);
   });
   // Список заявок: локальное зеркало + amo (короткий потолок — иначе мобильный логин/первый экран стопорятся).
+  app.get("/deals/board", { preHandler: [app.authenticate] }, async (req, reply) => {
+    const q = req.query as Record<string, string>;
+    const [rows, tasks, user] = await Promise.all([deals.compactBoard(req.user.role === "admin"), taskService.boardTasks(), getUserById(req.user.sub)]);
+    const byDeal = new Map<number, typeof tasks>();
+    for (const task of tasks) {
+      if (!task.dealNumber || !canAccessTask(task, req.user)) continue;
+      const group = byDeal.get(task.dealNumber) ?? [];
+      group.push(task);
+      byDeal.set(task.dealNumber, group);
+    }
+    const overdue = new Set<number>();
+    const today = moscowTodayYmd();
+    for (const d of rows) {
+      const tasks = byDeal.get(d.number) ?? [];
+      if (isDealOverdue(d, today, tasks) && (req.user.role === "logist" || isDealRelevantToUser(d, user, tasks))) overdue.add(d.number);
+    }
+    const filtered = filterBoard(rows, q, overdue);
+    const next = q.before ? filtered.filter(d => d.createdAt.localeCompare(q.before!) < 0 || (d.createdAt === q.before && d.number < Number(q.number))) : filtered;
+    const page = next.slice(0,60);
+    return { rows: page, matched: filtered.length, total: rows.length, overdue: overdue.size, more: next.length > page.length,
+      stages: [...new Set(rows.map(d => d.stage))] };
+  });
+
   app.get("/deals", { preHandler: [app.authenticate] }, async (req) => {
     const local = visibleLocalDeals(await deals.listLocal());
     // Открытые: тёплый кэш сразу, холодный старт до 40с. Закрытые с июня
@@ -163,7 +188,11 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
   app.get("/deals/search", { preHandler: [app.authenticate] }, async (req, reply) => {
     const parsed = dealsSearchSchema.safeParse(req.query);
     if (!parsed.success) return reply.code(400).send({ message: parsed.error.issues[0]?.message });
-    const found = await deals.searchAmo(parsed.data);
+    const tail = parsed.data.phone?.replace(/\D/g, "").slice(-10);
+    const localOnly = (req.query as { local?: string }).local === "1";
+    const found = localOnly && tail?.length === 10
+      ? await deals.searchLocalSuccessByPhone(tail)
+      : await deals.searchAmo(parsed.data);
     if (req.user.role === "admin") return found;
     const hidden = await deals.testDealKeys();
     return found.filter(
@@ -190,7 +219,16 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
 
   app.get("/deals/:ref", { preHandler: [app.authenticate] }, async (req, reply) => {
     const { ref } = req.params as { ref: string };
-    const deal = await openDeal(ref, req.user.role);
+    let deal = await openDeal(ref, req.user.role);
+    if (!deal && /^\d+$/.test(ref)) {
+      const number = Number(ref);
+      const local = await deals.getByAmoLeadId(number);
+      const candidate = local ?? deals.boardSnapshotDetail(number);
+      if (candidate && !(await deals.removedAmoIds()).has(number)) {
+        const hidden = req.user.role === "admin" ? null : await deals.testDealKeys();
+        if (!hidden || (!isTestDeal(candidate) && !hidden.amoIds.has(number) && !hidden.numbers.has(candidate.number) && !hidden.numbers.has(number))) deal = candidate;
+      }
+    }
     if (!deal) return reply.code(404).send({ message: "Заявка не найдена" });
     return deal;
   });

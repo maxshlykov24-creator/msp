@@ -5,7 +5,7 @@ import { getToken } from "./client";
 
 type Handler = (ev: WsEvent) => void;
 
-export function connectWs(onEvent: Handler): () => void {
+export function connectWs(onEvent: Handler, onReconnect?: () => void): () => void {
   let socket: WebSocket | null = null;
   let closed = false;
   let retry = 0;
@@ -23,6 +23,7 @@ export function connectWs(onEvent: Handler): () => void {
     socket = new WebSocket(wsBase, ["kassa", `bearer.${token}`]);
 
     socket.onopen = () => {
+      if (retry > 0 && !closed) onReconnect?.();
       retry = 0;
     };
     socket.onmessage = (e) => {

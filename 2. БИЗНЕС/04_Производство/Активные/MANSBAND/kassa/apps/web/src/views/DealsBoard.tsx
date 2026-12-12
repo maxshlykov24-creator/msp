@@ -1,6 +1,6 @@
 import { DatePicker } from "../components/DatePicker";
-import { useEffect, useMemo, useState } from "react";
-import { isDealOverdue, isDealRelevantToUser, type Task } from "@kassa/shared";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { isDealOverdue, isDealRelevantToUser, filterBoard, KIND_GROUPS, type BoardPage, type BoardDeal } from "@kassa/shared";
 import { useAuth } from "../auth/AuthContext";
 import { consultantNames, useStaffDirectory } from "../auth/staffDirectory";
 import { api, USE_MOCK } from "../api/client";
@@ -14,7 +14,7 @@ import {
   SALE_STAGES,
   STORES,
 } from "../data/mock";
-import type { Deal, DealKind } from "../data/types";
+import type { Deal } from "../data/types";
 import { DealWorkspace } from "./DealWorkspace";
 import { Hint } from "../lib/hints";
 
@@ -22,49 +22,6 @@ import { Hint } from "../lib/hints";
  * Фильтры на доске.
  * Обещания и отложки — срез по этапам; исходный вид заявки сохраняется.
  */
-const KIND_GROUPS: {
-  id: string;
-  label: string;
-  kinds: DealKind[] | null;
-  /** Только для вкладки «Отложка»: доп. этапы у kind=sale. */
-  saleStages?: string[];
-}[] = [
-  { id: "all", label: "Все", kinds: null },
-  { id: "sale", label: "Продажи", kinds: ["sale"] },
-  {
-    id: "deferred",
-    label: "Отложка",
-    kinds: ["deferred"],
-    saleStages: ["Ждет товар", "Товар в пути", "Товар в магазине", "Товар отложен"],
-  },
-  { id: "promise", label: "Обещания", kinds: ["promise"] },
-  { id: "rental", label: "Аренда", kinds: ["rental"] },
-  { id: "cert", label: "Сертификаты", kinds: ["cert_plastic", "cert_digital"] },
-  { id: "company", label: "Продажи компании", kinds: ["company"] },
-  { id: "delivery", label: "Онлайн-продажи", kinds: ["delivery"] },
-  { id: "defect_all", label: "Все дефекты", kinds: ["defect", "drycleaning", "resew", "wrong_size", "wrong_label"] },
-  { id: "defect", label: "Браки", kinds: ["defect"] },
-  { id: "drycleaning", label: "Химчистка", kinds: ["drycleaning"] },
-  { id: "resew", label: "Перешив", kinds: ["resew"] },
-  { id: "wrong_size", label: "Перепутан размер", kinds: ["wrong_size"] },
-  { id: "wrong_label", label: "Некорректная бирка", kinds: ["wrong_label"] },
-];
-
-function matchesKindGroup(
-  d: Deal,
-  group: (typeof KIND_GROUPS)[number]
-): boolean {
-  if (!group.kinds) return true;
-  if (group.id === "promise") return d.stage === "Дано обещание" || (d.kind === "promise" && !["Ждет товар", "Товар в пути", "Товар в магазине", "Товар отложен"].includes(d.stage));
-  if (group.id === "deferred") return ["sale", "company", "rental", "deferred", "promise"].includes(d.kind) && ["Ждет товар", "Товар в пути", "Товар в магазине", "Товар отложен"].includes(d.stage);
-  if (group.kinds.includes(d.kind)) return true;
-  // Продажи на этапах отложки — во вкладке «Отложка», но не компания/аренда.
-  if (group.saleStages && d.kind === "sale" && group.saleStages.includes(d.stage)) {
-    return true;
-  }
-  return false;
-}
-
 const STATUS_FILTERS = [
   { id: "all", label: "Все" },
   { id: "open", label: "Открытые" },
@@ -74,22 +31,6 @@ const STATUS_FILTERS = [
 ] as const;
 
 const STORE_OPTIONS = STORES.filter((s) => s !== "Онлайн-магазин");
-
-function isSuccess(d: Deal): boolean {
-  return d.stage === "Успех";
-}
-
-function isFail(d: Deal): boolean {
-  return d.stage === "Провал";
-}
-
-function isClosed(d: Deal): boolean {
-  return isSuccess(d) || isFail(d) || d.stage === "Не слив";
-}
-
-function createdDay(iso: string): string {
-  return iso.slice(0, 10);
-}
 
 export function DealsBoard({
   onNew,
@@ -109,7 +50,9 @@ export function DealsBoard({
   /** Откуда открыли карточку (очередь Эдвина, Миши, экран задач) — туда и вернёмся. */
   origin?: string | null;
 }) {
-  const { deals, dealsLoading } = useStore();
+  const { deals, replaceDeal } = useStore();
+  const replaceRef = useRef(replaceDeal);
+  replaceRef.current = replaceDeal;
   const { user } = useAuth();
   const isLogist = user?.role === "logist";
   const defaultStatus = isLogist || user?.role === "admin" ? "all" : "open";
@@ -117,41 +60,18 @@ export function DealsBoard({
   const consultantOptions = consultantNames(staff);
   const moscowDay = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Moscow" }).format(new Date());
   const [today, setToday] = useState(moscowDay);
-  const [attentionTasks, setAttentionTasks] = useState<Task[]>([]);
+  const [refreshSeq, setRefreshSeq] = useState(0);
   useEffect(() => {
-    let active = true;
-    let latestRequest = 0;
     const refresh = () => {
-      const request = ++latestRequest;
-      setToday(new Intl.DateTimeFormat("en-CA", { timeZone: "Europe/Moscow" }).format(new Date()));
-      if (!USE_MOCK) void api.get<Task[]>("/tasks").then((rows) => {
-        if (active && request === latestRequest) setAttentionTasks(rows);
-      }).catch(() => {});
+      if (document.hidden) return;
+      setToday(moscowDay());
+      setRefreshSeq(seq => seq + 1);
     };
-    refresh();
-    const timer = window.setInterval(refresh, 30_000);
-    window.addEventListener("focus", refresh);
-    window.addEventListener("kassa:tasks", refresh);
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-      window.removeEventListener("focus", refresh);
-      window.removeEventListener("kassa:tasks", refresh);
-    };
+    const timer = window.setInterval(refresh, 60_000);
+    const events = ["focus", "online", "kassa:tasks", "kassa:board"];
+    events.forEach(event => window.addEventListener(event, refresh));
+    return () => { window.clearInterval(timer); events.forEach(event => window.removeEventListener(event, refresh)); };
   }, []);
-  const myOverdue = useMemo(() => {
-    const byDeal = new Map<number, Task[]>();
-    for (const task of attentionTasks) {
-      if (task.dealNumber == null) continue;
-      const group = byDeal.get(task.dealNumber);
-      if (group) group.push(task);
-      else byDeal.set(task.dealNumber, [task]);
-    }
-    return new Set(deals.filter((deal) => {
-      const tasks = byDeal.get(deal.number) ?? [];
-      return isDealOverdue(deal, today, tasks) && (isLogist || isDealRelevantToUser(deal, user, tasks));
-    }).map((deal) => deal.number));
-  }, [deals, today, isLogist, user, attentionTasks]);
   const [q, setQ] = useState("");
   const [kindGroup, setKindGroup] = useState<string>(initialGroup ?? "all");
   const [statusFilter, setStatusFilter] = useState<string>(
@@ -166,14 +86,20 @@ export function DealsBoard({
   const [visibleCount, setVisibleCount] = useState(60);
   const [filtersOpen, setFiltersOpen] = useState(false);
 
+  const [detailError, setDetailError] = useState("");
   useEffect(() => {
-    if (!initialDealNumber) {
-      setActive(null);
-      return;
-    }
-    const deal = deals.find((row) => row.number === initialDealNumber);
-    if (deal) setActive(deal);
-  }, [initialDealNumber, deals]);
+    setActive(null);
+    setDetailError("");
+    if (!initialDealNumber) return;
+    if (USE_MOCK) { setActive(deals.find(d => d.number === initialDealNumber) ?? null); return; }
+    const controller = new AbortController();
+    api.get<Deal>("/deals/" + initialDealNumber, controller.signal).then(d => {
+      if (controller.signal.aborted) return;
+      replaceRef.current(d);
+      setActive(d);
+    }).catch(e => { if (!controller.signal.aborted) setDetailError(e.message); });
+    return () => controller.abort();
+  }, [initialDealNumber, USE_MOCK ? deals : null]);
 
   // Пресет из URL (#board/<group>/<status>). Старые ссылки на дефекты → «Все».
   useEffect(() => {
@@ -202,8 +128,7 @@ export function DealsBoard({
     if (window.location.hash.replace(/^#/, "") !== next) window.location.hash = next;
   }
 
-  function openDeal(d: Deal) {
-    setActive(d);
+  function openDeal(d: BoardDeal) {
     const next = `board/${kindGroup}/${statusFilter}/${d.number}`;
     if (window.location.hash.replace(/^#/, "") !== next) window.location.hash = next;
   }
@@ -226,16 +151,44 @@ export function DealsBoard({
     setDateTo("");
   }
 
-  const group = KIND_GROUPS.find((g) => g.id === kindGroup) ?? KIND_GROUPS[0];
-
-  const stageOptions = useMemo(() => {
-    const set = new Set<string>(SALE_STAGES);
-    for (const d of deals) {
-      if (!HIDDEN_STAGES.has(d.stage)) set.add(d.stage);
+  const [page, setPage] = useState<BoardPage | null>(null);
+  const [boardError, setBoardError] = useState("");
+  const [dealsLoading, setDealsLoading] = useState(true);
+  const [cursor, setCursor] = useState<{before: string; number: number} | null>(null);
+  const filters = useMemo(() => ({ q, group: kindGroup, status: statusFilter, store: storeFilter, consultant: consultantFilter,
+    stage: stageFilter, from: dateFrom, to: dateTo }), [q, kindGroup, statusFilter, storeFilter, consultantFilter, stageFilter, dateFrom, dateTo]);
+  const lastQuery = useRef({ filters, refreshSeq });
+  useEffect(() => {
+    const reset = lastQuery.current.filters !== filters || lastQuery.current.refreshSeq !== refreshSeq;
+    const changedFilters = lastQuery.current.filters !== filters;
+    lastQuery.current = {filters, refreshSeq};
+    if (changedFilters) setPage(null);
+    if (reset && cursor) { setCursor(null); return; }
+    if (USE_MOCK) {
+      const overdue = new Set(deals.filter(d => isDealOverdue(d, today) && (isLogist || isDealRelevantToUser(d, user, []))).map(d => d.number));
+      const rows = filterBoard(deals, filters, overdue);
+      setPage({ rows: rows.slice(0, visibleCount), total: deals.length, matched: rows.length, overdue: overdue.size,
+        more: visibleCount < rows.length, stages: deals.map(d => d.stage) });
+      setDealsLoading(false);
+      return;
     }
-    return Array.from(set).filter((s) => !HIDDEN_STAGES.has(s));
-  }, [deals]);
-
+    const controller = new AbortController();
+    setDealsLoading(true);
+    setBoardError("");
+    const timer = window.setTimeout(() => {
+      api.getQuery<BoardPage>("/deals/board", { ...filters, ...cursor }, controller.signal).then(next => {
+        if (controller.signal.aborted) return;
+        setPage(prev => {
+          if (!cursor || !prev) return next;
+          const seen = new Set(prev.rows.map(d => d.number));
+          return {...next, rows: [...prev.rows, ...next.rows.filter(d => !seen.has(d.number))]};
+        });
+      }).catch(e => { if (!controller.signal.aborted) setBoardError(e.message); })
+        .finally(() => { if (!controller.signal.aborted) setDealsLoading(false); });
+    }, changedFilters && q ? 150 : 0);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [filters, cursor, refreshSeq, USE_MOCK ? visibleCount : 0, USE_MOCK ? deals : null]);
+  const stageOptions = [...new Set([...SALE_STAGES, ...(page?.stages ?? [])])].filter(s => !HIDDEN_STAGES.has(s));
   const extraActive =
     storeFilter !== "all" ||
     consultantFilter !== "all" ||
@@ -243,70 +196,15 @@ export function DealsBoard({
     !!dateFrom ||
     !!dateTo;
 
-  const filtered = useMemo(() => {
-    const list = deals.filter((d) => {
-      const matchQ =
-        d.clientName.toLowerCase().includes(q.toLowerCase()) ||
-        d.clientPhone.includes(q) ||
-        String(d.number).includes(q);
-      const matchKind = matchesKindGroup(d, group);
-      const matchStatus =
-        statusFilter === "all"
-          ? true
-          : statusFilter === "open"
-            ? !isClosed(d)
-            : statusFilter === "success"
-              ? isSuccess(d)
-              : statusFilter === "fail"
-                ? isFail(d)
-                : myOverdue.has(d.number);
-      const matchStore = storeFilter === "all" || d.store === storeFilter;
-      const matchConsultant = consultantFilter === "all" || d.consultant === consultantFilter;
-      const matchStage = stageFilter === "all" || d.stage === stageFilter;
-      const day = createdDay(d.createdAt);
-      const matchFrom = !dateFrom || day >= dateFrom;
-      const matchTo = !dateTo || day <= dateTo;
-      return (
-        matchQ &&
-        matchKind &&
-        matchStatus &&
-        matchStore &&
-        matchConsultant &&
-        matchStage &&
-        matchFrom &&
-        matchTo
-      );
-    });
-    // Новее сверху
-    return list.sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
-  }, [
-    deals,
-    q,
-    group,
-    statusFilter,
-    storeFilter,
-    consultantFilter,
-    stageFilter,
-    dateFrom,
-    dateTo,
-    myOverdue,
-  ]);
-
-  // Сброс пагинации при смене фильтров — иначе «пусто» при узком срезе.
-  useEffect(() => {
-    setVisibleCount(60);
-  }, [q, kindGroup, statusFilter, storeFilter, consultantFilter, stageFilter, dateFrom, dateTo]);
-
-  const visible = filtered.slice(0, visibleCount);
-  const hasMore = filtered.length > visibleCount;
-
+  const visible = page?.rows ?? [];
+  const hasMore = !!page?.more;
   return (
     <div>
       <div className="flex items-center justify-between mb-1 gap-3 flex-wrap">
         <div>
           <h1 className="text-2xl font-extrabold text-white">Заявки</h1>
           <p className="text-mute text-sm mt-0.5">
-            {dealsLoading ? "Загрузка заявок…" : `${filtered.length} из ${deals.length}`}
+            {page ? `${page.matched} из ${page.total}` : "Загрузка заявок…"}
           </p>
         </div>
         {!isLogist && <Button onClick={onNew}>+ Новая заявка</Button>}
@@ -351,10 +249,10 @@ export function DealsBoard({
               }`}
             >
               {f.label}
-              {f.id === "overdue" && myOverdue.size > 0 && (
+              {f.id === "overdue" && (page?.overdue ?? 0) > 0 && (
                 <span className="ml-1.5 inline-flex min-w-5 h-5 items-center justify-center rounded-full bg-red-600 px-1 text-[11px] font-bold text-white"
                   title="Незакрытые просроченные заявки, относящиеся к вам">
-                  {myOverdue.size}
+                  {(page?.overdue ?? 0)}
                 </span>
               )}
             </button>
@@ -516,7 +414,7 @@ export function DealsBoard({
                   </td>
                 </tr>
               ))}
-              {filtered.length === 0 && (
+              {visible.length === 0 && !boardError && (
                 <tr>
                   <td colSpan={10} className="px-4 py-10 text-center text-mute">
                     <Filter size={20} className="mx-auto mb-2 opacity-50" />
@@ -529,14 +427,16 @@ export function DealsBoard({
         </div>
         {hasMore && (
           <div className="p-3 border-t border-ink-700 text-center">
-            <Button variant="subtle" onClick={() => setVisibleCount((n) => n + 60)}>
-              Показать ещё ({filtered.length - visibleCount})
+            <Button variant="subtle" disabled={dealsLoading} onClick={() => { const last = visible[visible.length-1]; if (USE_MOCK) setVisibleCount(n => n + 60); else if (last) setCursor({before:last.createdAt, number:last.number}); }}>
+              Показать ещё ({(page?.matched ?? 0) - visible.length})
             </Button>
           </div>
         )}
       </div>
 
-      <Modal open={!!active} onClose={closeDeal} closeOnly xl>
+      {boardError && <p role="alert">{boardError} <Button onClick={() => setRefreshSeq(n => n + 1)}>Повторить</Button></p>}
+      <Modal open={!!initialDealNumber} onClose={closeDeal} closeOnly xl>
+        {!active && <p role="status">{detailError || "Открываем заявку…"}</p>}
         {active && (
           <DealWorkspace
             deal={active}

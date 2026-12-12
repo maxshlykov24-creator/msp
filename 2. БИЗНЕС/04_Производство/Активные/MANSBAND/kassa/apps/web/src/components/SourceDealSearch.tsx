@@ -1,5 +1,5 @@
 import { isReturnSource, returnableItems } from "@kassa/shared";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ExternalLink, Search } from "lucide-react";
 import { api, apiPath, USE_MOCK } from "../api/client";
 import type { Deal } from "../data/types";
@@ -62,30 +62,38 @@ export function SourceDealSearch({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const sequence = useRef(0);
+  const [picking, setPicking] = useState(false);
+  useEffect(() => () => { sequence.current++; }, []);
+
   function openSourceDeal(number: number) {
     window.location.hash = `board/all/all/${number}`;
   }
 
   async function pick(deal: Deal) {
+    const current = ++sequence.current;
     setBusy(true);
+    setPicking(true);
     setError(null);
     try {
       const available = USE_MOCK
         ? { ...deal, items: returnableItems(deal, deals) }
         : await api.get<Deal>(`/deals/${deal.number}/return-items`);
+      if (current !== sequence.current) return;
       if (!available.items.length) {
         setError("В этой заявке нет доступных позиций для возврата: товар уже возвращён или состав продажи не заполнен");
         return;
       }
       onPick(available);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Не удалось проверить позиции возврата");
+      if (current === sequence.current) setError(err instanceof Error ? err.message : "Не удалось проверить позиции возврата");
     } finally {
-      setBusy(false);
+      if (current === sequence.current) { setBusy(false); setPicking(false); }
     }
   }
 
   async function find() {
+    const current = ++sequence.current;
     const tail = phoneTail(phone);
     if (!tail) {
       setError("Введите телефон целиком");
@@ -97,8 +105,13 @@ export function SourceDealSearch({
     setError(null);
     setSearched(true);
     try {
-      const local = localSuccessByPhone(deals, phone);
-      const remote = await remoteSuccessByPhone(phone).catch(() => [] as Deal[]);
+      const cached = localSuccessByPhone(deals, phone);
+      setMatches(cached);
+      const local = USE_MOCK ? cached : (await api.getQuery<Deal[]>("/deals/search", { phone: tail, local: 1 })).filter(isReturnSource);
+      if (current !== sequence.current) return;
+      setMatches(local);
+      const remote = await remoteSuccessByPhone(phone);
+      if (current !== sequence.current) return;
       const coveredAmo = new Set(local.flatMap((deal) => (deal.amoLeadId ? [deal.amoLeadId] : [])));
       const byNumber = new Map<number, Deal>();
       for (const deal of remote) {
@@ -109,8 +122,10 @@ export function SourceDealSearch({
       const found = [...byNumber.values()].sort((a, b) => (b.createdAt || "").localeCompare(a.createdAt || ""));
       setMatches(found);
       if (found.length === 1) await pick(found[0]);
+    } catch (err) {
+      if (current === sequence.current) setError(err instanceof Error ? err.message : "Не удалось проверить заявки");
     } finally {
-      setBusy(false);
+      if (current === sequence.current) setBusy(false);
     }
   }
 
@@ -178,6 +193,7 @@ export function SourceDealSearch({
               value={phone}
               placeholder="+7 (___) ___-__-__"
               onChange={(e) => {
+                sequence.current++; setBusy(false); setPicking(false); setError(null);
                 setPhone(formatPhone(e.target.value));
                 setSearched(false);
                 setMatches([]);
@@ -203,13 +219,13 @@ export function SourceDealSearch({
           Успешных заявок с этим телефоном нет. Можно провести без привязки.
         </div>
       )}
-      {matches.length > 1 && (
+      {matches.length > 0 && (
         <div className="mt-3 space-y-1.5">
           {matches.map((deal) => (
             <button
               key={deal.id || deal.number}
               type="button"
-              disabled={busy}
+              disabled={picking}
               onClick={() => void pick(deal)}
               className="w-full text-left rounded-lg border border-ink-700 bg-ink-900 px-3 py-2 hover:border-ink-500"
             >
@@ -224,7 +240,7 @@ export function SourceDealSearch({
         </div>
       )}
       <div className="mt-3">
-        <Button variant="subtle" onClick={() => onUnlinked(formatPhone(phone), clientName.trim())}>
+        <Button variant="subtle" disabled={busy || (!!phone.trim() && (!searched || !!error))} onClick={() => onUnlinked(formatPhone(phone), clientName.trim())}>
           Провести без привязки к заявке
         </Button>
       </div>

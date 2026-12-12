@@ -1,3 +1,4 @@
+import type { BoardDeal } from "./pricing.js";
 import { settledItems, cartLineTotal, isTestDeal } from "./pricing.js";
 import type { Deal, DealKind, Task, TaskAssigneeRole, TaskKind, User } from "./types.js";
 
@@ -171,7 +172,7 @@ export function stageDateError(deal: { stage?: string; meetingDate?: string; app
 }
 
 /** Открытая заявка с истёкшим календарным сроком. Сегодня ещё не просрочка. */
-export function isDealOverdue(deal: Deal, today: string, tasks: readonly Task[] = []): boolean {
+export function isDealOverdue(deal: BoardDeal, today: string, tasks: readonly Task[] = []): boolean {
   if (["Успех", "Провал", "Не слив"].includes(deal.stage)) return false;
   if (deal.moneyCancellation || (deal.kind === "rental" && (deal.rentalReturnedAt || ["returned", "closed"].includes(deal.rentalStatus ?? "")))) return false;
   const deadline = deal.stage === "Дано обещание" ? deal.actualUntil
@@ -199,7 +200,7 @@ export function isDealOverdue(deal: Deal, today: string, tasks: readonly Task[] 
 }
 
 /** Ответственный в заявке или в незакрытой задаче; руководители видят всё. */
-export function isDealRelevantToUser(deal: Deal, user: User | null, tasks: Task[]): boolean {
+export function isDealRelevantToUser(deal: BoardDeal, user: User | null, tasks: Task[]): boolean {
   if (!user) return false;
   if (user.role === "admin" || user.role === "rop") return true;
   const sameName = (value?: string) => !!value?.trim() && value.trim().toLowerCase() === user.name.trim().toLowerCase();

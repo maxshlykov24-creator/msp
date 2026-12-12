@@ -549,6 +549,7 @@ export const expenseSplitSchema = z.object({
 
 export const expenseSchema = z
   .object({
+    operationId: z.string().uuid().optional(),
     category: z.enum(EDWIN_EXPENSE_CATEGORIES),
     account: z.string().min(1).max(100),
     amount: z.number().positive(),

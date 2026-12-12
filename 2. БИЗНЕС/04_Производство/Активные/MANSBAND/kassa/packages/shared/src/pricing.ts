@@ -1,4 +1,4 @@
-import type { CartItem, Certificate, Deal } from "./types.js";
+import type { CartItem, Certificate, Deal, DealKind } from "./types.js";
 import { moscowTodayYmd } from "./constants.js";
 
 export function canonicalCertificateNumber(raw: string): string {
@@ -113,7 +113,7 @@ export function settledItems(deal: Deal): CartItem[] {
 }
 
 
-export function isTestDeal(deal: Deal): boolean {
+export function isTestDeal(deal: Pick<Deal, "isTest" | "clientName">): boolean {
   return deal.isTest === true || /(^|[\s·_—-])(тест|test)(?=$|[\s·_—-])/i.test(deal.clientName ?? "");
 }
 export function dealAccountingDay(deal: Deal): string {
@@ -155,4 +155,78 @@ export function visibleLocalDeals<T extends Pick<Deal, "id" | "amoLeadId">>(loca
     local.filter(deal => deal.amoLeadId && !isAmoMirrorDeal(deal)).map(deal => deal.amoLeadId)
   );
   return local.filter(deal => !(isAmoMirrorDeal(deal) && deal.amoLeadId && conducted.has(deal.amoLeadId)));
+}
+
+export const boardFields = ["id", "number", "amoLeadId", "clientPhone", "clientName", "contactDeclined", "kind", "stage", "store", "consultant", "callManager", "funnel", "createdAt", "total", "paid", "actualUntil", "validUntil", "reservedUntil", "deferredUntil", "rentalTo", "rentalStatus", "rentalReturnedAt", "moneyCancellation", "isTest"] as const satisfies readonly (keyof Deal)[];
+export type BoardDeal = Pick<Deal, typeof boardFields[number]>;
+export const KIND_GROUPS: {
+  id: string;
+  label: string;
+  kinds: DealKind[] | null;
+  /** Только для вкладки «Отложка»: доп. этапы у kind=sale. */
+  saleStages?: string[];
+}[] = [
+  { id: "all", label: "Все", kinds: null },
+  { id: "sale", label: "Продажи", kinds: ["sale"] },
+  {
+    id: "deferred",
+    label: "Отложка",
+    kinds: ["deferred"],
+    saleStages: ["Ждет товар", "Товар в пути", "Товар в магазине", "Товар отложен"],
+  },
+  { id: "promise", label: "Обещания", kinds: ["promise"] },
+  { id: "rental", label: "Аренда", kinds: ["rental"] },
+  { id: "cert", label: "Сертификаты", kinds: ["cert_plastic", "cert_digital"] },
+  { id: "company", label: "Продажи компании", kinds: ["company"] },
+  { id: "delivery", label: "Онлайн-продажи", kinds: ["delivery"] },
+  { id: "defect_all", label: "Все дефекты", kinds: ["defect", "drycleaning", "resew", "wrong_size", "wrong_label"] },
+  { id: "defect", label: "Браки", kinds: ["defect"] },
+  { id: "drycleaning", label: "Химчистка", kinds: ["drycleaning"] },
+  { id: "resew", label: "Перешив", kinds: ["resew"] },
+  { id: "wrong_size", label: "Перепутан размер", kinds: ["wrong_size"] },
+  { id: "wrong_label", label: "Некорректная бирка", kinds: ["wrong_label"] },
+];
+
+function matchesKindGroup(
+  d: BoardDeal,
+  group: (typeof KIND_GROUPS)[number]
+): boolean {
+  if (!group.kinds) return true;
+  if (group.id === "promise") return d.stage === "Дано обещание" || (d.kind === "promise" && !["Ждет товар", "Товар в пути", "Товар в магазине", "Товар отложен"].includes(d.stage));
+  if (group.id === "deferred") return ["sale", "company", "rental", "deferred", "promise"].includes(d.kind) && ["Ждет товар", "Товар в пути", "Товар в магазине", "Товар отложен"].includes(d.stage);
+  if (group.kinds.includes(d.kind)) return true;
+  // Продажи на этапах отложки — во вкладке «Отложка», но не компания/аренда.
+  if (group.saleStages && d.kind === "sale" && group.saleStages.includes(d.stage)) {
+    return true;
+  }
+  return false;
+}
+
+
+export interface BoardFilters {
+  q?: string; group?: string; status?: string; store?: string; consultant?: string; stage?: string; from?: string; to?: string;
+}
+export function filterBoard(rows: BoardDeal[], filters: BoardFilters, overdue: Set<number>) {
+  const {q = "", status = "all", store = "all", consultant = "all", stage = "all", from, to} = filters;
+  const group = KIND_GROUPS.find(g => g.id === filters.group) ?? KIND_GROUPS[0]!;
+  const query = q.toLowerCase().trim();
+  return rows.filter(d => {
+    if (!matchesKindGroup(d, group)) return false;
+    if (status === "open" && ["Успех", "Провал", "Не слив"].includes(d.stage)) return false;
+    if (status === "success" && d.stage !== "Успех" || status === "fail" && d.stage !== "Провал") return false;
+    if (status === "overdue" && !overdue.has(d.number)) return false;
+    if (store !== "all" && d.store !== store || consultant !== "all" && d.consultant !== consultant || stage !== "all" && d.stage !== stage) return false;
+    const day = d.createdAt.slice(0, 10);
+    if (from && day < from || to && day > to) return false;
+    return !query || (d.clientName ?? "").toLowerCase().includes(query) || (d.clientPhone ?? "").includes(query) || String(d.number).includes(query);
+  }).sort((a,b) => b.createdAt.localeCompare(a.createdAt) || b.number - a.number);
+}
+
+export interface BoardPage {
+  rows: BoardDeal[];
+  total: number;
+  matched: number;
+  overdue: number;
+  stages: string[];
+  more: boolean;
 }

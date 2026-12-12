@@ -4,7 +4,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import { db } from "../db/index.js";
-import { accountBalances, expenses, queue, queuePayouts, sary, tasks, deals as dealsTable, certificates, ledger, auditLog, dealItemState } from "../db/schema.js";
+import { accountBalances, expenses, queue, queuePayouts, sary, tasks, deals as dealsTable, certificates, ledger, auditLog, idempotencyKeys, dealItemState } from "../db/schema.js";
 import type { AccountBalance, Deal, Expense, ExpenseSplit, QueueItem, SaryPayout } from "@kassa/shared";
 import { canCancelMoney, isTestDeal, paymentKindOf, findPaymentMethod } from "@kassa/shared";
 import { withOperationLock } from "../lib/idempotency.js";
@@ -589,8 +589,47 @@ type ExpenseInput = {
   spentAt?: string;
   createdBy: string;
 };
-export async function addExpense(input: ExpenseInput): Promise<Expense> {
-  return db.transaction(tx => insertExpense(tx, input));
+interface ExpenseReceipt {
+  signature: string;
+  expense: Expense;
+}
+
+function expenseKey(actorId: string, operationId: string) {
+  return "expense:" + actorId + ":" + operationId;
+}
+
+export async function savedExpense(actorId: string, operationId: string): Promise<Expense | null> {
+  const [saved] = await db.select().from(idempotencyKeys)
+    .where(eq(idempotencyKeys.key, expenseKey(actorId, operationId)));
+  return (saved?.result as ExpenseReceipt | undefined)?.expense ?? null;
+}
+
+export async function addExpense(input: ExpenseInput, actor: AuditActor & { id: string }, operationId?: string): Promise<Expense> {
+  const key = operationId && expenseKey(actor.id, operationId);
+  const signature = createHash("sha256").update(JSON.stringify([
+    input.category, input.account, input.amount, input.splits?.map(s => [s.methodId, s.amount]),
+    input.description, input.spentAt,
+  ])).digest("hex");
+  return db.transaction(async tx => {
+    if (key) {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${key}, 714))`);
+      const [saved] = await tx.select().from(idempotencyKeys).where(eq(idempotencyKeys.key, key));
+      if (saved) {
+        const receipt = saved.result as ExpenseReceipt;
+        if (receipt.signature !== signature) {
+          throw Object.assign(new Error("Предыдущий расход уже записан с другими реквизитами"), { statusCode: 409 });
+        }
+        return receipt.expense;
+      }
+    }
+    const expense = await insertExpense(tx, input);
+    await tx.insert(auditLog).values({
+      actorId: actor.id, actorName: actor.name, actorRole: actor.role, action: "expense.created",
+      entityType: "expense", entityId: expense.id, source: "manual", after: expense,
+    });
+    if (key) await tx.insert(idempotencyKeys).values({ key, scope: "expense", result: { signature, expense } });
+    return expense;
+  });
 }
 async function insertExpense(tx: Parameters<Parameters<typeof db.transaction>[0]>[0], input: ExpenseInput): Promise<Expense> {
     const amount = Math.round(input.amount * 100);

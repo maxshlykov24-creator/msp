@@ -3,6 +3,7 @@ Description=Reconcile MANSBAND operator calls and CRM notes
 After=docker.service network-online.target
 Requires=docker.service
 Wants=network-online.target
+ConditionFileNotEmpty=/etc/mansband-calltrack/telphin.json
 
 [Service]
 Type=oneshot

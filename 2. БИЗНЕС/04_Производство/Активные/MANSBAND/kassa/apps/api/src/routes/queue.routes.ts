@@ -138,21 +138,18 @@ export default async function queueRoutes(app: FastifyInstance) {
 
   app.get("/expenses/categories", { preHandler: [app.authenticate] }, async () => EXPENSE_CATEGORIES);
   app.get("/expenses", { preHandler: [app.requireFinanceQueues] }, async () => q.listExpenses());
+  app.get("/expenses/saved/:operationId", { preHandler: [app.requireFinanceQueues] }, async (req) => {
+    const { operationId } = req.params as { operationId: string };
+    return { expense: await q.savedExpense(req.user.sub, operationId) };
+  });
   app.post("/expenses", { preHandler: [app.requireFinanceQueues] }, async (req, reply) => {
     const parsed = expenseSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ message: parsed.error.issues[0]?.message });
     if (!EXPENSE_CATEGORIES.includes(parsed.data.category as (typeof EXPENSE_CATEGORIES)[number])) {
       return reply.code(400).send({ message: "Неизвестная статья расхода" });
     }
-    const expense = await q.addExpense({ ...parsed.data, createdBy: req.user.name });
-    await appendAudit({
-      actor: { id: req.user.sub, name: req.user.name, role: req.user.role },
-      action: "expense.created",
-      entityType: "expense",
-      entityId: expense.id,
-      after: expense,
-    });
-    return expense;
+    return q.addExpense({ ...parsed.data, createdBy: req.user.name },
+      { id: req.user.sub, name: req.user.name, role: req.user.role }, parsed.data.operationId);
   });
 
   app.get("/balances", { preHandler: [app.requireFinanceQueues] }, async () => q.listBalances());

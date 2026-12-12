@@ -18,7 +18,7 @@ async function testDealHidden(dealNumber: number | null | undefined, role: strin
   return !!deal && isTestDeal(deal);
 }
 
-function canAccessTask(task: { kind: string; metadata?: Record<string, unknown> }, user: { role: string; sub: string }) {
+export function canAccessTask(task: { kind: string; metadata?: Record<string, unknown> }, user: { role: string; sub: string }) {
   return task.kind !== "defect_sticker" || ["admin", "rop"].includes(user.role)
     || task.metadata?.assigneeUserId === user.sub;
 }

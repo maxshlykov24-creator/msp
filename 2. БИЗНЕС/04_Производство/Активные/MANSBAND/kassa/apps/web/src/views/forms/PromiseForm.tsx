@@ -1,3 +1,4 @@
+import { api, USE_MOCK } from "../../api/client";
 import { DatePicker } from "../../components/DatePicker";
 import { isApproxDateStage } from "@kassa/shared";
 import { useEffect, useState } from "react";
@@ -58,13 +59,21 @@ export function PromiseForm({ onDone, onBack = onDone }: { onDone: () => void; o
       setSlivFound(null);
       return;
     }
-    const found = findSlivByPhone(client.phone);
+    let active = true;
+    function apply(found: Deal | null | undefined) {
+      if (!active) return;
     if (found && found.id !== slivFound?.id) {
       setSlivFound(found);
       setConsultants((prev) => (prev.referredBy ? prev : { ...prev, referredBy: found.consultant }));
     } else if (!found) {
       setSlivFound(null);
     }
+    }
+    const cached = findSlivByPhone(client.phone);
+    apply(cached);
+    if (!USE_MOCK && !cached) void api.getQuery<{ sliv: Deal | null }>("/contacts/local", { phone: digits.slice(-10) })
+      .then(row => apply(row.sliv)).catch(() => {});
+    return () => { active = false; };
   }, [client.phone]);
 
   const [items, setItems] = useState<CartItem[]>([]);

@@ -93,7 +93,8 @@ async function requestOnce<T>(
   method: string,
   path: string,
   body: unknown | undefined,
-  timeoutMs: number
+  timeoutMs: number,
+  signal?: AbortSignal
 ): Promise<T> {
   const headers: Record<string, string> = { Accept: "application/json" };
   if (body !== undefined) headers["Content-Type"] = "application/json";
@@ -101,7 +102,10 @@ async function requestOnce<T>(
   if (token) headers["Authorization"] = `Bearer ${token}`;
 
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const cancel = () => ctrl.abort();
+  if (signal?.aborted) cancel();
+  else signal?.addEventListener("abort", cancel, { once: true });
+  const timer = setTimeout(cancel, timeoutMs);
 
   let res: Response;
   let text: string;
@@ -123,6 +127,7 @@ async function requestOnce<T>(
     throw new ApiError(0, "Нет связи с сервером");
   } finally {
     clearTimeout(timer);
+    signal?.removeEventListener("abort", cancel);
   }
 
   let data: unknown = null;
@@ -173,7 +178,8 @@ export async function warmupApi(): Promise<void> {
   }
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  if (method !== "GET") reads.clear();
   const timeoutMs = timeoutFor(method, path);
   const maxAttempts =
     method === "POST" && path === "/auth/login" ? 3 : method === "GET" && path === "/auth/me" ? 1 : 1;
@@ -181,7 +187,7 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
   let lastErr: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
-      return await requestOnce<T>(method, path, body, timeoutMs);
+      return await requestOnce<T>(method, path, body, timeoutMs, signal);
     } catch (err) {
       lastErr = err;
       const retryable =
@@ -243,12 +249,26 @@ export async function apiBlob(method: string, path: string, body?: unknown): Pro
   }
 }
 
+const reads = new Map<string, Promise<unknown>>();
+function read<T>(path: string, signal?: AbortSignal): Promise<T> {
+  if (signal || !/^\/(tasks|contacts\/local|users\/me\/day-store)(\?|$)/.test(path)) {
+    return request<T>("GET", path, undefined, signal);
+  }
+  const key = JSON.stringify([getToken(), path]);
+  const existing = reads.get(key);
+  if (existing) return existing as Promise<T>;
+  const pending = request<T>("GET", path).finally(() => {
+    if (reads.get(key) === pending) reads.delete(key);
+  });
+  reads.set(key, pending);
+  return pending;
+}
 export const api = {
-  get: <T>(path: string) => request<T>("GET", path),
+  get: read,
   getQuery: <T>(
     path: string,
-    params: Record<string, string | number | boolean | null | undefined>
-  ) => request<T>("GET", apiPath(path, params)),
+    params: Record<string, string | number | boolean | null | undefined>, signal?: AbortSignal
+  ) => read<T>(apiPath(path, params), signal),
   post: <T>(path: string, body?: unknown) => request<T>("POST", path, body),
   put: <T>(path: string, body?: unknown) => request<T>("PUT", path, body),
   patch: <T>(path: string, body?: unknown) => request<T>("PATCH", path, body),

@@ -83,11 +83,10 @@ export function DealTasksButton({
   }, [dealNumber, load]);
 
   useEffect(() => {
-    setTasks([]);
     let active = true;
     const refresh = () => { if (active && !document.hidden) void reload(); };
     void reload();
-    const timer = window.setInterval(refresh, 5000);
+    const timer = window.setInterval(refresh, open ? 5000 : 60000);
     window.addEventListener("focus", refresh);
     window.addEventListener("kassa:tasks", refresh);
     document.addEventListener("visibilitychange", refresh);
@@ -99,7 +98,8 @@ export function DealTasksButton({
       window.removeEventListener("kassa:tasks", refresh);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, [reload]);
+  }, [reload, open]);
+  useEffect(() => { setTasks([]); }, [dealNumber]);
 
   function openInQueue(task: Task) {
     setOpen(false);
@@ -121,7 +121,6 @@ export function DealTasksButton({
           setCreating(false);
           setDoneOpen(false);
           setOpen(true);
-          void reload();
         }}
         className="relative inline-flex items-center gap-1.5 rounded-lg border border-ink-700 bg-ink-900 px-3 py-2 text-[13px] font-medium text-white hover:border-gold/40"
       >

@@ -34,7 +34,7 @@ import {
 import { PaymentBlock } from "../../components/PaymentBlock";
 import { PayoutRows } from "../../components/PayoutRows";
 import { filesToAttachments, type PhotoAttachment } from "../../lib/photo";
-import { api, USE_MOCK } from "../../api/client";
+import { api, ApiError, USE_MOCK } from "../../api/client";
 import { useAppSettings } from "../../lib/appSettings";
 import { useHints } from "../../lib/hints";
 import { RevealScope, useReveal } from "../../lib/reveal";
@@ -189,9 +189,15 @@ export function ClientFields({
     lookupRef.current = setTimeout(async () => {
       setLookingUp(true);
       try {
-        const res = await api.get<{ id: number; name: string }>(
-          `/contacts/by-phone?phone=${encodeURIComponent(lookupDigits)}`
-        );
+        const { client } = await api.getQuery<{ client: Deal | null }>("/contacts/local", { phone: lookupDigits.slice(-10) });
+        if (dataRef.current.phone !== phone || dataRef.current.contactDeclined) return;
+        if (client) {
+          setFound(client);
+          onChange({ ...dataRef.current, name: dataRef.current.name || client.clientName });
+          onFound?.(client);
+          return;
+        }
+        const res = await api.getQuery<{ name: string }>("/contacts/by-phone", { phone: lookupDigits });
         if (res?.name && dataRef.current.phone === phone && !dataRef.current.contactDeclined) {
           lastLookupDigitsRef.current = lookupDigits;
           setAmoName(res.name);
@@ -533,7 +539,17 @@ function SarafanField({
     onChange({ ...dataRef.current, saryBonus: clamped > 0 ? clamped * SARY_BONUS : undefined });
   }
 
+  const lookupSequence = useRef(0);
+  const [lookupError, setLookupError] = useState(false);
+  useEffect(() => () => {
+    lookupSequence.current++;
+    if (lookupRef.current) clearTimeout(lookupRef.current);
+  }, []);
+
   function handlePhone(raw: string) {
+    const sequence = ++lookupSequence.current;
+    setLookupError(false);
+    setChecking(false);
     const next = formatPhone(raw);
     const nextDigits = next.replace(/\D/g, "");
     setChecked(false);
@@ -554,20 +570,23 @@ function SarafanField({
     lookupRef.current = setTimeout(async () => {
       setChecking(true);
       try {
-        const res = await api.get<{ id: number; name: string }>(
-          `/contacts/by-phone?phone=${encodeURIComponent(nextDigits.slice(0, 11))}`
-        );
+        const { client } = await api.getQuery<{client: Deal | null}>("/contacts/local", { phone: nextDigits.slice(-10) });
+        if (sequence !== lookupSequence.current) return;
+        const res = client ? { name: client.clientName } : await api.getQuery<{ name: string }>("/contacts/by-phone", {phone: nextDigits});
+        if (sequence !== lookupSequence.current) return;
         onChange({
           ...dataRef.current,
           saryPhone: next,
           saryClient: res?.name || undefined,
           saryBonus: undefined,
         });
-      } catch {
-        onChange({ ...dataRef.current, saryPhone: next, saryClient: undefined, saryBonus: undefined });
-      } finally {
         setChecked(true);
-        setChecking(false);
+      } catch (err) {
+        if (sequence !== lookupSequence.current) return;
+        if (err instanceof ApiError && err.status === 404) setChecked(true);
+        else setLookupError(true);
+      } finally {
+        if (sequence === lookupSequence.current) setChecking(false);
       }
     }, 450);
   }
@@ -589,6 +608,7 @@ function SarafanField({
               Это телефон самого клиента — бонус по сарафану не начисляется
             </div>
           )}
+          {lookupError && <button type="button" className="text-amber-300 text-xs" onClick={() => handlePhone(phone)}>Повторить проверку</button>}
           {!selfReferral && checking && <div className="mt-1 text-[12px] text-mute">Проверяем в базе…</div>}
           {!selfReferral && !checking && found && (
             <div className="mt-1 inline-flex items-center gap-1.5 text-[12px] text-emerald-300/90 bg-emerald-400/10 border border-emerald-400/20 rounded px-2 py-0.5">
@@ -1575,7 +1595,7 @@ export function FormShell({
           <h1 className="text-xl font-extrabold leading-tight text-white md:text-2xl">{title}</h1>
           {meta && (
             <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5 text-[13px] text-mute-soft">
-              <span className="font-semibold text-white">Заявка №{meta.number}</span>
+              {(USE_MOCK || embedded || !window.location.hash.startsWith("#new")) && <span className="font-semibold text-white">Заявка №{meta.number}</span>}
               <time dateTime={meta.createdAt}>{dateRu(meta.createdAt)}</time>
             </div>
           )}
@@ -1633,7 +1653,7 @@ export function useSaved() {
     try {
       await action();
       setSaved(true);
-      window.setTimeout(onDone, 1100);
+      onDone();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Не удалось сохранить заявку");
     } finally {

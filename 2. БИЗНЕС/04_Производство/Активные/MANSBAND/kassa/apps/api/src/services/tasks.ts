@@ -99,6 +99,11 @@ async function enrichTaskPositionNames(list: Task[]): Promise<Task[]> {
   });
 }
 
+export async function boardTasks() {
+  const rows = await db.select().from(tasks).where(ne(tasks.kind, "sary_send"));
+  return rows.map(toTask);
+}
+
 export async function listTasks(filters: {
   role?: string;
   status?: string;

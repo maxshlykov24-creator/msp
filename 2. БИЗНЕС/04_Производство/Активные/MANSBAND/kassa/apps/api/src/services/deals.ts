@@ -5,6 +5,8 @@ import { db, sql as pg } from "../db/index.js";
 import { deals as dealsTable, amoMeta, users, tasks, auditLog } from "../db/schema.js";
 import * as amo from "../clients/amo.js";
 import {
+  boardFields,
+  visibleLocalDeals,
   AMO_LEAD_FIELDS,
   DEFECT_STICKER_REASONS,
   holdPaymentError,
@@ -24,7 +26,7 @@ import {
   isTestDeal,
   paymentKindOf,
 } from "@kassa/shared";
-import type { Deal, DealKind, FunnelType, Store } from "@kassa/shared";
+import type { BoardDeal, Deal, DealKind, FunnelType, Store } from "@kassa/shared";
 import { getFieldIdByName } from "./bootstrap.js";
 import { broadcast } from "../ws/hub.js";
 import { withOperationLock } from "../lib/idempotency.js";
@@ -57,7 +59,7 @@ const CLOSED_SINCE_UNIX = Math.floor(new Date("2026-06-01T00:00:00+03:00").getTi
 // ── Локальное зеркало заявок (то, что знает касса) ──────────────────
 
 /** В кассе у не слива нет этапа «Провал». Старые записи с этим этапом показываем как «Не слив». */
-function presentDeal(deal: Deal): Deal {
+function presentDeal<T extends BoardDeal>(deal: T): T {
   if (deal.kind === "no_sliv" && deal.stage === "Провал") return { ...deal, stage: "Не слив" };
   if (deal.moneyCancellation || deal.kind !== "rental" || deal.rentalReturnedAt || ["returned","closed"].includes(deal.rentalStatus ?? "")) return deal;
   const today = moscowTodayYmd();
@@ -92,7 +94,10 @@ export async function testDealKeys(): Promise<{ numbers: Set<number>; amoIds: Se
     numbers.add(row.number);
     if(row.amo_id) amoIds.add(Number(row.amo_id));
   }
-  for (const deal of await listLocal()) {
+  const candidates = await pg<Pick<Deal, "number" | "amoLeadId" | "isTest" | "clientName">[]>`
+    select number, amo_lead_id as "amoLeadId", data->'isTest' as "isTest", data->>'clientName' as "clientName"
+    from deals where data->>'isTest' = 'true' or lower(data->>'clientName') similar to '%(тест|test)%'`;
+  for (const deal of candidates) {
     if (!isTestDeal(deal)) continue;
     numbers.add(deal.number);
     if (deal.amoLeadId) amoIds.add(deal.amoLeadId);
@@ -274,9 +279,8 @@ export async function resolve(ref: string): Promise<Deal | null> {
     const byNum = await getByNumber(asNum);
     if (byNum) return byNum;
   }
-  const all = await db.select().from(dealsTable).limit(1000);
-  const found = all.find((r) => (r.data as Deal).id === ref)?.data as Deal | undefined;
-  return found ? presentDeal(found) : null;
+  const [row] = await pg<{ data: Deal }[]>`select data from deals where data->>'id' = ${ref} order by number desc limit 1`;
+  return row ? presentDeal(row.data) : null;
 }
 
 /** postgres.js не принимает undefined в jsonb — вычищаем перед записью. */
@@ -1185,7 +1189,9 @@ function refreshAmoOpen(): Promise<Deal[]> {
         amoOpenCache = { at: Date.now(), deals: amoOpenCache.deals };
         return amoOpenCache.deals;
       }
+      const first = !amoOpenCache;
       amoOpenCache = { at: Date.now(), deals };
+      if (first) broadcast("deal.updated", { source: "amo-open" });
       return deals;
     } finally {
       amoOpenInflight = null;
@@ -1231,6 +1237,28 @@ export function listAmoClosedSnapshot(): Deal[] {
  * плюс закрытые из отдельного снимка. Закрытая сделка перекрывает открытую
  * копию, если этап уже сменился, а горячий кэш ещё старый.
  */
+export function boardSnapshotDetail(number: number): Deal | null {
+  const find = (rows?: Deal[]) => rows?.find(d => d.number === number || d.amoLeadId === number);
+  return find(amoClosedCache?.deals) ?? find(amoOpenCache?.deals) ?? null;
+}
+
+export async function compactBoard(admin: boolean): Promise<BoardDeal[]> {
+  const columns = boardFields.flatMap(k => ["'" + k + "'", "data->'" + k + "'"]).join(", ");
+  const rows = await pg<{data: BoardDeal}[]>`select jsonb_strip_nulls(jsonb_build_object(${pg.unsafe(columns)})) as data from deals`;
+  const local = visibleLocalDeals(rows.map(row => presentDeal(row.data)));
+  const localIds = new Set(local.map(d => d.amoLeadId));
+  const blocked = admin ? null : await testDealKeys();
+  const removed = await removedAmoIds();
+  const remote = new Map<number, BoardDeal>();
+  for (const d of [...(amoOpenCache?.deals ?? []), ...listAmoClosedSnapshot()]) {
+    if (d.amoLeadId && !localIds.has(d.amoLeadId) && !removed.has(d.amoLeadId)) {
+      remote.set(d.amoLeadId, Object.fromEntries(boardFields.map(k => [k, d[k]])) as BoardDeal);
+    }
+  }
+  return [...local, ...remote.values()].filter(d => !blocked || (!isTestDeal(d) &&
+    !blocked.numbers.has(d.number) && !blocked.amoIds.has(d.number) && !blocked.amoIds.has(d.amoLeadId ?? 0)));
+}
+
 export async function listAmoBoardDeals(): Promise<Deal[]> {
   const open = await listAmoOpen();
   const byId = new Map<number, Deal>();
@@ -1326,13 +1354,12 @@ function phoneTail(value: string | undefined | null): string {
 }
 
 /** Успешные заявки всех видов с этим телефоном, включая те, что не попали в последние 500 на доске. */
-async function searchLocalSuccessByPhone(tail: string): Promise<Deal[]> {
+export async function searchLocalSuccessByPhone(tail: string): Promise<Deal[]> {
   const rows = await pg<{ data: Deal }[]>`
     select data from deals
     where (stage = 'Успех' or data->>'stage' = 'Успех')
       and right(regexp_replace(coalesce(data->>'clientPhone', ''), '\\D', '', 'g'), 10) = ${tail}
-    order by created_at desc
-    limit 30
+    order by created_at desc, number desc
   `;
   return rows.map((row) => presentDeal(row.data));
 }
@@ -1351,16 +1378,16 @@ export async function searchAmo(args: { phone?: string; name?: string; number?: 
   const query = tail || args.phone || args.name || "";
   const leads = query ? await amo.listLeads({ query, limit: 50 }) : [];
   if (tail) {
-    const contacts = await amo.findContactsByPhone(tail).catch(() => [] as amo.AmoContact[]);
+    const contacts = await amo.findContactsByPhone(tail);
     const linkedIds: number[] = [];
     for (const contact of contacts.slice(0, 5)) {
-      const ids = await amo.listLeadIdsByContact(contact.id).catch(() => [] as number[]);
+      const ids = await amo.listLeadIdsByContact(contact.id);
       linkedIds.push(...ids);
     }
     const known = new Set(leads.map((lead) => lead.id));
     const extraIds = [...new Set(linkedIds)].filter((id) => !known.has(id)).slice(0, 40);
     if (extraIds.length) {
-      const extra = await amo.getLeadsByIds(extraIds).catch(() => [] as amo.AmoLead[]);
+      const extra = await amo.getLeadsByIds(extraIds);
       leads.push(...extra);
     }
   }
@@ -1369,7 +1396,7 @@ export async function searchAmo(args: { phone?: string; name?: string; number?: 
   const fromAmo = await Promise.all(leads.filter(l => !removed.has(l.id)).map((l) => mapLeadToDeal(l, statuses, storeFieldId, contactsById)));
   if (!tail) return fromAmo;
 
-  const local = await searchLocalSuccessByPhone(tail).catch(() => [] as Deal[]);
+  const local = await searchLocalSuccessByPhone(tail);
   const amoSuccess = fromAmo.filter((deal) => {
     if (deal.stage !== "Успех") return false;
     const dealTail = phoneTail(deal.clientPhone);

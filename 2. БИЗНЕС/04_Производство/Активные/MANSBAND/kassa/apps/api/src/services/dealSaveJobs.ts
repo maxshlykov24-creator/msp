@@ -62,6 +62,7 @@ let selecting = false;
 export async function processSaveJobs() {
   if (selecting || active.size >= concurrency) return;
   selecting = true;
+  const launched: Promise<void>[] = [];
   try {
     const rows = await sql`select deal_number from deal_save_jobs where state='pending'
       order by created_at, deal_number limit ${concurrency}`;
@@ -69,10 +70,11 @@ export async function processSaveJobs() {
       const number = Number(row.deal_number);
       if (active.has(number) || active.size >= concurrency) continue;
       active.add(number);
-      void processJob(number).catch(() => console.warn("Не удалось обработать заявку", number))
-        .finally(() => active.delete(number));
+      launched.push(processJob(number).catch(() => console.warn("Не удалось обработать заявку", number))
+        .finally(() => { active.delete(number); }));
     }
   } finally {
     selecting = false;
   }
+  await Promise.all(launched);
 }
