@@ -384,6 +384,8 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
       if (!existing) return reply.code(404).send({ message: "Заявка не найдена" });
       const { expectedItems, expectedVersion } = req.body as { expectedItems?: unknown; expectedVersion?: Record<string,string> };
       deals.assertEditVersion(existing, expectedVersion);
+      // The card also sends the original payment rows for a descriptive edit.
+      if (parsed.data.payments && isDeepStrictEqual(parsed.data.payments, existing.payments)) delete parsed.data.payments;
       if (parsed.data.items && expectedItems !== undefined && !isDeepStrictEqual(expectedItems, existing.items)) {
         return reply.code(409).send({ message: "Товары изменились в другой карточке. Обновите товары перед сохранением." });
       }
@@ -391,7 +393,7 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
       if (editError) return reply.code(editError.status).send({ message: editError.message });
       if (existing.msOrderId || existing.msDemandId) {
         const financialFields = ["items", "checkDiscount", "saryBonus", "atelierAmount", "deliveryAmount", "suitSurcharge", "tips", "tipsPayouts", "changePayouts", "returnPayouts", "linkedDealNumber"] as const;
-        if (financialFields.some(key => key in parsed.data && JSON.stringify((parsed.data as Partial<Deal>)[key]) !== JSON.stringify(existing[key]))) {
+        if (financialFields.some(key => key in parsed.data && !isDeepStrictEqual((parsed.data as Partial<Deal>)[key], existing[key]))) {
           return reply.code(409).send({ message: "Товары, скидки и выплаты уже проведены в МойСклад. Для изменения нужна отдельная корректировка или возврат." });
         }
       }
