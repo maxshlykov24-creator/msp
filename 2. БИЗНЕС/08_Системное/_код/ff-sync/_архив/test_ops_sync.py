@@ -84,6 +84,54 @@ class Sync(unittest.TestCase):
   self.assertFalse(notes)
 
 class ExchangeRecovery(unittest.TestCase):
+    def test_wb_order_crossing_moscow_midnight(self):
+        row = dict(id=5, article="A", skus=["s"], createdAt="2026-12-11T21:17:02Z")
+        with patch.object(orders, "already_ok", return_value=False), \
+             patch.object(orders, "resolve_product", return_value="p"), \
+             patch.object(orders, "create_order", return_value=("id", "ok")) as send:
+            orders.handle_wb_fbs({"id":1}, {"id":1}, [row])
+        self.assertEqual(send.call_args.args[-1], "2026-12-12 00:17:02")
+        self.assertEqual(send.call_args.args[-3], send.call_args.args[-1])
+
+    def test_verified_link_required_to_remove_order_from_backlog(self):
+        cab = {"id":7,"marketplace":"wb"}
+        client = {"id":7}
+        db.init_db()
+        with db.connect() as conn:
+            conn.execute("insert or ignore into clients(id,code,name) values (7,'Q','Queue')")
+            conn.execute("insert or ignore into cabinets(id,client_id,marketplace,active) values (7,7,'wb',1)")
+        row = {"id":5,"createdAt":"2026-12-11T21:17:02Z"}
+        db.upsert_order_log(7, "5", "linked", "ok", "", "")
+        self.assertEqual(orders.update_order_backlog(client,cab,"fbs",[row]), 1)
+        self.assertEqual(json.loads(db.get_setting("order-backlog:7:fbs"))["5"]["date"], "2026-12-12")
+        db.set_setting("ms-order-verified:7:5","linked")
+        self.assertEqual(orders.update_order_backlog(client,cab,"fbs",[row]), 0)
+
+    def test_ozon_rejects_another_posting_and_unknown_order_status(self):
+        resp = Response(data={"result":{"posting_number":"another","status":"delivered"}})
+        with patch.object(ships, "req", return_value=resp), self.assertRaises(RuntimeError):
+            ships.pull_ozon_get({}, "fbs", "requested", strict=True)
+        self.assertFalse(orders.ozon_order_active({"status":"not_accepted"}))
+        with self.assertRaises(RuntimeError):
+            orders.ozon_order_active({"status":"unknown"})
+
+    def test_wb_rejects_duplicate_or_empty_status(self):
+        valid = {"id":5,"supplierStatus":"new","wbStatus":"waiting"}
+        for rows in ([valid, valid], [dict(valid, wbStatus="")], [dict(valid, id=6)]):
+            with patch.object(ships, "wb_read", return_value=Response(data={"orders":rows})):
+                with self.assertRaises(RuntimeError):
+                    ships.wb_statuses("test", ["5"], strict=True)
+
+    def test_wb_fbo_quantity_passes_through_to_ms(self):
+        order = {"srid":"1","quantity":3,"barcode":"b","supplierArticle":"s"}
+        with patch.object(orders, "already_ok", return_value=False), \
+             patch.object(orders, "resolve_product", return_value="p"), \
+             patch.object(orders, "create_order", return_value=("id", "ok")) as send:
+            orders.handle_wb_fbo({"id":1},{"id":1},[order])
+            self.assertEqual(send.call_args.args[4], [{"product_id":"p","qty":3}])
+            with self.assertRaises(RuntimeError):
+                orders.handle_wb_fbo({"id":1},{"id":1},[dict(order,quantity=0)])
+
     def test_wb_fbo_resumes_page_after_429_and_malformed_200(self):
         from datetime import datetime
         from uuid import uuid4

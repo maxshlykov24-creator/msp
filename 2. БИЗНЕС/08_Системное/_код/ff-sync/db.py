@@ -493,12 +493,14 @@ def pending_invoices(conn):
     return requests
 
 
-def record_sync(cabinet_id, stream, error="", count=0):
+def record_sync(cabinet_id, stream, error="", count=0, window_start=None):
     """Последняя попытка отдельно от последнего полного успешного ответа."""
     key = "sync:%s:%s" % (int(cabinet_id), stream)
     old = json.loads(get_setting(key) or "{}")
     stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
     old.update(attempt=stamp, error=str(error or "")[:240], count=int(count))
+    if stream in ("fbs", "fbo", "ms_fbs", "ms_fbo"):
+        old["window_start"] = window_start.isoformat() if window_start else None
     if not error:
         old["success"] = stamp
     set_setting(key, json.dumps(old, ensure_ascii=False))

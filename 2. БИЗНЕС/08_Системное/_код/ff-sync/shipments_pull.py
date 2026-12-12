@@ -817,6 +817,7 @@ def _run(days, client_id=None, fbs_only=False, status_cache=None):
             continue
         for kind in (("fbs",) if fbs_only else ("fbs", "fbo")):
             fresh_saved = 0
+            window = None
             try:
                 cached = status_cache.setdefault(cab["id"], {}) if status_cache is not None and kind == "fbs" else None
                 if cab["marketplace"] == "wb":
@@ -848,14 +849,14 @@ def _run(days, client_id=None, fbs_only=False, status_cache=None):
                         recover_assemblies(client, cab)
                     except Exception as exc:
                         raise RuntimeError("Сверка сборки Ozon: %s" % exc) from exc
-                record_sync(cab["id"], kind, count=len(rows))
+                record_sync(cab["id"], kind, count=len(rows), window_start=window)
                 notes.append("%s %s %s: %s отправлений" % (client["name"], cab["marketplace"], kind, n))
             except Exception as exc:
                 created += fresh_saved
                 if fresh_saved:
                     notes.append('%s: новых заданий WB сохранено %s; история не завершена' % (client['name'], fresh_saved))
                 err = str(exc) if isinstance(exc, RuntimeError) else type(exc).__name__
-                record_sync(cab["id"], kind, error=err)
+                record_sync(cab["id"], kind, error=err, window_start=window)
                 errors.append("%s %s %s: %s" % (client["name"], cab["marketplace"], kind, err))
     archived = prune_old_shipments()
     if archived:

@@ -703,8 +703,8 @@ def talk_history(api, lid, cid, ignore=()):
         raise SyncError('incomplete_talk_scan')
     if not talks:
         raise SyncError('no_previous_chat')
-    # amo's combined entity and chat-event filters omit actual messages in this
-    # tenant. Scan the time-ordered chat events and verify both deal and talk.
+    # amo indexes chat events under the contact, then returns the linked lead.
+    # Verify the actual lead and talk again for contacts with multiple orders.
     lower = min(int(t['created_at']) for t in talks.values())
     upper = int(time.time())
     latest = {}
@@ -715,7 +715,8 @@ def talk_history(api, lid, cid, ignore=()):
             data = crm(
                 api,
                 'GET',
-                f'events?filter[type]={typ}&filter[created_at][from]={lower}&filter[created_at][to]={upper}&limit=100&page={page}',
+                f'events?filter[entity][]=contact&filter[entity_id][]={cid}&filter[type]={typ}'
+                f'&filter[created_at][from]={lower}&filter[created_at][to]={upper}&limit=100&page={page}',
             )
             rows = data.get('_embedded', {}).get('events', [])
             for e in rows:
@@ -723,6 +724,8 @@ def talk_history(api, lid, cid, ignore=()):
                 if e.get('type') != typ or (last_stamp is not None and stamp > last_stamp):
                     raise SyncError('message_history_order_unknown')
                 last_stamp = stamp
+                if e.get('linked_talk_contact_id') not in (None, cid):
+                    raise SyncError('message_contact_mismatch')
                 if e.get('entity_type') != 'lead' or e.get('entity_id') != lid:
                     continue
                 for val in e.get('value_after') or []:

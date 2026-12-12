@@ -1915,7 +1915,14 @@ function renderSyncHealth(rows) {
   $("syncList").innerHTML = rows.length ? rows.map((r) => {
     const stamp = r.success ? new Date(r.success).toLocaleString("ru-RU", {timeZone: "Europe/Moscow"}) : "ещё не проверено";
     const note = r.error || (r.stale ? "Нужна повторная сверка" : "Обновлено");
-    return `<p><b>${esc(r.client)} · ${esc(r.marketplace.toUpperCase())} · ${esc(r.name || "")} · ${esc(labels[r.stream])}</b><br>Успешное обновление: ${esc(stamp)} МСК · ${esc(note)}</p>`;
+    const flow = r.stream.replace(/^ms_/, "");
+    const source = r.marketplace === "wb"
+      ? { fbs: "orders/new и orders", fbo: "supplier/orders" }
+      : { fbs: "posting/fbs/list", fbo: "posting/fbo/list" };
+    const date = (value) => new Date(value).toLocaleDateString("ru-RU", {timeZone: "Europe/Moscow"});
+    const window = r.window_start && r.attempt ? ` · ${date(r.window_start)} – ${date(r.attempt)}` : "";
+    const detail = source[flow] ? `<br>Источник · ${esc(source[flow] + window)}` : "";
+    return `<p><b>${esc(r.client)} · ${esc(r.marketplace.toUpperCase())} · ${esc(r.name || "")} · ${esc(labels[r.stream])}</b>${detail}<br>Успешное обновление: ${esc(stamp)} МСК · ${esc(note)}</p>`;
   }).join("") : `<div class="empty">Подробности появятся после загрузки заказов.</div>`;
 }
 

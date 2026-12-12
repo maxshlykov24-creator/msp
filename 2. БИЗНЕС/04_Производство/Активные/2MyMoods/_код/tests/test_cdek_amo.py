@@ -143,6 +143,7 @@ class TestCdekAmo(unittest.TestCase):
             if '/notes' in path:
                 return 200, {'_embedded': {'notes': self.notes}}
             if path.startswith('/api/v4/events?'):
+                self.assertIn('filter[entity][]=contact&filter[entity_id][]=101', path)
                 incoming = 'filter[type]=incoming_chat_message' in path
                 row = {
                     'id': 'a',

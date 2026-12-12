@@ -711,6 +711,7 @@ def _run(client_id=None):
         for kind in ("fbs", "fbo"):
             stream = "ms_" + kind
             attempt = now_iso()
+            window = None
             try:
                 if cab["marketplace"] == "wb":
                     pull, handle = (pull_wb_fbs, handle_wb_fbs) if kind == "fbs" else (pull_wb_fbo, handle_wb_fbo)
@@ -744,9 +745,9 @@ def _run(client_id=None):
                 pending = update_order_backlog(client, cab, kind, rows)
                 set_setting("orders:%s:%s:success" % (cab["id"], kind), attempt)
                 issue = "В очереди на сопоставление или сверку: %d" % pending if pending else ""
-                record_sync(cab["id"], stream, issue, len(ids))
+                record_sync(cab["id"], stream, issue, len(ids), window_start=window)
             except Exception as exc:
-                record_sync(cab["id"], stream, str(exc))
+                record_sync(cab["id"], stream, str(exc), window_start=window)
                 print("кабинет %s %s сбой: %s" % (cab["id"], stream, exc))
 
     print("заказов создано: %s" % created)

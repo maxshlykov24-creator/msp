@@ -32,8 +32,13 @@ chmod +x "${ROOT}/deploy/crm-analytics-refresh.sh"
 if command -v systemctl >/dev/null 2>&1; then
   install -m 644 "${ROOT}/deploy/crm-analytics-refresh.service" /etc/systemd/system/crm-analytics-refresh.service
   install -m 644 "${ROOT}/deploy/crm-analytics-refresh.timer" /etc/systemd/system/crm-analytics-refresh.timer
+  install -m 644 "${ROOT}/deploy/telphin-calls.service" /etc/systemd/system/telphin-calls.service
+  install -m 644 "${ROOT}/deploy/telphin-calls.timer" /etc/systemd/system/telphin-calls.timer
   systemctl daemon-reload
   systemctl enable --now crm-analytics-refresh.timer
+  if docker compose exec -T api sh -c 'test -s "${CRM_ANALYTICS_DIR:-/root/.config/mansband}/telphin-credentials.json" || { test -n "$TELPHIN_APP_ID" && test -n "$TELPHIN_APP_SECRET"; }'; then
+    systemctl enable --now telphin-calls.timer
+  fi
 fi
 
 echo "== Готово. Проверь: https://mansband-kassa.ru =="
