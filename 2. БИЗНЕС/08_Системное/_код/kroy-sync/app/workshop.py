@@ -81,7 +81,8 @@ def worksheet(s,month):
     for channel,title in SOURCES.items():
         entry=s.get(Entity,'workshop-feed:'+month+':'+channel)
         feed=entry.data if entry else {}
-        snapshot=feed.get('snapshot',{})
+        in_progress='snapshot' not in feed and bool(feed.get('progress'))
+        snapshot=(feed['progress'] if in_progress else feed.get('snapshot',{}))
         lines=snapshot.get('rows',[])
         check=checks.get(channel,{})
         manual=check.get('basis')=='manual'
@@ -93,9 +94,10 @@ def worksheet(s,month):
                        basis='manual',reference=check['reference'],units=units,unidentified=sum(int(Decimal(r.get('unidentified_quantity',0))) for r in entries),
                        issues={} if matched else {'К внесению по актам, шт. (итог)':check['units']}))
             continue
-        sources.append(dict(source=channel,title=title,state=feed.get('state','empty'),at=feed.get('verified_at'),
+        sources.append(dict(source=channel,title=title,state=feed.get('state','empty'),at=feed.get('progress_at') if in_progress else feed.get('verified_at'),
+                            incomplete=in_progress,
                             error=feed.get('error'),issues=snapshot.get('issues',{}),unidentified=snapshot.get('unidentified'),
-                            units=sum(r['quantity'] for r in lines) if 'snapshot' in feed else None))
+                            units=sum(r['quantity'] for r in lines) if snapshot else None))
         platform,scheme=channel.split('-')
         for line in lines:
             key=hashlib.sha256(json.dumps([channel,line['reference'],line['item_id'],line['effective_date']]).encode()).hexdigest()

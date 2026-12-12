@@ -56,6 +56,55 @@ def test_rate_limited_workshop_source_waits_without_blocking_another(setup,monke
         row=s.get(Entity,'workshop-feed:2026-09:'+seen[0])
         assert row.data['state']=='queued' and row.data['retry_at'] and row.data['retries']==1
 
+def test_worker_recovers_only_after_lock_is_released(setup,tmp_path,monkeypatch):
+    import fcntl
+    from app import workshop_feeds as feeds
+    from app.db import transaction,now
+    engine,_,cmd=setup
+    month='2026-09'
+    cmd('workshop.refresh',{'month':month})
+    with transaction(engine) as s:
+        for row in s.query(Entity).filter_by(kind='workshop_feed'):
+            state='running' if row.data['source']=='ozon-fbo' else 'ready'
+            row.data={**row.data,'state':state,'started_at':now().isoformat()}
+    reads=[]
+    def read(engine,month,source,env):
+        reads.append(source)
+        raise feeds.SourceError('Требуется доступ к актам')
+    monkeypatch.setattr(feeds,'read_source',read)
+    lock_path=tmp_path/'reader.lock'
+    with lock_path.open('a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        feeds.run_next(engine,{},lock_path)
+        assert not reads
+    feeds.run_next(engine,{},lock_path)
+    assert reads==['ozon-fbo']
+    with Session(engine) as s:
+        source=next(x for x in worksheet(s,month)['sources'] if x['source']=='ozon-fbo')
+        assert source['state']=='error' and source['error']=='Требуется доступ к актам'
+
+def test_workshop_partial_act_checkpoint_cannot_close_month(setup,monkeypatch):
+    from app import workshop_feeds as feeds
+    from app.db import transaction
+    engine,_,cmd=setup
+    month='2026-09'
+    cmd('workshop.refresh',{'month':month})
+    with transaction(engine) as s:
+        for row in s.query(Entity).filter_by(kind='workshop_feed'):
+            if row.data['source']!='ozon-fbo':
+                row.data={**row.data,'state':'ready'}
+    def limited(*args):
+        err=feeds.RateLimited('/acts',180)
+        err.progress=dict(rows=[dict(effective_date='2026-09-01',reference='A',item_id='s',quantity=3)],issues={},unidentified=1)
+        raise err
+    monkeypatch.setattr(feeds,'read_source',limited)
+    feeds.run_next(engine,{})
+    with Session(engine) as s:
+        report=worksheet(s,month)
+        source=next(x for x in report['sources'] if x['source']=='ozon-fbo')
+        assert source['state']=='queued' and source['incomplete'] and source['units']==3
+        assert len(report['receipts'])==1 and report['monthly_due'] is None
+
 def test_workshop_sources_match_manual_act_and_payments_once(setup):
     from app.workshop_feeds import SOURCES
     from app.db import transaction

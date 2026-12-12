@@ -33,6 +33,7 @@ class SourceError(Exception):
 class RateLimited(SourceError):
     def __init__(self, path, delay):
         self.delay = delay
+        self.progress = None
         super().__init__('Площадка временно ограничила чтение '+path+'.')
 
 
@@ -92,6 +93,8 @@ class Reader:
                 if err.code == 429:
                     delay = err.headers.get('Retry-After') or err.headers.get('X-Ratelimit-Retry') or '0'
                     seconds = int(delay) if delay.isdigit() else 60
+                    if self.source=='ozon-fbo':
+                        raise RateLimited(path,max(1,seconds)) from None
                     if attempt < 4 and seconds <= 65:
                         time.sleep(max(seconds+1, 5*(2**attempt)))
                         continue
@@ -299,7 +302,13 @@ def read_source(engine,month,source,env):
     else:
         with Session(engine) as session:lookup=index(session)
         if source=='wb-fbo':wb_fbo(rows,Reader(source,env),lookup)
-        else:ozon_fbo(rows,Reader(source,env),lookup)
+        else:
+            try:
+                ozon_fbo(rows,Reader(source,env),lookup)
+            except RateLimited as err:
+                if rows.counts or rows.unidentified:
+                    err.progress=rows.result()
+                raise
     result=rows.result()
     if source.endswith('-fbs'):result['unidentified']=None
     return result
@@ -318,7 +327,7 @@ def enqueue(s,month):
         if e.data.get('state') in ('queued','running') or (e.data.get('finished_at') and
                 now()-datetime.fromisoformat(e.data['finished_at'])<timedelta(minutes=1)):continue
         e.data={**e.data,'month':month,'source':source,'state':'queued','requested_at':now().isoformat(),
-                'retry_at':None,'retries':0,'interruptions':0,'error':None}
+                'retry_at':None,'retries':0,'interruptions':0,'progress':None,'error':None}
         e.version+=1
     return {'month':month}
 
@@ -352,6 +361,7 @@ def _run_next(engine,env,recover):
         if e.data.get('retry_at') and datetime.fromisoformat(e.data['retry_at'])>now():return
         month,source=e.data['month'],e.data['source']
         retries=e.data.get('retries',0)
+        previous_progress=e.data.get('progress') or {}
         interruptions=e.data.get('interruptions',0)+int(e.data['state']=='running')
         if interruptions>2:
             e.data={**e.data,'state':'error','finished_at':now().isoformat(),
@@ -361,8 +371,10 @@ def _run_next(engine,env,recover):
         run=now().isoformat();e.data={**e.data,'state':'running','started_at':run,'retry_at':None,'error':None,'interruptions':interruptions};e.version+=1
     try:
         snapshot=read_source(engine,month,source,env)
-        result={'state':'partial' if snapshot['issues'] else 'ready','snapshot':snapshot,'verified_at':now().isoformat(),'error':None}
+        result={'state':'partial' if snapshot['issues'] else 'ready','snapshot':snapshot,'progress':None,'verified_at':now().isoformat(),'error':None}
     except RateLimited as err:
+        if err.progress and len(err.progress['rows'])>len(previous_progress.get('rows',[])):
+            retries=0
         if retries<6:
             delay=max(err.delay+1,min(90*2**retries,900))
             retry=now()+timedelta(seconds=delay)
@@ -370,6 +382,8 @@ def _run_next(engine,env,recover):
                     'error':'Площадка ограничила частоту запросов. Продолжим в '+retry.astimezone(MSK).strftime('%H:%M')+' МСК.'}
         else:
             result={'state':'error','error':'Площадка продолжает ограничивать чтение. Повтори загрузку позже.'}
+        if err.progress:
+            result.update(progress=err.progress,progress_at=now().isoformat())
     except Exception as err:
         result={'state':'error','error':str(err) if isinstance(err,SourceError) else 'Не удалось проверить полный ответ площадки. Повтори загрузку.'}
     with transaction(engine) as s:
