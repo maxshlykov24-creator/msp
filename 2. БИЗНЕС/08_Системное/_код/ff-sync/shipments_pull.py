@@ -358,6 +358,28 @@ def ozon_marks(detail):
 ACTIVE = (statuses_mod.NEW, statuses_mod.ASSEMBLING, statuses_mod.READY)
 
 
+def remember_wb_requirements(cabinet_id, orders):
+    updates = []
+    for order in orders:
+        if "requiredMeta" not in order or order["requiredMeta"] is None:
+            continue
+        fields = order["requiredMeta"]
+        if not isinstance(fields, list) or any(not isinstance(key, str) or not key for key in fields):
+            raise RuntimeError("WB вернул неизвестный формат требований задания")
+        updates.append(("wb-required:%s:%s" % (cabinet_id, order["id"]), sorted(set(fields))))
+    if not updates:
+        return
+    conn = connect()
+    try:
+        with conn:
+            conn.executemany("INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE "
+                             "SET value=excluded.value WHERE value!=excluded.value",
+                             ((k, json.dumps(v)) for k,v in updates if v))
+            conn.executemany("DELETE FROM settings WHERE key=?", ((k,) for k,v in updates if not v))
+    finally:
+        conn.close()
+
+
 def stage_wb_new(client, cab, orders):
     """Persist only unseen orders confirmed by orders/new before history is read.
 
@@ -368,6 +390,7 @@ def stage_wb_new(client, cab, orders):
     ids = [str(o.get('id') or '') for o in orders if isinstance(o, dict)]
     if len(ids) != len(orders) or len(ids) != len(set(ids)) or any(not i.isdigit() or int(i) <= 0 for i in ids):
         raise RuntimeError('WB новые: неверные или повторяющиеся номера заданий')
+    remember_wb_requirements(cab['id'], orders)
     known = map_shipments(cab['id'], 'fbs')
     saved = 0
     for order, ext in zip(orders, ids):
@@ -435,6 +458,7 @@ def handle_wb_fbs(client, cab, orders, status_cache=None):
     сотню заданий. Статус спрашиваем у всех, это 22 запроса, а пишем дельту.
     """
     orders = filter_wb_fbs(client, orders)
+    remember_wb_requirements(cab["id"], orders)
     n = 0
     known = map_shipments(cab["id"], "fbs")
     ids = [str(o.get("id") or "") for o in orders if o.get("id")]

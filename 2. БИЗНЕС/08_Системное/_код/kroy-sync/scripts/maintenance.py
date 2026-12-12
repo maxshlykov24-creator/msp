@@ -45,7 +45,7 @@ def backup():
 
 def monitor():
     checks = {}
-    for unit in ('kroy-app-stage', 'kroy-app-stage-worker', 'kroy-watch'):
+    for unit in ('kroy-app-stage', 'kroy-app-stage-worker', 'kroy-app-stage-orders', 'kroy-app-stage-sales-worker', 'kroy-watch'):
         checks[unit] = subprocess.run(['systemctl', 'is-active', '--quiet', unit]).returncode == 0
     free = shutil.disk_usage(ROOT).free
     status('health', {'at': datetime.now(timezone.utc).isoformat(), 'services': checks,

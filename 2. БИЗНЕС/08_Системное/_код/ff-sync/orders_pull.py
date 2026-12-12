@@ -81,6 +81,10 @@ def resolve_product(client_id, cabinet_id, ext_key=None, barcode=None, article=N
     if ext_key:
         sku = get_sku(cabinet_id, ext_key)
         if sku and sku["ms_product_id"]:
+            if sku["client_id"] != client_id:
+                return None
+            if barcode and sku["ext_barcode"] and barcode_norm(barcode) != barcode_norm(sku["ext_barcode"]):
+                return None
             return sku["ms_product_id"]
     if not barcode and not article:
         return None
@@ -95,7 +99,7 @@ def resolve_product(client_id, cabinet_id, ext_key=None, barcode=None, article=N
         if not barcode and (hit["cabinet_id"] != cabinet_id or hit["ext_article"] != article):
             continue
         sku = get_sku(hit["cabinet_id"], hit["ext_key"])
-        if sku and sku["ms_product_id"]:
+        if sku and sku["client_id"] == client_id and sku["ms_product_id"]:
             candidates.add(sku["ms_product_id"])
         elif not barcode:
             return None
@@ -104,7 +108,8 @@ def resolve_product(client_id, cabinet_id, ext_key=None, barcode=None, article=N
 
 def already_ok(cabinet_id, ext_id):
     row = get_order_log(cabinet_id, ext_id)
-    return bool(row and row["result"] == "ok" and row["ms_order_id"])
+    return bool(row and row["result"] == "ok" and row["ms_order_id"] and
+                get_setting("ms-order-verified:%s:%s" % (cabinet_id, ext_id)) == row["ms_order_id"])
 
 
 class OrderConflict(RuntimeError):
@@ -198,8 +203,12 @@ def create_order(client, cab, kind, ext_id, positions, posting, ship_date, statu
     if attrs:
         payload["attributes"] = attrs
     with run_lock(name="ms-order-" + payload["syncId"]):
+        prior = get_order_log(cab["id"], ext_id)
+        linked_id = prior["ms_order_id"] if prior else None
         try:
             oid = find_ms_order(ext_code)
+            if linked_id and linked_id != oid:
+                raise OrderConflict("Прежняя привязка заказа к МойСкладу расходится с внешним номером")
             existing = bool(oid)
             if not oid:
                 with closing(connect()) as conn:
@@ -216,11 +225,12 @@ def create_order(client, cab, kind, ext_id, positions, posting, ship_date, statu
                     raise RuntimeError("МойСклад не подтвердил номер созданного заказа")
             verify_ms_order(oid, payload)
         except Exception as exc:
-            upsert_order_log(cab["id"], ext_id, None, "требует сверки", str(exc)[:220], now_iso())
+            upsert_order_log(cab["id"], ext_id, linked_id, "требует сверки", str(exc)[:220], now_iso())
             if isinstance(exc, OrderConflict):
                 return None, str(exc)
             raise
         upsert_order_log(cab["id"], ext_id, oid, "ok", "", now_iso())
+        set_setting("ms-order-verified:%s:%s" % (cab["id"], ext_id), oid)
         return oid, "уже есть" if existing else "создан"
 
 

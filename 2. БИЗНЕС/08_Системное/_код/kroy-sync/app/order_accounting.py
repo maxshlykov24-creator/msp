@@ -161,19 +161,11 @@ def covered_by_initial_count(s,market,ledger):
     observations=[h['at'] for h in market.get('history',[]) if h['status'] in ('shipping','pickup','delivered','returned')]
     if not observations:return False
     handed=datetime.fromisoformat(min(observations))
-    for line in ledger['lines']:
-        iid=line['item_id'];location=ledger['location'];dates=[]
-        b=s.scalar(select(Balance).where(Balance.item_id==iid,Balance.location==location))
-        if not b or not b.known:return False
-        for doc in s.scalars(select(Document).where(Document.kind=='stock.adjust',Document.payload['item_id'].as_string()==iid,Document.payload['location'].as_string()==location)):
-            if doc.payload.get('version')==0:dates.append(doc.created_at)
-        for c in s.scalars(select(Entity).where(Entity.kind=='count',Entity.data['status'].as_string()=='posted',Entity.data['location'].as_string()==location)):
-            row=c.data['items'].get(iid)
-            if row is not None and 'expected' in row and row['expected'] is None and c.data.get('posted_at'):dates.append(datetime.fromisoformat(c.data['posted_at']))
-        if not dates:return False
-        from datetime import timezone
-        if min(t.replace(tzinfo=timezone.utc) if t.tzinfo is None else t for t in dates)<handed:return False
-    return True
+    initial = initial_times(s, ledger['location'])
+    return bool(ledger['lines']) and all(
+        line['item_id'] in initial and initial[line['item_id']] >= handed
+        for line in ledger['lines']
+    )
 
 
 def initial_times(s,location):
@@ -184,6 +176,11 @@ def initial_times(s,location):
         if iid not in dates or at<dates[iid]:dates[iid]=at
     for doc in s.scalars(select(Document).where(Document.kind=='stock.adjust',Document.payload['location'].as_string()==location)):
         if doc.payload.get('version')==0:add(doc.payload['item_id'],doc.created_at)
+    for doc in s.scalars(select(Document).where(Document.kind=='stock.batch', Document.payload['location'].as_string()==location)):
+        as_of = doc.payload.get('as_of')
+        for row in doc.payload.get('changes', []):
+            if 'before_total' in row and row['before_total'] is None:
+                add(row['item_id'], datetime.fromisoformat(as_of) if as_of else doc.created_at)
     for c in s.scalars(select(Entity).where(Entity.kind=='count',Entity.data['status'].as_string()=='posted',Entity.data['location'].as_string()==location)):
         if not c.data.get('posted_at'):continue
         for iid,row in c.data['items'].items():
@@ -195,7 +192,7 @@ def capture_allowed(s,d,location,initial=None,gate=None):
     from datetime import datetime
     gate=gate or s.get(Entity,'order-sync:accounting-start')
     if not gate or d['scheme']!='fbs' or d['needs_mapping'] or d['status'] not in ('shipping','pickup','delivered','returned') or not d.get('status_verified') or not d.get('created_at'):return False
-    if d['created_at']<gate.data['at']:return False
     reference=datetime.fromisoformat(d.get('handed_at') or d['created_at'])
+    if reference < datetime.fromisoformat(gate.data['at']):return False
     initial=initial if initial is not None else initial_times(s,location)
     return all(l['item_id'] in initial and initial[l['item_id']]<=reference for l in d['lines'])

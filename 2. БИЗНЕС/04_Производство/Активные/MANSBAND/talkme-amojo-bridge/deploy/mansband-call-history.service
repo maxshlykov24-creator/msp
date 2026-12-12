@@ -1,0 +1,13 @@
+[Unit]
+Description=Reconcile MANSBAND operator calls and CRM notes
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+StandardInput=file:/etc/mansband-calltrack/telphin.json
+ExecStart=/usr/bin/docker exec -i talkme-amojo-bridge-api-1 python -B -m app.calltrack.cdr --apply
+TimeoutStartSec=30min
+Restart=on-failure
+RestartSec=30min

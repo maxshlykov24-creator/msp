@@ -27,7 +27,7 @@ import wb_kiz_control as wb_marks
 log = logging.getLogger(__name__)
 
 import gtin_pairs
-from db import get_client_by_id, get_shipments_by_ids, get_cabinet, list_shipment_marks, replace_shipment_marks, run_lock, shipment_items
+from db import get_setting, get_client_by_id, get_shipments_by_ids, get_cabinet, list_shipment_marks, replace_shipment_marks, run_lock, shipment_items
 from net import OZON_BASE, WB_BASE, ozon_headers, req, wb_headers
 from shipments_pull import gtin_of
 
@@ -663,7 +663,13 @@ def wb_dispatch_gap(rows, stage="preflight", attempt=None):
             if not isinstance(details, list):
                 problems.append("%s: WB не подтвердил список реквизитов задания." % who)
                 continue
+            required_fields = set(json.loads(get_setting("wb-required:%s:%s" % (cab_id, ext)) or "[]"))
+            missing_fields = required_fields - {f.get("key") for f in details}
+            if missing_fields:
+                problems.append("%s: WB не вернул обязательные реквизиты %s." % (who, ", ".join(sorted(missing_fields))))
             for field in details:
+                if field.get("key") in required_fields and not field.get("value"):
+                    problems.append("%s: заполни реквизит %s в кабинете WB." % (who, field["key"]))
                 if field.get("key") == "sgtin":
                     continue
                 decision = field.get("decision")

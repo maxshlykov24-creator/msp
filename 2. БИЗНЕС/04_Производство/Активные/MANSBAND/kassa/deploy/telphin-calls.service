@@ -1,0 +1,7 @@
+[Unit]
+Description=Проверенный срез звонков MANSBAND из Телфин
+After=docker.service
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/mansband-kassa
+ExecStart=/usr/bin/flock -n /var/lock/mansband-telphin-calls.lock /usr/bin/docker compose exec -T api node scripts/sync-telphin.mjs

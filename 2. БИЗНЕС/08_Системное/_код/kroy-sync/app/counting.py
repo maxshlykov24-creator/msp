@@ -81,7 +81,12 @@ def count_command(s, doc, command, p):
         require(p['item_id'] in d['items'], 'Позиция вне области пересчёта')
         q = quantity(p['quantity'], get_item(s, p['item_id']), positive=False)
         require(q >= 0, 'Посчитанное количество не может быть отрицательным')
-        d['items'][p['item_id']]['count'] = str(q)
+        row = d['items'][p['item_id']]
+        if row.get('recount_required'):
+            fresh = snapshot(s, p['item_id'], d['location'])
+            require(fresh['version'] == row['version'], 'После сверки были движения. Обнови затронутую строку')
+            row.pop('recount_required')
+        row['count'] = str(q)
     elif command == 'count.resolve':
         index = p['index']
         require(type(index) is int and 0 <= index < len(d['unknown']), 'Неизвестная строка сканирования')
@@ -104,13 +109,18 @@ def count_command(s, doc, command, p):
             require(d.get('mode') == 'scanned', 'Старый пересчёт нужно повторить заново')
             for item_id, row in d['items'].items():
                 updated = snapshot(s, item_id, d['location'])
-                row.update(version=updated['version'], expected=updated['expected'])
+                if updated['version'] != row['version']:
+                    row['previous_expected'] = row['expected']
+                    row['recount_required'] = True
+                    row.update(version=updated['version'], expected=updated['expected'])
+                    d['status'] = 'draft'
         d['saved_at'] = now().isoformat()
     elif command == 'count.finish':
         require(d.get('mode') == 'scanned' and d['items'], 'Сначала отсканируй товар', 422)
         require(not any(not r.get('resolved') for r in d['unknown']), 'Разбери неизвестные коды')
         comment = p.get('comment', d.get('comment', ''))
         require(isinstance(comment,str) and len(comment)<=4000, 'Комментарий до 4000 символов', 422)
+        require(not any(row.get('recount_required') for row in d['items'].values()), 'Повторно пересчитай отмеченные позиции')
         d.update(status='counted', counted_at=now().isoformat(), comment=comment.strip())
     elif command == 'count.resume':
         require(sealed, 'Сканирование уже открыто')
@@ -125,6 +135,7 @@ def count_command(s, doc, command, p):
         for item_id, row in d['items'].items():
             b = get_balance(s, item_id, d['location'])
             require(b.version == row['version'], 'После начала пересчёта были движения или резервы. Нужна сверка')
+            require(not row.get('recount_required'), 'Повторно пересчитай позицию после движения. Проверь, не стало ли количество меньше резерва')
             if action == 'receive':
                 require(b.known, 'Для прихода сначала нужен начальный остаток: ' + get_item(s, item_id).name)
                 added = Decimal(row['count'])

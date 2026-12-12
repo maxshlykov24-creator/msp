@@ -9,7 +9,7 @@ import {
   overdueStages, overdueTasks, periodBounds, reopenGate,
 } from "../reports/crm-analytics-calc.mjs";
 import { collectTouch } from "./crm-analytics-touch.mjs";
-import { collectCalls } from "./crm-analytics-calls.mjs";
+
 
 function findEnv(start) {
   let current = start;
@@ -156,18 +156,8 @@ function writePrivate(file, value) {
   fs.chmodSync(file, 0o600);
 }
 
-async function updateCalls() {
-  const through = Date.now();
-  const from = Date.UTC(new Date(through + 10800000).getUTCFullYear(), 0, 1, -3);
-  const calls = await collectCalls({pages, from, through, testLeadIds});
-  writePrivate(path.join(dir, "crm-analytics-calls.json"), calls);
-  console.log(JSON.stringify({calls: { from, through, missed: calls.rows.length, inbound: calls.inbound,
-    outgoing: calls.outgoing, unknownStatus: calls.unknownStatus, missingId: calls.missingId }}));
-}
-
 if (process.argv.includes("--calls-only")) {
-  await updateCalls();
-  process.exit(0);
+  throw new Error("Для звонков используется scripts/sync-telphin.mjs");
 }
 
 if (process.argv.includes("--touch-only")) {
@@ -814,10 +804,6 @@ const snapshot = {
   deals: deals.map((deal) => ({ ...deal, tasks: deal.tasks })),
 };
 writePrivate(snapshotPath, snapshot);
-if (yearMode) {
-  try { await updateCalls(); }
-  catch { console.warn("Срез звонков сохранён без обновления: журнал amoCRM прочитан не полностью."); }
-}
 writePrivate(reviewPath, {
   at: meta.builtAt,
   discrepancies: disagreements,

@@ -1,100 +1,136 @@
 import { slaMidnight } from "../reports/crm-analytics-calc.mjs";
 
-function normalizedPhone(value) {
-  const digits = String(value ?? "").replace(/\D/g, "");
-  if (digits.length === 10) return "7" + digits;
-  if (digits.length === 11 && /^[78]/.test(digits)) return "7" + digits.slice(1);
-  return String(value ?? "").trim().startsWith("+") && digits.length >= 11 && digits.length <= 15 ? digits : "";
+const hour = 3600000;
+const results = new Set(["bridged", "answered", "not answered", "busy", "failed", "rejected"]);
+
+export function externalPhone(value) {
+  const s = String(value ?? "").trim();
+  if (!/^[+\d\s().-]+$/.test(s)) return "";
+  const n = s.replace(/\D/g, "");
+  if (n.length === 10 || /^[78]\d{10}$/.test(n)) return "7" + n.slice(-10);
+  return /^\d{11,15}$/.test(n) ? n : "";
 }
 
-export function makeCallSnapshot(entries, { from, through, testLeadIds, serviceUsers = new Set([9490530]) }) {
-  const indexed = new Map(), test = new Set();
-  for (const {kind, note} of entries) {
-    if (kind === "leads" && testLeadIds.has(note.entity_id) && note.params?.uniq) test.add(String(note.params.uniq));
+function utc(value) {
+  if (!value) return null;
+  const ms = Date.parse(value.trim().replace(" ", "T") + "Z");
+  if (!Number.isFinite(ms)) throw Error("Некорректная дата Телфин");
+  return ms;
+}
+
+export function providerCall(raw) {
+  const inbound = raw.flow === "in";
+  const at = utc(raw.init_time_gmt);
+  if (!raw.call_uuid || !at || !["in","out"].includes(raw.flow) || !results.has(raw.result))
+    throw Error("Неполная или неизвестная запись Телфин");
+  const phone = externalPhone(inbound ? raw.from_username : raw.to_username);
+  const external = inbound ? Boolean(raw.did_number || phone) : Boolean(phone);
+  return { id: String(raw.call_uuid).toLowerCase(), at, end: utc(raw.hangup_time_gmt),
+    inbound, phone, result: raw.result, external, extension: raw.extension_id };
+}
+
+export function crmNote(kind, note) {
+  const p = note.params ?? {};
+  if (!/телфин|telphin/i.test(p.source ?? "") || !["call_in","call_out"].includes(note.note_type)) return null;
+  const inbound = note.note_type === "call_in";
+  const owner = Number(p.call_responsible || (inbound ? note.responsible_user_id : note.created_by));
+  return { kind, noteId: Number(note.id), entity: Number(note.entity_id), at: Number(note.created_at)*1000,
+    uniq: String(p.uniq ?? "").toLowerCase(), inbound, phone: externalPhone(p.phone),
+    owner: owner > 0 && owner !== 9490530 ? owner : null };
+}
+
+function add(index, key, item) {
+  if (!index.has(key)) index.set(key, []);
+  index.get(key).push(item);
+}
+
+// CRM can describe the same call on both the deal and the contact.
+export function relateCalls(calls, notes, testLeadIds) {
+  const byId = new Map(), byPhone = new Map(), groups = new Map();
+  const matched = new Map(), claimed = new Set(), pending = [];
+  for (const c of calls) {
+    byId.set(c.id,c);
+    if (c.phone) add(byPhone, c.inbound + ":" + c.phone, c);
   }
-  let unknownStatus = 0, missingId = 0;
-  for (const {kind, note} of entries) {
-    const params = note.params ?? {};
-    if (!/телфин|telphin/i.test(params.source ?? "") || !["call_in", "call_out"].includes(note.note_type)) continue;
-    const at = Number(note.created_at) * 1000;
-    if (!Number.isFinite(at) || at < from || at > through) continue;
-    const providerId = String(params.uniq ?? "").trim();
-    if (test.has(providerId) || (kind === "leads" && testLeadIds.has(note.entity_id))) continue;
-    if (!providerId) missingId++;
-    const inbound = note.note_type === "call_in";
-    const status = Number(params.call_status);
-    const missed = inbound && (status === 6 || status !== 4 && /пропущен/i.test(params.call_result ?? ""));
-    if (inbound && !missed && status !== 4) unknownStatus++;
-    const actor = Number(inbound ? params.call_responsible || note.responsible_user_id : params.call_responsible || note.created_by);
-    const uid = actor > 0 && !serviceUsers.has(actor) ? actor : null;
-    const id = (inbound ? "in:" : "out:") + (providerId || kind + ":" + note.id);
-    const link = { kind, id: Number(note.entity_id) };
-    const contact = kind === "contacts" ? link.id : null;
-    const phone = normalizedPhone(params.phone);
-    const existing = indexed.get(id);
-    if (existing) {
-      if (existing.phone !== phone || Math.abs(existing.at - at) > 60000 ||
-          existing.missed !== missed || existing.reached !== (status === 4) ||
-          (existing.actor != null && uid != null && existing.actor !== uid) ||
-          (contact && existing.contact && existing.contact !== contact)) existing.ambiguous = true;
-      if (kind === "leads") existing.link = link;
-      existing.contact ??= contact;
-      existing.actor ??= uid;
-      existing.at = Math.min(existing.at, at);
+  for (const n of notes) add(groups, n.inbound + ":" + (n.uniq || n.kind + ":" + n.noteId), n);
+  const pendingByCall = new Map();
+  function attach(c,g) {
+    const owners = new Set(g.map(n=>n.owner).filter(Boolean));
+    const ids = kind => [...new Set(g.filter(n=>n.kind===kind).map(n=>n.entity))];
+    const contacts = ids("contacts"), leads = ids("leads");
+    const link = leads.length===1 ? {kind:"leads",id:leads[0]} :
+      contacts.length===1 ? {kind:"contacts",id:contacts[0]} : null;
+    matched.set(c.id,{owner:owners.size===1 ? [...owners][0] : null, contacts, link,
+      test:leads.some(id=>testLeadIds.has(id)), attributionConflict: owners.size>1 || contacts.length>1});
+    claimed.add(c.id);
+  }
+  const exact = new Map();
+  for (const g of groups.values()) {
+    const n=g[0], id=n.uniq.replace(/^\d+-(?=[0-9a-f]{32}$)/,"");
+    const c=byId.get(id);
+    if(c && c.inbound===n.inbound) add(exact,c.id,g);
+    else pending.push(g);
+  }
+  for(const [id,gs] of exact) attach(byId.get(id),gs.flat());
+  for(const g of pending) {
+    const candidates=new Set();
+    for(const n of g) for(const c of byPhone.get(n.inbound+":"+n.phone) ?? []) {
+      if (Math.abs(c.at-n.at)<=3000 || c.end && Math.abs(c.end-n.at)<=3000) candidates.add(c.id);
+    }
+    if(candidates.size===1) {
+      const id=[...candidates][0];
+      if(!claimed.has(id)) add(pendingByCall,id,g);
+    }
+  }
+  for(const [id,gs] of pendingByCall) if(gs.length===1) attach(byId.get(id),gs[0]);
+  return matched;
+}
+
+export function makeProviderSnapshot(calls, matches, from, through) {
+  const open=new Map(), rows=[], audit=[], facts=[];
+  let inbound=0, outgoing=0;
+  for(const c of [...calls].sort((a,b)=>a.at-b.at || a.id.localeCompare(b.id))) {
+    if(c.at>through) continue;
+    const m=matches.get(c.id);
+    const excluded=!c.external ? "internal" : m?.test ? "test" : null;
+    audit.push({id:c.id, at:c.at, direction:c.inbound?"in":"out", result:c.result,
+      decision:excluded || "included", crm:!!m});
+    if(excluded) continue;
+    if(c.at>=from) { if(c.inbound) inbound++; else outgoing++; }
+    if(c.phone) facts.push({at:c.at,phone:c.phone,contacts:m?.contacts ?? [],link:m?.link ?? null});
+    const reached=c.result==="bridged";
+    if(c.inbound && !reached) {
+      const row={id:c.id,at:c.at,due:slaMidnight(c.at,1)+23*hour,owner:m?.owner ?? null,
+        link:m?.link ?? null,ambiguous:!c.phone || !!m?.attributionConflict,history:[]};
+      if(c.at>=from) rows.push(row);
+      if(c.phone) add(open,c.phone,{row,contacts:m?.contacts ?? []});
       continue;
     }
-    indexed.set(id, { id, at, inbound, missed, reached: status === 4, actor: uid,
-      phone, link, contact, ambiguous: !phone || !providerId });
-  }
-  const events = [...indexed.values()].sort((a, b) => a.at - b.at || a.id.localeCompare(b.id));
-  const inbound = events.filter(event => event.inbound);
-  const byPhone = new Map(), rows = [];
-  for (const event of events) {
-    if (event.inbound && event.missed) {
-      const row = { id: event.id, at: event.at, due: slaMidnight(event.at, 1) + 23 * 3600000,
-        owner: event.ambiguous ? null : event.actor, link: event.link, ambiguous: event.ambiguous, history: [] };
-      rows.push(row);
-      if (event.phone) {
-        const open = byPhone.get(event.phone) ?? [];
-        open.push({ row, contact: event.contact });
-        byPhone.set(event.phone, open);
+    if(!c.phone) continue;
+    let candidates=(open.get(c.phone) ?? []).filter(({row})=>row.at<c.at);
+    if(!candidates.length) continue;
+    const timely=candidates.filter(({row})=>c.at<=row.due);
+    if(timely.length) candidates=timely;
+    const contacts=new Set([...candidates.flatMap(s=>s.contacts),...(m?.contacts ?? [])]);
+    if(contacts.size>1) {
+      const contact=m?.contacts.length===1 ? m.contacts[0] : null;
+      const resolved=candidates.filter(s=>contact && s.contacts.length===1 && s.contacts[0]===contact);
+      if(!resolved.length) {
+        if(!c.inbound) for(const {row} of candidates) row.reviewAt ??= c.at;
+        continue;
       }
-      continue;
+      candidates=resolved;
     }
-    const prior = (byPhone.get(event.phone) ?? []).filter(({row}) => row.at < event.at);
-    const exactContact = prior.filter(item => item.contact != null && item.contact === event.contact);
-    const contacts = new Set([...prior.map(item => item.contact), event.contact].filter(Boolean));
-    const candidates = exactContact.length ? exactContact : contacts.size <= 1 ? prior : [];
-    if (!candidates.length || event.ambiguous) {
-      if (!event.inbound) for (const {row} of prior) row.ambiguous = true;
-      continue;
-    }
-    const timely = candidates.filter(({row}) => !row.ambiguous && event.at <= row.due);
-    const target = event.inbound ? candidates.at(-1) :
-      timely.find(({row}) => !row.attempt) ?? timely.find(({row}) => !row.reached) ?? candidates.at(-1);
-    const row = target.row;
-    const detail = { id: event.id, at: event.at, actor: event.actor, reached: event.reached,
-      kind: event.inbound ? "incoming" : event.at <= row.due ? "attempt" : "late" };
-    row.history.push(detail);
-    if (!event.inbound && event.at <= row.due && !row.ambiguous) {
-      row.attempt ??= detail;
-      if (event.reached) row.reached ??= detail;
+    const target=c.inbound || !timely.length ? candidates.at(-1) :
+      candidates.find(({row})=>!row.attempt) ?? candidates.find(({row})=>!row.reached) ?? candidates.at(-1);
+    const {row}=target;
+    const event={id:c.id,at:c.at,actor:m?.owner ?? null,reached,
+      kind:c.inbound ? "incoming" : c.at<=row.due ? "attempt" : "late"};
+    row.history.push(event);
+    if(event.kind==="attempt") {
+      row.attempt ??= event;
+      if(reached) row.reached ??= event;
     }
   }
-  return { from, through, rows, unknownStatus, missingId, scope: "amoCRM",
-    inbound: inbound.length, outgoing: events.length - inbound.length };
-}
-
-export async function collectCalls({pages, from, through, testLeadIds}) {
-  const entries = [];
-  for (const kind of ["contacts", "leads"]) {
-    const response = await pages("/" + kind + "/notes", "notes", {
-      "filter[note_type][]": ["call_in", "call_out"],
-      "filter[updated_at][from]": Math.floor(from / 1000),
-      "order[id]": "asc",
-    });
-    if (!response.complete) throw Error("Неполный журнал звонков amoCRM");
-    entries.push(...response.rows.map(note => ({kind, note})));
-  }
-  return makeCallSnapshot(entries, {from, through, testLeadIds});
+  return {snapshot:{version:2,scope:"Телфин",from,through,inbound,outgoing,rows},audit,facts};
 }
