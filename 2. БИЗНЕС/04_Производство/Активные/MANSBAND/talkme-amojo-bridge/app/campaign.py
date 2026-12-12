@@ -34,6 +34,7 @@ PERSON_ATTENTION = (
     'ambiguous_crm_contacts', 'channel_not_active', 'photo_delay_exceeded', 'photo_next_day_forbidden',
     'interrupted_or_unknown_send', 'network_result_unknown', 'provider_confirmation_missing',
     'provider_bad_contact', 'provider_result_unknown', 'late_text_confirmation', 'contact_phone_changed', 'campaign_stage_changed',
+    'collection_route_unavailable', 'offer_expired',
     'no_safe_campaign_chat', 'campaign_chat_binding_changed', 'campaign_text_field_in_use',
     'campaign_text_layout_mismatch', 'campaign_text_readback_mismatch', 'campaign_exact_text_already_claimed',
 )
@@ -43,6 +44,8 @@ PLAN_START = date(2026, 12, 2)
 HUNDRED_PLAN_START = date(2026, 12, 4)
 PREVIOUS_RECIPIENT_TARGET = 70
 DAILY_RECIPIENT_TARGET = 100
+MAX_ONLY_START = date(2026, 12, 12)
+OFFER_END = date(2026, 12, 31)
 PHOTO_TIMEOUT = httpx.Timeout(25, read=90)
 DEAL_ROUTING = 'collection-deal-routing'
 NATIVE_TEXT = 'campaign_deal_text'
@@ -74,6 +77,44 @@ def in_campaign_window(stamp, cap=0, *, starting=False):
         if start<=local.hour<end:
             return not (starting and local.hour==end-1 and local.minute>=59)
     return False
+
+def offer_closed(stamp):
+    # Both schedules finish at 20:00 Moscow on Thursday 31 December.
+    return stamp >= datetime.combine(OFFER_END, datetime.min.time(), MSK) + timedelta(hours=20)
+
+
+def outbound_account(db, stamp):
+    """None denotes the historical routing rules. An empty account fails closed."""
+    if stamp.astimezone(MSK).date() < MAX_ONLY_START:
+        return None
+    from app.reservation_reminders import ReminderSettings
+    routing = db.get(Control, DEAL_ROUTING)
+    channel = ((routing.data.get('channels') or {}).get('max') or {}) if routing else {}
+    account = channel.get('channel')
+    configured = ReminderSettings().max_channel
+    if not account or not channel.get('source') or not channel.get('bot') or (configured and configured != account):
+        return ''
+    return account
+
+
+def outbound_routes(j, account):
+    """Project original indexes. A verified first-contact phone may append one MAX route."""
+    routes = j.snapshot.get('routes') or []
+    start = j.snapshot.get('next_route_position', 0)
+    if account is None:
+        return list(enumerate(routes))[start:]
+    if not account or not isinstance(start, int) or not 0 <= start <= len(routes):
+        return []
+    matches = [(i, route) for i, route in enumerate(routes) if route.get('transport') == 'max'
+               and route.get('channelId') == account and route.get('recipient')]
+    if matches:
+        # One account, one destination, one attempt. Never try a second MAX identity.
+        return matches if len(matches) == 1 and matches[0][0] >= start else []
+    number = phone(j.snapshot.get('phone', ''))
+    if number and 10 <= len(number) <= 15 and key(number) == j.person:
+        return [(len(routes), {'transport':'max', 'channelId':account, 'recipient':{'phone':number}})]
+    return []
+
 
 def phone(x):
     x = re.sub(r'\D','',str(x))
@@ -225,7 +266,12 @@ def record_messages(db,body):
                     p.message_id = str(m['messageId'])
             if p:
                 j=db.get(Recipient,p.recipient_id)
+                db.refresh(j, with_for_update=True)
                 snapshot=json.loads(json.dumps(j.snapshot))
+                route = snapshot['routes'][p.position]
+                if (route['channelId'] != m.get('channelId') or route['transport'] != m.get('chatType')
+                        or (route.get('resolved_chat_id') and route['resolved_chat_id'] != str(m['chatId']))):
+                    continue
                 snapshot['routes'][p.position]['resolved_chat_id']=str(m['chatId'])
                 j.snapshot=snapshot
                 identity=identity_key(str(m.get('chatType'))+':chatId',str(m['chatId']))
@@ -308,7 +354,7 @@ def bad_contact(db, j, p, code='BAD_CONTACT'):
                                                  Part.id!=p.id, Part.state!='absent').limit(1))
         if j.sent_at or other:
             stop(db, j, 'conflicting_text_attempts')
-        elif p.position+1 < len(j.snapshot['routes']):
+        elif any(i > p.position for i, _ in outbound_routes(j, outbound_account(db, now()))):
             j.snapshot = {**j.snapshot, 'next_route_position':p.position+1}
             j.state, j.reason = 'prepared', ''
         else:
@@ -589,8 +635,13 @@ def prepare_campaign_bot(db, j, c, route, position, config):
 
 def send_part(db,j,c,position,kind,asset):
     db.refresh(j)
-    if j.state == 'attention':
+    if j.state not in ('prepared','photo_ready','pending','inflight') or account_halt(db) or offer_closed(now()):
         return 'halt'
+    account = outbound_account(db, now()) if j.campaign == CAMPAIGN else None
+    if account is not None:
+        routes = j.snapshot.get('routes') or []
+        if not 0 <= position < len(routes) or not account or routes[position].get('transport') != 'max' or routes[position].get('channelId') != account:
+            return 'halt'
     if j.replied_at or db.get(Control,'unsubscribe-'+j.person):
         j.state='reply_handoff';db.commit();return 'halt'
     other=db.scalar(select(Part).where(Part.recipient_id==j.id,Part.kind=='text',Part.position!=position,Part.state!='absent'))
@@ -602,6 +653,14 @@ def send_part(db,j,c,position,kind,asset):
     route=j.snapshot['routes'][position]
     prior=db.scalar(select(Part).where(Part.recipient_id==j.id,Part.position==position,Part.kind==kind))
     if prior: return prior.state
+    if kind == 'text' and j.sent_at:
+        return 'halt'
+    if account is not None and kind == 'photo':
+        if (sent.reason != NATIVE_TEXT or not route.get('deal_talk_id') or
+                now()-aware(sent.at) > timedelta(minutes=10) or
+                aware(sent.at).astimezone(MSK).date() != now().astimezone(MSK).date()):
+            stop(db,j,'campaign_chat_binding_changed')
+            return 'halt'
     if kind == 'text' and position > 0:
         # A receipt can change while the next route is waiting for its window or budget.
         from app.reservation_reminders import ReminderEvent
@@ -618,11 +677,14 @@ def send_part(db,j,c,position,kind,asset):
     if not channel_room(db,j,position,kind):return 'budget'
     channels=c.wz.get('/channels');channels.raise_for_status()
     channel=next((x for x in channels.json() if x['channelId']==route['channelId']),{})
+    if account is not None and channel.get('state') not in ('active','blocked'):
+        stop(db,j,'channel_not_active')
+        return 'halt'
     if channel.get('state')!='active':
         if channel.get('state') == 'blocked':
             from app.reservation_reminders import ReminderSettings
             configured = getattr(ReminderSettings(), route['transport'] + '_channel', '')
-            if configured == route['channelId']:
+            if configured == route['channelId'] or account == route['channelId']:
                 if not account_halt(db):
                     row = db.get(Control, 'campaign-halt') or Control(id='campaign-halt')
                     row.data = {'reason':'CHANNEL_BLOCKED', 'at':now().isoformat()}
@@ -643,6 +705,16 @@ def send_part(db,j,c,position,kind,asset):
     # remains eligible. A failed CRM read also prevents the provider request.
     lead=c.get(f'/api/v4/leads/{j.lead_id}')
     if migration_blocked(lead):return 'migration_guard'
+    if account is not None and kind == 'photo':
+        from app.reservation_reminders import primary_contact
+        fresh = c.get(f'/api/v4/leads/{j.lead_id}', **{'with':'contacts'})
+        contact = c.get(f'/api/v4/contacts/{j.contact_id}')
+        numbers = {key(v['value']) for f in contact.get('custom_fields_values') or [] if f.get('field_code')=='PHONE'
+                   for v in f.get('values') or [] if v.get('value')}
+        if (migration_blocked(fresh) or fresh.get('id')!=j.lead_id or primary_contact(fresh)!=j.contact_id or
+                fresh.get('pipeline_id')!=10730010 or fresh.get('status_id')!=89984117 or numbers!={j.person}):
+            stop(db,j,'campaign_chat_binding_changed')
+            return 'halt'
     if kind == 'text' and position > 0:
         db.refresh(j)
         if j.replied_at or db.get(Control,'unsubscribe-'+j.person):
@@ -658,6 +730,9 @@ def send_part(db,j,c,position,kind,asset):
         bot,outcome = prepare_campaign_bot(db,j,c,route,position,routing.data)
         if outcome:
             return outcome
+    if account is not None and kind == 'text' and not bot:
+        stop(db,j,'campaign_source_unconfigured')
+        return 'halt'
     recipient = route['recipient']
     if kind=='photo' and sent.reason==NATIVE_TEXT:
         talk_id = route.get('deal_talk_id')
@@ -668,6 +743,13 @@ def send_part(db,j,c,position,kind,asset):
         chat_id = route.get('resolved_chat_id') or recipient.get('chatId')
         if not chat_id:return 'halt'
         recipient = {'chatId':chat_id}
+    # Serialize the claim with replies. Flush native routing evidence before refreshing.
+    db.flush()
+    db.refresh(j, with_for_update=True)
+    if (j.replied_at or db.get(Control,'unsubscribe-'+j.person) or account_halt(db) or offer_closed(now())
+            or j.state not in ('prepared','photo_ready')):
+        db.rollback()
+        return 'halt'
     p=Part(recipient_id=j.id,position=position,kind=kind,state='inflight',reason=NATIVE_TEXT if bot else '',
            crm_id=f'{CAMPAIGN}-{j.id}-{position}-{kind}')
     db.add(p);j.state='inflight';db.commit()
@@ -721,7 +803,7 @@ def dispatch(db,j,c,asset):
         if not ctl or j.person not in ctl.data.get('allowlist',[]):return
     elif not production_enabled(db):return
     local=now().astimezone(MSK)
-    if local.date()>date(2026,12,31):stop(db,j,'offer_expired');return
+    if offer_closed(local):stop(db,j,'offer_expired');return
     cap = 50 if j.test else day_budget(db, j.segment, local)
     if not in_campaign_window(local, cap, starting=j.state=='prepared'):return
     if not j.test and j.state=='prepared':
@@ -749,11 +831,21 @@ def dispatch(db,j,c,asset):
     if lead.get('responsible_user_id')!=owner:
         r=c.amo.patch(f'/api/v4/leads/{j.lead_id}',json={'responsible_user_id':owner});r.raise_for_status()
     sent=db.scalar(select(Part).where(Part.recipient_id==j.id,Part.kind=='text',Part.state=='sent'))
+    account = outbound_account(db, local) if j.campaign == CAMPAIGN else None
     if sent:
+        route = j.snapshot['routes'][sent.position]
+        if account is not None and (not account or route['transport']!='max' or route['channelId']!=account):
+            stop(db,j,'collection_route_unavailable');return
         if now()-aware(sent.at)<timedelta(seconds=15):return
         if now()-aware(sent.at)>timedelta(minutes=10):stop(db,j,'photo_delay_exceeded');return
         if aware(sent.at).astimezone(MSK).date()!=local.date():stop(db,j,'photo_next_day_forbidden');return
         send_part(db,j,c,sent.position,'photo',asset);return
+    planned = outbound_routes(j, account)
+    if account is not None and not planned:
+        stop(db,j,'collection_route_unavailable');return
+    if planned and planned[0][0] == len(j.snapshot.get('routes') or []):
+        j.snapshot = {**j.snapshot, 'routes':[*j.snapshot.get('routes', []), planned[0][1]]}
+        db.commit()
     # Persisted variable gap, shared by all pilot recipients, no catch-up burst.
     pace=db.get(Control,'pace' if j.test else 'production-pace')
     if pace and now()<datetime.fromisoformat(pace.data['next']):return
@@ -772,7 +864,7 @@ def dispatch(db,j,c,asset):
         snapshot=dict(j.snapshot)
         snapshot['text']=render(snapshot['template'],snapshot.get('name',''),j.segment,now(),neutral=j.id%3==0)
         j.snapshot=snapshot;db.commit()
-    for pos in range(j.snapshot.get('next_route_position', 0), len(j.snapshot['routes'])):
+    for pos, _ in planned:
         outcome=send_part(db,j,c,pos,'text',asset)
         if outcome == 'budget' and not j.test:
             # Stay with the intended channel. Keep the existing deal and attempted routes.
@@ -1099,6 +1191,8 @@ def provider_retry_at(db, stamp):
     return None
 
 def queue_condition(db):
+    if offer_closed(now()):
+        return 'attention', 'offer_expired', 'Срок предложения завершён'
     halt = account_halt(db)
     if halt:
         return 'attention', halt.data.get('reason'), 'Остановлена · ограничение аккаунта'
@@ -1111,8 +1205,8 @@ def queue_condition(db):
     if not heartbeat or now() - datetime.fromisoformat(heartbeat.data['at']) >= timedelta(minutes=3):
         return 'attention', 'worker_heartbeat_stale', 'Нет связи с обработчиком'
     local = now().astimezone(MSK)
-    if local.date() > date(2026, 12, 31):
-        return 'attention', 'offer_expired', 'Срок предложения завершён'
+    if outbound_account(db, local) == '':
+        return 'attention', 'campaign_source_unconfigured', 'Не подтверждён канал MAX для кампании'
     segment = active_segment(db)
     if segment is None:
         review = db.scalar(campaign_queue().with_only_columns(Recipient.id).where(Recipient.state == 'attention').limit(1))
@@ -1176,7 +1270,14 @@ def queue_next(db,existing_only=False,available_channels=None):
     if any(not j.snapshot.get('enriched') for j in jobs):return None
     if existing_only:jobs=[j for j in jobs if j.snapshot.get('chat_history')=='existing']
     if available_channels is not None:
-        jobs = [j for j in jobs if j.snapshot['routes'][j.snapshot.get('next_route_position', 0)]['transport'] in available_channels]
+        account = outbound_account(db, now())
+        def selectable(j):
+            routes = outbound_routes(j, account)
+            # Return an unroutable person for isolation before creating any CRM deal.
+            if account is not None and not routes:
+                return True
+            return bool(routes and routes[0][1]['transport'] in available_channels)
+        jobs = [j for j in jobs if selectable(j)]
     return next(iter(sorted(jobs,key=lambda j:(-int(j.snapshot.get('last_incoming',0)),-int(j.snapshot.get('last_purchase',0)),j.id))),None)
 
 def enrich_one(db,c):
@@ -1185,6 +1286,10 @@ def enrich_one(db,c):
     jobs=db.scalars(campaign_queue().where(Recipient.segment==segment,Recipient.state=='queued').order_by(Recipient.id))
     j=next((x for x in jobs if not x.snapshot.get('enriched')),None)
     if not j:return
+    if db.scalar(select(Part.id).where(Part.recipient_id==j.id).limit(1)):
+        j.snapshot={**j.snapshot, 'enriched':True}
+        db.commit()
+        return
     if not j.contact_id:
         if j.snapshot.get('matched_contact_ids'):stop(db,j,'ambiguous_crm_contacts');return
         channels=c.wz.get('/channels');channels.raise_for_status()
@@ -1246,6 +1351,8 @@ def create_campaign_deal(db,j,c):
         stop(db,j,'crm_creation_requires_reconciliation');raise
 
 def production_tick(db,c,asset):
+    if offer_closed(now()):
+        return
     # Enrichment is read-only with respect to CRM; available while paused.
     refresh_history_day(db)
     resolve_ambiguous_one(db,c)
@@ -1266,7 +1373,9 @@ def production_tick(db,c,asset):
     pending=open_bundle(db)
     if pending or provider_retry_at(db, local):return
     first=db.get(Control,'segment-start-1')
-    pilot_day=segment==1 and (not first or first.data['day']==local.date().isoformat())
+    account = outbound_account(db, local)
+    if account == '':return
+    pilot_day=account is None and segment==1 and (not first or first.data['day']==local.date().isoformat())
     used, channels = daily_usage(db,local)
     limits = channel_budgets(db,local)
     available = {name for name, limit in limits.items() if channels[name] + 2 <= limit}
@@ -1278,8 +1387,16 @@ def production_tick(db,c,asset):
     pace=db.get(Control,'production-pace')
     if pace and now()<datetime.fromisoformat(pace.data['next']):return
     # First customer pilot is existing conversations only.
-    if j.segment==1 and (not db.get(Control,'segment-start-1') or db.get(Control,'segment-start-1').data['day']==local.date().isoformat()) and j.snapshot['chat_history']!='existing':
+    if pilot_day and j.snapshot['chat_history']!='existing':
         notice(db,'no-warm-pilot','MANSBAND · Клиентский пилот на паузе\nВ первом сегменте не найден подтверждённый входящий диалог. Нужна проверка.');return
+    if account is not None and not outbound_routes(j, account):
+        j.state, j.reason = 'attention', 'collection_route_unavailable'
+        db.commit()
+        return
+    if j.replied_at or db.get(Control, 'unsubscribe-'+j.person):
+        j.state = 'reply_handoff'
+        db.commit()
+        return
     if j.reason == 'channel_budget_wait' and j.lead_id:
         j.state,j.reason='prepared',''
         db.commit()
@@ -1465,7 +1582,7 @@ def queue_status(state: str='', page: int=1, segment: int=0, search: str=''):
                     next_window=candidate.isoformat();break
             if next_window:break
         return {'mode':queue_mode,'status':status,'segment':current,'day_budget':cap,'today_started':used,
-            'server_time':now().isoformat(),'start_day':start,'next_window':next_window,'offer_expired':local.date()>date(2026,12,31),
+            'server_time':now().isoformat(),'start_day':start,'next_window':next_window,'offer_expired':offer_closed(local),
             'halt_reason':halt_reason,'segments':segments,'total':total,'page_size':50,
             'channel_usage':channels,'channel_budgets':channel_budgets(db,local),'purchase_sync_fresh':purchase_sync_fresh(db),
             'purchase_coverage':'Касса: оплаченные проведённые документы МойСклад. Продажи вне кассы требуют сверки.',
@@ -1493,7 +1610,7 @@ def queue_command(body: QueueCommand):
         else:
             if not row or not row.data.get('audit_complete') or not row.data.get('source_sha256'):raise HTTPException(409,'Техническая приёмка ещё не закрыта')
             if account_halt(db):raise HTTPException(409,'Есть ограничение аккаунта. Нужна техническая сверка, кнопка не снимает блокировку.')
-            if now().astimezone(MSK).date()>date(2026,12,31):raise HTTPException(409,'Срок шаблонов закончился')
+            if offer_closed(now()):raise HTTPException(409,'Срок шаблонов закончился')
             row.data={**row.data,'enabled':True,'reason':body.reason,'changed_at':now().isoformat()}
         db.add(Control(id='operator-'+secrets.token_hex(16),data=body.model_dump()|{'at':now().isoformat()}));db.commit()
         return {'mode':mode(db),'action':body.action}
@@ -1530,7 +1647,8 @@ def refresh_history_day(db):
     ctl=db.get(Control,identity);today=now().astimezone(MSK).date().isoformat()
     if ctl and ctl.data.get('day')==today:return
     for j in db.scalars(campaign_queue().where(Recipient.segment==segment,Recipient.state=='queued',Recipient.contact_id>0,
-                                              Recipient.reason!='channel_budget_wait')):
+                                              Recipient.reason!='channel_budget_wait',
+                                              ~select(Part.id).where(Part.recipient_id==Recipient.id).exists())):
         stamp=j.snapshot.get('checked_at')
         checked=datetime.fromisoformat(stamp).astimezone(MSK).date().isoformat() if stamp else None
         if checked!=today:j.snapshot={**j.snapshot,'enriched':False}
