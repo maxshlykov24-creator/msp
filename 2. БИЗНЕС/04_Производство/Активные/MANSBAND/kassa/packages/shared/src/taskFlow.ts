@@ -208,6 +208,7 @@ export function isDealRelevantToUser(deal: Deal, user: User | null, tasks: Task[
   return tasks.some((task) => {
     if (task.dealNumber !== deal.number || task.status !== "pending") return false;
     // Обещание видит тот, на кого оно поставлено, а не вся очередь магазина.
+    if (task.kind === "defect_sticker") return task.metadata?.assigneeUserId === user.id;
     if (task.kind === "promise_follow") {
       const assigned = typeof task.metadata?.assigneeName === "string" ? task.metadata.assigneeName : "";
       return sameName(assigned);
@@ -277,7 +278,26 @@ export const IN_TRANSIT_STAGE = "Товар в пути";
 /** Только распознавание старых записей. С 17.11.2026 новый переход идёт Собран → Отправлен. */
 export const COURIER_STAGE = "Вызван курьер";
 
+export const DEFECT_STICKER_REASONS: Partial<Record<DealKind, string>> = {
+  defect: "брак",
+  drycleaning: "химчистка",
+  resew: "перешив",
+  wrong_size: "перепутан размер",
+  wrong_label: "некорректная бирка",
+};
+
 export const TASK_FLOW: TaskFlowRule[] = [
+  {
+    kind: "defect_sticker",
+    label: "Отвесить костюм",
+    actionLabel: "Костюм отвешен",
+    trigger: {
+      source: "deal_created",
+      dealKinds: Object.keys(DEFECT_STICKER_REASONS) as DealKind[],
+      description: "Консультант сохранил заявку из раздела «Дефекты»",
+    },
+    assignee: "consultant",
+  },
   {
     kind: "movement",
     label: "Сделать перемещение",
@@ -555,7 +575,7 @@ export function isObsoleteStageTask(deal: Deal, task: Pick<Task, "kind" | "idemp
   if (!automatic) return false;
   if (task.kind === "unreserve" && task.metadata?.confirmedByRole) return false;
   if (task.kind === "movement" && !task.metadata?.needsSetup) return false;
-  if (["movement_accept", "sary_send", "barcode", "manual_check"].includes(task.kind)) return false;
+  if (["movement_accept", "sary_send", "barcode", "manual_check", "defect_sticker"].includes(task.kind)) return false;
   if (["Успех", "Провал", "Не слив"].includes(deal.stage)) return true;
   if (task.kind === "promise_follow") return deal.stage !== "Дано обещание";
   if (task.kind === "reserve_call" || task.kind === "unreserve") {

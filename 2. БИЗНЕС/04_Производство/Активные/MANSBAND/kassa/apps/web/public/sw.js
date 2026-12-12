@@ -5,9 +5,22 @@ self.addEventListener("activate",event=>event.waitUntil((async()=>{
 })()));
 // Навигация и ресурсы всегда обслуживаются сетью.
 async function currentOwner() {
+  const phone = /iPhone|iPod|Android.+Mobile|Windows Phone/i.test(self.navigator.userAgent);
+  const binding = await new Promise((resolve, reject) => {
+    const open = indexedDB.open("kassa-push-device", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("device");
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction("device", "readonly");
+      const read = tx.objectStore("device").get("binding");
+      tx.oncomplete = () => { db.close(); resolve(read.result); };
+      tx.onabort = () => { db.close(); reject(tx.error); };
+    };
+  });
+  if (binding) return phone || binding.expires > Date.now() ? binding.user : "";
   const stored = await (await caches.open("kassa-push-device")).match("/__push_owner__");
   if (!stored) return "";
-  const phone = /iPhone|iPod|Android.+Mobile|Windows Phone/i.test(self.navigator.userAgent);
   if (!phone && Number(stored.headers.get("X-Kassa-Expires")) <= Date.now()) return "";
   return stored.text();
 }

@@ -1,12 +1,12 @@
 import { useState } from "react";
 import { Button, Field } from "../components/ui";
 import { useAuth } from "../auth/AuthContext";
-import { isPhone } from "../api/client";
+import { ApiError, isPhone } from "../api/client";
 import { ThemeToggle } from "../lib/theme";
 
 export interface PasswordInvitation { id: string; secret: string; login: string }
 
-export function ChangePassword({ invitation, onClose }: { invitation?: PasswordInvitation; onClose?: () => void }) {
+export function ChangePassword({ invitation, onClose, onSaved }: { invitation?: PasswordInvitation; onClose?: () => void; onSaved?: (id: string) => void }) {
   const { changePassword, redeem, logout } = useAuth();
   const [currentPassword, setCurrent] = useState("");
   const [newPassword, setNew] = useState("");
@@ -21,12 +21,15 @@ export function ChangePassword({ invitation, onClose }: { invitation?: PasswordI
     if (newPassword !== repeat) return setError("Пароли не совпадают");
     setBusy(true);
     try {
-      if (invitation) {
-        await redeem(invitation.id, invitation.secret, newPassword);
-        onClose?.();
-      } else await changePassword(currentPassword, newPassword);
+      const account = invitation
+        ? await redeem(invitation.id, invitation.secret, newPassword)
+        : await changePassword(currentPassword, newPassword);
+      onSaved?.(account.id);
+      onClose?.();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Ошибка");
+      if (err instanceof ApiError && (err.status === 0 || err.status === 408)) {
+        setError("Связь прервалась. Если ты уже нажал «Сохранить», попробуй войти со своим новым паролем.");
+      } else setError(err instanceof Error ? err.message : "Не удалось сохранить пароль");
     } finally {
       setBusy(false);
     }
@@ -52,12 +55,12 @@ export function ChangePassword({ invitation, onClose }: { invitation?: PasswordI
           <Field label="Повторите новый пароль" required>
             <input className="input" type="password" autoComplete={isPhone() ? "new-password" : "off"} maxLength={256} value={repeat} onChange={(e) => setRepeat(e.target.value)} />
           </Field>
-          {error && <div className="text-[13px] text-red-400">{error}</div>}
+          {error && <div role="alert" className="text-[13px] text-red-400">{error}</div>}
           <Button type="submit" className="w-full" disabled={busy}>
             {busy ? "Сохранение…" : invitation ? "Сохранить и войти" : "Сохранить"}
           </Button>
           <button type="button" disabled={busy} onClick={() => { logout(); onClose?.(); }} className="w-full text-[13px] text-mute hover:text-white">
-            Выйти
+            {invitation ? "Вернуться ко входу" : "Выйти"}
           </button>
         </div>
       </form>

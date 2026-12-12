@@ -23,6 +23,14 @@ export interface TaskDetailModel {
   metadata?: Record<string, unknown> | null;
 }
 
+export function TaskInstruction({ task }: { task: Pick<TaskDetailModel, "kind" | "title" | "dealNumber"> }) {
+  if (task.kind !== "defect_sticker" || !task.dealNumber) return <>{task.title}</>;
+  const number = `№${task.dealNumber}`;
+  const index = task.title.indexOf(number);
+  if (index < 0) return <>{task.title}</>;
+  return <>{task.title.slice(0, index)}<strong className="font-bold text-emerald-300">{number}</strong>{task.title.slice(index + number.length)}</>;
+}
+
 export interface TaskPositionLine {
   name: string;
   quantity?: number;
@@ -378,6 +386,8 @@ export function TaskDetail({
           {creator && !people.length && <span>поставил {creator}</span>}
         </div>
       </div>
+
+      {task.kind === "defect_sticker" && <p className="text-white"><TaskInstruction task={task} /></p>}
 
       {task.kind === "manual_check" && meta?.source === "cdek_partial_return" && (
         <div className="space-y-2 text-sm text-white">

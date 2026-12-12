@@ -2,10 +2,11 @@ import { checkedSurchargeItems, checkSurchargeTotal } from "./suitPricing.js";
 import { checkCheckoutStore } from "./dayStore.js";
 import { desc, eq, sql } from "drizzle-orm";
 import { db, sql as pg } from "../db/index.js";
-import { deals as dealsTable, amoMeta } from "../db/schema.js";
+import { deals as dealsTable, amoMeta, users, tasks, auditLog } from "../db/schema.js";
 import * as amo from "../clients/amo.js";
 import {
   AMO_LEAD_FIELDS,
+  DEFECT_STICKER_REASONS,
   holdPaymentError,
   defaultHoldUntil,
   AMO_PIPELINE_COMPLAINTS,
@@ -397,6 +398,24 @@ export async function reserveServerDeal(
       idempotencyKey,
       syncStatus: "pending",
     });
+    const reason = DEFECT_STICKER_REASONS[deal.kind];
+    if (reason && options?.checkoutUserId) {
+      const [actor] = await tx.select({ id: users.id, name: users.name }).from(users)
+        .where(eq(users.id, options.checkoutUserId));
+      if (!actor) throw new Error("Сотрудник не найден");
+      const title = `Отвесить костюм. На стикере указать номер заявки №${number} и причину: ${reason}.`;
+      const [task] = await tx.insert(tasks).values({
+        kind: "defect_sticker", title, dealNumber: number, store: deal.store,
+        assigneeRole: "consultant", createdBy: "Касса (авто)",
+        idempotencyKey: `defect_sticker:${deal.id}`,
+        metadata: { assigneeUserId: actor.id, assigneeName: actor.name, dealKindLabel: reason },
+      }).returning({ id: tasks.id });
+      await tx.insert(auditLog).values({
+        actorName: "Касса (авто)", actorRole: "system", source: "auto",
+        action: `Создана задача «${title}»`, entityType: "task", entityId: task!.id,
+        metadata: { kind: "defect_sticker", dealNumber: number, trigger: actor.name },
+      });
+    }
     if (options?.saveJob) {
       const job = options.saveJob;
       await tx.execute(sql`insert into deal_save_jobs(deal_number,actor_id,actor_name,actor_role,photos,fulfill)

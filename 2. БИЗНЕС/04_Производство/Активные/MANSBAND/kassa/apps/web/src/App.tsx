@@ -1,4 +1,6 @@
 import { lazy, Suspense, useEffect, useState } from "react";
+import { TaskPushButton } from "./components/TaskPushButton";
+import { USE_MOCK } from "./api/client";
 import { StoreProvider } from "./store";
 import { useAuth } from "./auth/AuthContext";
 import { Layout, SHOW_SHIFT_CLOSE, type Route } from "./components/Layout";
@@ -257,6 +259,7 @@ export default function App() {
         onBoard={goBoard}
         onHome={() => goBoard("all", boardHome)}
       >
+        {!USE_MOCK && <TaskPushButton inTasks={route === "tasks"} />}
         <Screens
           route={route}
           analyticsPage={state.analyticsPage}

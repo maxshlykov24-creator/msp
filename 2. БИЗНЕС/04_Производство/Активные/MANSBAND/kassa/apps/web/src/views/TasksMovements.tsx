@@ -27,11 +27,11 @@ import {
   positionsFromTaskMeta,
   routeFromTaskMeta,
   TaskDetail,
+  TaskInstruction,
 } from "../components/TaskDetail";
 import { shortDate, timeOf } from "../lib/format";
 import type { Deal } from "../data/types";
 import { DealWorkspace } from "./DealWorkspace";
-import { TaskPushButton } from "../components/TaskPushButton";
 import { SaryScreen } from "./SaryScreen";
 import { Hint } from "../lib/hints";
 
@@ -200,7 +200,7 @@ function productCell(task: OperationTask): string {
     if (typeof comment === "string" && comment.trim()) return comment.trim();
     return task.title.trim() || "—";
   }
-  if (task.kind === "manual_check") return task.title.trim() || "—";
+  if (task.kind === "defect_sticker" || task.kind === "manual_check") return task.title.trim() || "—";
   const list = positionsFromTaskMeta(task.metadata);
   const names = list.map((p) => p.name?.trim()).filter(Boolean);
   if (names.length === 1) return names[0]!;
@@ -244,14 +244,14 @@ function TaskRow({
     >
       <td className="px-3 py-3 align-top whitespace-nowrap">
         <div className="text-white font-medium text-[13px]">{taskKindLabel(task.kind)}</div>
-        {task.kind === "promise_follow" && assignedPerson(task) && (
+        {["promise_follow", "defect_sticker"].includes(task.kind) && assignedPerson(task) && (
           <div className="text-[11px] text-mute mt-0.5">{assignedPerson(task)}</div>
         )}
         {showQueue && queueShort && <div className="text-[11px] text-mute mt-0.5">{queueShort}</div>}
       </td>
       <td className="px-3 py-3 align-top min-w-0">
         <div className="text-white text-[13px] leading-snug line-clamp-2" title={productCell(task)}>
-          {productCell(task)}
+          {task.kind === "defect_sticker" ? <TaskInstruction task={task} /> : productCell(task)}
         </div>
         {needsSetup && (
           <div className="text-[11px] text-amber-300/90 mt-0.5">Нужно указать маршрут и позиции</div>
@@ -612,7 +612,6 @@ export function TasksMovements() {
       <div className="flex flex-wrap items-start justify-between gap-3 mb-1">
         <div>
           <h1 className="text-2xl font-extrabold text-white">Задачи</h1>
-          {!USE_MOCK && <TaskPushButton/>}
         </div>
         <Button
           onClick={() => {

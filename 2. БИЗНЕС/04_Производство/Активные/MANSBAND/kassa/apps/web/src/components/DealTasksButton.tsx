@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDown, ChevronRight, ClipboardList } from "lucide-react";
 import { TASK_FLOW, TASK_QUEUES, taskDueLabel, isTaskOverdue, taskDeadline, type Task } from "@kassa/shared";
 import { api } from "../api/client";
+import { TaskInstruction } from "./TaskDetail";
 import { Button, Modal } from "./ui";
 import { CreateTaskForm, type CreatedTask } from "./CreateTaskForm";
 
@@ -32,7 +33,7 @@ function TaskLine({ task, today, onOpen }: { task: Task; today: string; onOpen: 
   const kind = KIND_LABEL.get(task.kind) ?? task.kind;
   return (
     <button type="button" onClick={onOpen} className="w-full text-left rounded-lg border border-ink-700 bg-ink-900/60 px-3 py-2 hover:border-gold/60 focus-visible:outline focus-visible:outline-gold">
-      <div className={`text-[14px] leading-snug ${overdue ? "text-red-300" : "text-white"}`}>{task.title}</div>
+      <div className={`text-[14px] leading-snug ${overdue ? "text-red-300" : "text-white"}`}><TaskInstruction task={task} /></div>
       <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[12px] text-mute">
         <span>{kind}</span>
         <span>{assigneeOf(task)}</span>

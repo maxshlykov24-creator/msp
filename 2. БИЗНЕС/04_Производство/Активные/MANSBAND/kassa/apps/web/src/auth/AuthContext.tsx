@@ -1,15 +1,15 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import type { AuthResponse, User, UserRole } from "@kassa/shared";
-import {disableTaskPush,pushOwner} from "../lib/taskPush";
+import {detachTaskPush,pushOwner} from "../lib/taskPush";
 import { api, ApiError, getToken, setToken, tokenExpiry, isPhone, USE_MOCK } from "../api/client";
 
 interface AuthState {
   user: User | null;
   loading: boolean;
   login: (login: string, password: string) => Promise<void>;
-  redeem: (id: string, secret: string, newPassword: string) => Promise<void>;
+  redeem: (id: string, secret: string, newPassword: string) => Promise<User>;
   logout: () => void;
-  changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
+  changePassword: (currentPassword: string, newPassword: string) => Promise<User>;
 }
 
 const Ctx = createContext<AuthState | null>(null);
@@ -133,9 +133,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   async function enter(res: AuthResponse) {
     const priorOwner = await pushOwner().catch(() => "");
-    if (priorOwner && priorOwner !== res.user.id) await disableTaskPush().catch(() => {});
+    if (priorOwner && priorOwner !== res.user.id) await detachTaskPush(priorOwner).catch(() => {});
     setToken(res.token);
     setUser(res.user);
+    return res.user;
   }
 
   const value: AuthState = {
@@ -146,16 +147,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       await enter(res);
     },
     redeem: async (id, secret, newPassword) => {
-      await enter(await api.post<AuthResponse>("/auth/set-password", { id, secret, newPassword }));
+      return enter(await api.post<AuthResponse>("/auth/set-password", { id, secret, newPassword }));
     },
     logout: async () => {
-      const cleanup = disableTaskPush().catch(() => {});
+      const cleanup = user && detachTaskPush(user.id).catch(() => {});
       setToken(null);
       setUser(null);
       await cleanup;
     },
     changePassword: async (currentPassword, newPassword) => {
-      await enter(await api.post<AuthResponse>("/auth/change-password", { currentPassword, newPassword }));
+      return enter(await api.post<AuthResponse>("/auth/change-password", { currentPassword, newPassword }));
     },
   };
 

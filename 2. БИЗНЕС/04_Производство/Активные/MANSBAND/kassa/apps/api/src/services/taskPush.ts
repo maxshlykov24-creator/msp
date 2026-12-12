@@ -60,7 +60,8 @@ export async function deliverTaskPush() {
     for(const device of devices) for(const task of pending) {
       const person=String(task.metadata?.assigneeName ?? "").trim().toLowerCase();
       const role=({seller:"consultant",callmanager:"crm",supply:"logist"} as Record<string,string>)[device.role] ?? device.role;
-      if(person ? person!==String(device.name).trim().toLowerCase() : role!==task.assignee_role || (role==="consultant" && task.store && (device.store || device.subscription.store)!==task.store)) continue;
+      const recipientId = task.kind === "defect_sticker" ? task.metadata?.assigneeUserId : undefined;
+      if (recipientId ? recipientId !== device.user_id : person ? person!==String(device.name).trim().toLowerCase() : role!==task.assignee_role || (role==="consultant" && task.store && (device.store || device.subscription.store)!==task.store)) continue;
       const event=pushEvent(task,device.registered_at,new Date()); if(!event) continue;
       const [claim]=await sql`insert into task_push_deliveries(endpoint,event_key,retry_at,attempts)
         values(${device.endpoint},${event.key},now()+interval '10 minutes',1)

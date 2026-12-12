@@ -18,11 +18,16 @@ async function testDealHidden(dealNumber: number | null | undefined, role: strin
   return !!deal && isTestDeal(deal);
 }
 
+function canAccessTask(task: { kind: string; metadata?: Record<string, unknown> }, user: { role: string; sub: string }) {
+  return task.kind !== "defect_sticker" || ["admin", "rop"].includes(user.role)
+    || task.metadata?.assigneeUserId === user.sub;
+}
+
 export default async function tasksRoutes(app: FastifyInstance) {
   app.get("/tasks", { preHandler: [app.authenticate] }, async (req, reply) => {
     const parsed = querySchema.safeParse(req.query);
     if (!parsed.success) return reply.code(400).send({ message: "Некорректный фильтр задач" });
-    const tasks = await taskService.listTasks(parsed.data);
+    const tasks = (await taskService.listTasks(parsed.data)).filter(task => canAccessTask(task, req.user));
     if (req.user.role === "admin") return tasks;
     const hidden = await deals.testDealKeys();
     return tasks.filter((task) => task.dealNumber == null || !hidden.numbers.has(task.dealNumber));
@@ -102,7 +107,7 @@ export default async function tasksRoutes(app: FastifyInstance) {
   app.patch("/tasks/:id/reopen", { preHandler: [app.authenticate] }, async (req, reply) => {
     const { id } = req.params as { id: string };
     const current = await taskService.getTask(id);
-    if (current && (await testDealHidden(current.dealNumber, req.user.role))) {
+    if (current && (!canAccessTask(current, req.user) || await testDealHidden(current.dealNumber, req.user.role))) {
       return reply.code(404).send({ message: "Задача не найдена" });
     }
     try {
@@ -124,7 +129,7 @@ export default async function tasksRoutes(app: FastifyInstance) {
 
   app.get("/tasks/:id",{preHandler:[app.authenticate]},async(req,reply)=>{
     const task=await taskService.getTask((req.params as {id:string}).id);
-    if(!task || await testDealHidden(task.dealNumber,req.user.role)) return reply.code(404).send({message:"Задача не найдена"});
+    if(!task || !canAccessTask(task, req.user) || await testDealHidden(task.dealNumber,req.user.role)) return reply.code(404).send({message:"Задача не найдена"});
     return task;
   });
 
@@ -148,7 +153,7 @@ export default async function tasksRoutes(app: FastifyInstance) {
   app.patch("/tasks/:id/complete", { preHandler: [app.authenticate] }, async (req, reply) => {
     const { id } = req.params as { id: string };
     const current = await taskService.getTask(id);
-    if (current && (await testDealHidden(current.dealNumber, req.user.role))) {
+    if (current && (!canAccessTask(current, req.user) || await testDealHidden(current.dealNumber, req.user.role))) {
       return reply.code(404).send({ message: "Задача не найдена" });
     }
     try {
