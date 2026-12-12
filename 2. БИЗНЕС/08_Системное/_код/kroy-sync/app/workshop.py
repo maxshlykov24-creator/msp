@@ -49,8 +49,7 @@ def record(s,doc,p):
     rows=[e.data for e in s.scalars(select(Entity).where(Entity.kind=='finance'))]
     if kind=='act_review':
         source=s.get(Entity,'workshop-feed:'+month+':ozon-fbo')
-        from .workshop_feeds import stored_snapshot
-        snap=stored_snapshot(s,source.data) if source else {}
+        snap=(source.data.get('snapshot') or {}) if source else {}
         act=next((a for a in snap.get('disputes',[]) if a['id']==p.get('act_id')),None)
         require(act and act.get('complete') and act.get('state')=='ACCEPTED', 'Нужен полный состав согласованного акта')
         stamp=act_signature(snap,act)
@@ -111,7 +110,7 @@ def record(s,doc,p):
     return {'id':doc}
 
 def worksheet(s,month):
-    from .workshop_feeds import SOURCES,stored_snapshot
+    from .workshop_feeds import SOURCES
     start,end=month_bounds(month)
     closed=s.get(Entity,'workshop:'+month)
     if closed:return {**closed.data,'closed':True}
@@ -127,7 +126,7 @@ def worksheet(s,month):
         entry=s.get(Entity,'workshop-feed:'+month+':'+channel)
         feed=entry.data if entry else {}
         in_progress='snapshot' not in feed and bool(feed.get('progress'))
-        snapshot=(feed['progress'] if in_progress else stored_snapshot(s,feed))
+        snapshot=(feed['progress'] if in_progress else (feed.get('snapshot') or {}))
         lines=snapshot.get('rows',[])
         check=checks.get(channel,{})
         manual=check.get('basis')=='manual'

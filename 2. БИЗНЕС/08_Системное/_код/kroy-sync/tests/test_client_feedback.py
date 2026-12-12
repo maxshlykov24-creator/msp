@@ -341,3 +341,20 @@ def test_old_excel_cannot_overwrite_post_count_movements(setup):
     with pytest.raises(DomainError,match='были движения'):
         cmd('stock.batch',dict(location='own',source='excel',as_of=(now()-timedelta(days=2)).isoformat(),rows=[row]))
     assert balance(engine)['free']==10
+
+
+
+def test_workshop_http_never_requires_workers_private_cache(setup,monkeypatch):
+    from app import workshop_feeds
+    from app.db import transaction
+    engine,_,cmd=setup
+    cmd('workshop.refresh',{'month':'2026-09'})
+    with transaction(engine) as s:
+        e=s.get(Entity,'workshop-feed:2026-09:ozon-fbo')
+        e.data={**e.data,'state':'partial','snapshot':dict(rows=[],issues={'Дополнительных или несогласованных актов Ozon для сверки':2})}
+    def forbidden(*args):
+        raise PermissionError('worker-only')
+    monkeypatch.setattr(workshop_feeds,'stored_snapshot',forbidden)
+    with Session(engine) as s:
+        w=worksheet(s,'2026-09')
+        assert w['balance'] is None and next(x for x in w['sources'] if x['source']=='ozon-fbo')['state']=='partial'
