@@ -24,9 +24,16 @@ export async function initializeCertificateRegistry() {
     VALUES (${number},'reserved','owner photo 2026-10-30; amount and dates require review') ON CONFLICT(number) DO NOTHING`);
 }
 export async function reservedNumbers(includeReviewed = false) {
-  return Array.from(await db.execute(sql`SELECT number, note, state,
+  return Array.from(await db.execute(sql`SELECT n.number, n.note, n.state, evidence.after->'nominal' AS nominal,
+    evidence.metadata->>'document' AS "nominalDocument",
     CASE WHEN source_key ~ '^amo:32417154:[0-9]+$' THEN split_part(source_key, ':', 3) END AS "amoLeadId"
-    FROM certificate_numbers WHERE state IN ('reserved','reserved_new')
+    FROM certificate_numbers n
+    LEFT JOIN LATERAL (
+      SELECT a.after, a.metadata FROM audit_log a
+      WHERE a.entity_type='certificate' AND a.entity_id=n.number AND a.action='certificate.nominal.recorded'
+      ORDER BY a.created_at DESC, a.id DESC LIMIT 1
+    ) evidence ON true
+    WHERE state IN ('reserved','reserved_new')
       OR (${includeReviewed} AND state IN ('review_used','review_refunded','review_archived')) ORDER BY number`));
 }
 

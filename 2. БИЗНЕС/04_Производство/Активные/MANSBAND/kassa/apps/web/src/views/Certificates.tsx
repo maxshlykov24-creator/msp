@@ -32,7 +32,7 @@ interface CertificateUsage {
 }
 
 interface ReviewRow {
-  number: string; note: string; state: string; amoLeadId?: string | null;
+  number: string; note: string; state: string; nominal?: number | null; nominalDocument?: string | null; amoLeadId?: string | null;
 }
 const reviewActions = {
   comment: "Добавить сведения", confirm: "Подтвердить остаток", used: "Подтвердить полное погашение",
@@ -46,7 +46,7 @@ function ReviewDialog({row, admin, close, saved}: {
 }) {
   const [action,setAction] = useState<Decision>(archivedReview(row) ? "reopen" : "comment");
   const [evidence,setEvidence] = useState("");
-  const [nominal,setNominal] = useState("");
+  const [nominal,setNominal] = useState(row.nominal == null ? "" : String(row.nominal));
   const [balance,setBalance] = useState("");
   const [type,setType] = useState("");
   const [issuedAt,setIssuedAt] = useState("");
@@ -74,6 +74,9 @@ function ReviewDialog({row, admin, close, saved}: {
   }
   return <Modal open title={"Сверка сертификата №" + row.number} onClose={() => {if (!busy) close();}}>
     <form className="space-y-4" onSubmit={submit}>
+      <div>Номинал по документу · {row.nominal == null ? "не указан" : moneyWithKopecks(row.nominal)}
+        {row.nominalDocument && <div className="text-sm text-mute">{row.nominalDocument}</div>}
+      </div>
       <div className="rounded-lg border border-ink-700 p-3 whitespace-pre-line">{row.note.split("Сверка по источникам: ").at(-1) || "Сведений пока нет"}</div>
       {/архив MANSBAND/i.test(row.note) && <a className="block underline" target="_blank" rel="noreferrer" href="https://docs.google.com/spreadsheets/d/1ix1fGpVxhn1TEaemM5xJIh9JEI7Wn0xynVPDeCMHzwg/edit">Открыть архив MANSBAND · лист «Сертификаты»</a>}
       {row.state === "reserved_new" && <p>Номер закреплён за незавершённым выпуском. Проверь номинал и оплату в исходной заявке.
@@ -121,6 +124,8 @@ export function Certificates() {
   const [amount, setAmount] = useState("");
   const amountRub = Number(amount.replace(",", "."));
   const [q, setQ] = useState("");
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const [archiveQuery, setArchiveQuery] = useState("");
   const [validFrom, setValidFrom] = useState("");
   const [validTo, setValidTo] = useState("");
   const [status, setStatus] = useState("all");
@@ -215,11 +220,34 @@ export function Certificates() {
   const numberQuery = canonicalCertificateNumber(q).toLowerCase();
   const matchesNumber = reserved.filter(row => row.number.toLowerCase().includes(numberQuery));
   const matchingReserved = matchesNumber.filter(row => !archivedReview(row));
-  const reviewed = matchesNumber.filter(archivedReview);
+  const archiveNumber = canonicalCertificateNumber(archiveQuery).toLowerCase();
+  const reviewed = reserved.filter(row => archivedReview(row) && row.number.toLowerCase().includes(archiveNumber));
   const foundReserved = !!numberQuery && matchingReserved.length > 0;
   const active = list.filter((c) => c.status === "active");
   const issuedSum = list.reduce((s, c) => s + c.nominal, 0);
   const liability = list.reduce((s, c) => s + c.balance, 0);
+
+  const reviewDialog = review && <ReviewDialog key={review.number} row={review} admin={user?.role === "admin"} close={()=>setReview(null)} saved={async()=>{
+        setSavedMessage("Результат сверки №" + review.number + " сохранён"); await refresh();
+      }}/>;
+  if (archiveOpen) return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-2xl font-extrabold text-white">Архив сертификатов</h1>
+        <Button variant="subtle" onClick={() => setArchiveOpen(false)}>В реестр</Button>
+      </div>
+      <input className="input max-w-md" aria-label="Поиск в архиве по номеру" placeholder="Поиск по номеру" value={archiveQuery} onChange={e => setArchiveQuery(e.target.value)} />
+      {reservedError && <p role="alert">{reservedError} <button className="underline" onClick={() => void refresh()}>Повторить</button></p>}
+      {savedMessage && <p role="status">{savedMessage}</p>}
+      <ul className="flex flex-wrap gap-2">{reviewed.map(row => (
+        <li key={row.number}><button type="button" className="rounded-lg border border-ink-600 px-3 py-2 underline" onClick={() => setReview(row)}>
+          {row.number} · {row.state === "review_used" ? "Погашен" : row.state === "review_refunded" ? "Возврат" : "В архиве"}
+        </button></li>
+      ))}</ul>
+      {!reviewed.length && !reservedError && <p className="text-mute">{refreshing ? "Загрузка…" : archiveQuery ? "Номер в архиве не найден" : "Архив пуст"}</p>}
+      {reviewDialog}
+    </div>
+  );
 
   return (
     <div>
@@ -228,6 +256,7 @@ export function Certificates() {
           <h1 className="text-2xl font-extrabold text-white mb-1">Реестр сертификатов</h1>
         </div>
         <div className="flex gap-2">
+          <Button variant="subtle" onClick={() => {setArchiveQuery(""); setSavedMessage(""); setArchiveOpen(true);}}>Архив</Button>
           <Button variant="subtle" className="py-2 px-3" onClick={() => void refresh()} disabled={refreshing}>
             <RefreshCw size={14} className={refreshing ? "animate-spin" : ""} />
             Обновить
@@ -235,13 +264,7 @@ export function Certificates() {
         </div>
       </div>
       {savedMessage && <p role="status" className="my-2 text-emerald-300">{savedMessage}</p>}
-      {review && <ReviewDialog key={review.number} row={review} admin={user?.role === "admin"} close={()=>setReview(null)} saved={async()=>{
-        setSavedMessage("Результат сверки №" + review.number + " сохранён"); await refresh();
-      }}/>}
-      {reviewed.length > 0 && <details className="card my-3 p-4" open={Boolean(numberQuery)}>
-        <summary className="cursor-pointer font-semibold">Сверка завершена · {reviewed.length}</summary>
-        <ul className="mt-2 flex flex-wrap gap-2">{reviewed.map(row=><li key={row.number}><button type="button" className="rounded-lg border border-ink-600 px-3 py-2 underline" onClick={()=>setReview(row)}>{row.number} · {row.state === "review_used" ? "Погашен" : row.state === "review_refunded" ? "Возврат" : "В архиве"}</button></li>)}</ul>
-      </details>}
+      {reviewDialog}
       {reservedError && <p role="alert" className="my-2 text-amber-300">{reservedError}</p>}
       {matchingReserved.length > 0 && (
         <details key={foundReserved ? "search" : "all"} open={foundReserved} className="card my-4 p-4">
@@ -388,7 +411,7 @@ export function Certificates() {
                   </td>
                 </tr>
               ))}
-              {filtered.length === 0 && !foundReserved && !reviewed.length && (
+              {filtered.length === 0 && !foundReserved && (
                 <tr>
                   <td colSpan={8} className="px-4 py-10 text-center text-mute">
                     <Filter size={20} className="mx-auto mb-2 opacity-50" />
