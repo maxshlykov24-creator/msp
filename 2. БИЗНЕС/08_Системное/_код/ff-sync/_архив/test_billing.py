@@ -267,10 +267,21 @@ with patch.object(billing,"req",lost_reply):
         pass
 assert db.get_lot(lot_id)["billed_until"] == "2026-09-05"
 try:
-    billing.create([other_lot],date_to="2026-09-06")
-    raise AssertionError("незавершённый счёт проигнорирован")
-except ValueError:
-    pass
+    billing.create([lot_id],date_to="2026-09-07")
+    raise AssertionError("незавершённый счёт своего клиента проигнорирован")
+except ValueError as exc:
+    assert "предыдущий счёт" in str(exc)
+
+def other_invoice(method, url, **kw):
+    if method == "POST" and url.endswith("invoiceout"):
+        return Fake(200, {"id":"INV-OTHER","name":"СЧ другого клиента"})
+    return real_req(method, url, **kw)
+
+with patch.object(billing,"req",other_invoice):
+    separate = billing.create([other_lot],date_to="2026-09-06")
+assert separate["ms_id"] == "INV-OTHER"
+with db.connect() as conn:
+    assert set(db.pending_invoices(conn)) == {client_id}
 def recovered(method,url,**kw):
     if method == "POST" and url.endswith("invoiceout"):
         attempts.append(kw["json"])
@@ -280,8 +291,9 @@ with patch.object(billing,"req",recovered):
     result = billing.create([lot_id],date_to="2026-09-06")
 assert attempts[0] == attempts[1] and attempts[0]["syncId"]
 assert db.get_lot(lot_id)["billed_until"] == "2026-09-06"
-assert len(db.list_invoices()) == 2
-assert not json.loads(db.get_setting("billing:pending"))
+assert len(db.list_invoices()) == 3
+with db.connect() as conn:
+    assert not db.pending_invoices(conn)
 
 # Atomic rollback after header INSERT; no partial invoice and no period loss.
 conn = db.connect()
@@ -293,7 +305,7 @@ try:
     raise AssertionError("ожидался отказ записи")
 except Exception as exc:
     assert "test rollback" in str(exc), exc
-assert len(db.list_invoices()) == 2
+assert len(db.list_invoices()) == 3
 assert db.get_lot(lot_id)["billed_until"] == "2026-09-06"
 
 # An old intake-only invoice retains the service and reconciles exactly.
@@ -755,11 +767,8 @@ def edit_put(method,url,**kw):
     remote['updated']+='x'
     if lose_response:raise OSError('потерян ответ')
     return Fake(200,deepcopy(remote))
-def edit_snapshot():
-    return {'products':{pid:{'liters':next(a['value'] for a in remote['attributes'] if a['name']=='Литраж, л'),
-                             'pick_rate':next(a['value'] for a in remote['attributes'] if a['name']=='Стоимость сборки, ₽')}}}
 db.set_setting('billing:pending','null')
-with patch.object(accept,'ms_get',edit_get),patch.object(net,'req',edit_put),patch.object(accept,'fetch_snapshot',edit_snapshot),patch.object(accept,'build_plan',return_value={}),patch.object(accept,'apply_plan',return_value={'last_sync':'now'}) as applied:
+with patch.object(accept,'ms_get',edit_get),patch.object(net,'req',edit_put):
     card=account.lot_product(edit_lot)
     assert card['liters']==2 and card['pick_rate']==3
     for fields in ({'liters':'0'}, {'liters':'-1'}, {'liters':'NaN'}, {'liters':'inf'}, {'pick_rate':'-1'}, {'pick_rate':'nan'}, {'pick_rate':True}, {}):
@@ -779,20 +788,30 @@ with patch.object(accept,'ms_get',edit_get),patch.object(net,'req',edit_put),pat
     lose_response=True
     result=account.save_lot_product(edit_lot,{'pick_rate':'0','revision':result['product']['revision']},'tester')
     assert result['synced'] and result['product']['pick_rate']==0
-    assert applied.call_count==2
-    with patch.object(accept,'fetch_snapshot',side_effect=ValueError('неполный источник')):
-        result=account.save_lot_product(edit_lot,{'pick_rate':'4,50','revision':result['product']['revision']},'tester')
-        assert result['saved'] and not result['synced'] and 'неполный источник' in db.get_setting('ledger:last_error')
-        assert applied.call_count==2
+    lot = db.get_lot(edit_lot)
+    assert lot['liters']==7.68 and lot['pick_rate']==0 and len(edit_writes)==2
+    marker = 'ledger:card:%s:%s' % (lot['client_id'], pid)
+    revised = {'pick_rate':'4,50','revision':result['product']['revision']}
+    with patch.object(net,'req',side_effect=OSError('ответ потерян до применения записи')):
+        try:
+            account.save_lot_product(edit_lot,revised,'tester')
+            raise AssertionError('чтение прежней карточки принято за подтверждение')
+        except ValueError as exc:
+            assert 'не подтверждено' in str(exc)
+    assert db.get_setting(marker) and db.get_lot(edit_lot)['pick_rate']==0
+    result=account.save_lot_product(edit_lot,revised,'tester')
+    assert result['synced'] and db.get_lot(edit_lot)['pick_rate']==4.5 and not db.get_setting(marker)
     try:account._product_for_lot(-1);raise AssertionError('допущена неизвестная партия')
     except ValueError:pass
 print('Учёт: запись допполей, габариты, нулевая сборка, защита от конфликта/счёта, потеря ответа и неполная сверка — OK')
 
 # Финансовые endpoints требуют явную дату; пустой фильтр не становится сегодняшним днём.
 import web
+from inspect import signature
 from fastapi import HTTPException
 with patch.object(web, 'who', return_value='tester'), patch.object(web, 'init_db'):
     for endpoint, function in ((web.invoice_preview, 'preview'), (web.invoice_create, 'create')):
+        arguments = signature(getattr(billing, function))
         with patch.object(billing, function, return_value={'period_to':'2026-10-11'}) as action:
             for value in ('', None, 'не дата', '2099-01-01'):
                 try:
@@ -803,7 +822,8 @@ with patch.object(web, 'who', return_value='tester'), patch.object(web, 'init_db
             action.assert_not_called()
             result = endpoint({'lot_ids':[lot_id], 'date_to':'2026-10-11'}, '')
             assert result['period_to'] == '2026-10-11'
-            assert action.call_args.args[-1] == '2026-10-11'
+            received = arguments.bind(*action.call_args.args, **action.call_args.kwargs)
+            assert received.arguments["date_to"] == "2026-10-11"
 print('Счёт: обязательная дата, неверная дата, будущий период и точная передача выбранного окончания — OK')
 
 # Бесплатное хранение и фиксированная сборка применяются только к нужному UUID.

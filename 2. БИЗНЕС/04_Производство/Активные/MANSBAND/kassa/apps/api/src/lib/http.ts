@@ -94,6 +94,7 @@ export class HttpClient {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), this.timeoutMs);
       let res: Response;
+      let text: string;
       try {
         res = await fetch(url, {
           method,
@@ -101,6 +102,7 @@ export class HttpClient {
           body: body !== undefined ? JSON.stringify(body) : undefined,
           signal: controller.signal,
         });
+        text = await res.text();
       } catch (err) {
         // Ретраим таймаут/сетевую ошибку только для GET — это безопасно повторить.
         // Для POST/PUT/PATCH не знаем, дошёл ли запрос до сервера (мог создать
@@ -128,7 +130,7 @@ export class HttpClient {
         }
       }
 
-      const text = await res.text();
+
       // amoCRM отдаёт 204 с пустым телом, когда по фильтру ничего не найдено
       // (например, поиск контакта по телефону). Раньше здесь возвращался null и
       // вызывающий код падал на res._embedded — синк заявки в amo умирал целиком.
@@ -143,6 +145,9 @@ export class HttpClient {
           );
         }
         throw new HttpError(res.status, `${method} ${url} → ${res.status}${publicHttpErrorHint(data)}`, data);
+      }
+      if ((!text && ![204, 205].includes(res.status)) || (text && typeof data === "string" && data === text)) {
+        throw new HttpError(502, "Внешний сервис вернул неполный ответ", null);
       }
       return data as T;
     }

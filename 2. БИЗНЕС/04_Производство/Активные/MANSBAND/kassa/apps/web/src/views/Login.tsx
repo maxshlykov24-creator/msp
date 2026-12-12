@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Button, Field } from "../components/ui";
 import { useAuth } from "../auth/AuthContext";
 import { ApiError, isPhone, warmupApi } from "../api/client";
@@ -12,13 +12,13 @@ export function Login() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  useEffect(() => { void warmupApi(); }, []);
+
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setBusy(true);
     try {
-      // Safari/LTE: сначала «размять» TCP к /api, потом POST login
-      await warmupApi();
       await login(loginValue.trim(), password);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {

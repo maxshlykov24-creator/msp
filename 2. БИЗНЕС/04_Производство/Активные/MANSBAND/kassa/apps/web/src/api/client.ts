@@ -104,6 +104,7 @@ async function requestOnce<T>(
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
 
   let res: Response;
+  let text: string;
   try {
     res = await fetch(`${API_BASE}${path}`, {
       method,
@@ -113,8 +114,8 @@ async function requestOnce<T>(
       cache: "no-store",
       credentials: "same-origin",
     });
+    text = await res.text();
   } catch (err) {
-    clearTimeout(timer);
     const name = err instanceof Error ? err.name : "";
     if (name === "AbortError") {
       throw new ApiError(408, "Сервер не ответил вовремя. Проверьте сеть и попробуйте снова.");
@@ -124,13 +125,13 @@ async function requestOnce<T>(
     clearTimeout(timer);
   }
 
-  const text = await res.text();
   let data: unknown = null;
   try {
     data = text ? JSON.parse(text) : null;
   } catch {
-    data = null;
+    if (res.ok) throw new ApiError(502, "Получен неполный ответ от кассы");
   }
+  if (!text && res.ok && ![204, 205].includes(res.status)) throw new ApiError(502, "Касса вернула пустой ответ");
 
   if (res.status === 401) {
     const sessionEnded = path.split("?")[0] === "/auth/me" ||
@@ -212,24 +213,34 @@ export async function apiBlob(method: string, path: string, body?: unknown): Pro
   if (body !== undefined) headers["Content-Type"] = "application/json";
   const token = getToken();
   if (token) headers["Authorization"] = `Bearer ${token}`;
-  const res = await fetch(`${API_BASE}${path}`, {
-    method,
-    headers,
-    body: body !== undefined ? JSON.stringify(body) : undefined,
-    cache: "no-store",
-    credentials: "same-origin",
-  });
-  if (!res.ok) {
-    let msg = `Ошибка ${res.status}`;
-    try {
-      const data = JSON.parse(await res.text()) as { message?: string };
-      if (data?.message) msg = data.message;
-    } catch {
-      // не JSON — оставляем статус
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const res = await fetch(`${API_BASE}${path}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: ctrl.signal,
+      cache: "no-store",
+      credentials: "same-origin",
+    });
+    if (!res.ok) {
+      let msg = `Ошибка ${res.status}`;
+      try {
+        const data = JSON.parse(await res.text()) as { message?: string };
+        if (data?.message) msg = data.message;
+      } catch {
+        // не JSON — оставляем статус
+      }
+      throw new ApiError(res.status, msg);
     }
-    throw new ApiError(res.status, msg);
+    return await res.blob();
+  } catch (error) {
+    if (ctrl.signal.aborted) throw new ApiError(408, "Файл не был получен вовремя");
+    throw error;
+  } finally {
+    clearTimeout(timer);
   }
-  return res.blob();
 }
 
 export const api = {
