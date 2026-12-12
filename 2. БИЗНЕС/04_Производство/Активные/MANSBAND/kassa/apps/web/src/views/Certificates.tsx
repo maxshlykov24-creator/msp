@@ -31,6 +31,74 @@ interface CertificateUsage {
   amount: number;
 }
 
+interface ReviewRow {
+  number: string; note: string; state: string; amoLeadId?: string | null;
+}
+const reviewActions = {
+  comment: "Добавить сведения", confirm: "Подтвердить остаток", used: "Подтвердить полное погашение",
+  refunded: "Подтвердить полный возврат", reopen: "Вернуть на сверку",
+};
+type Decision = keyof typeof reviewActions;
+const archivedReview = (row: ReviewRow) => row.state === "review_used" || row.state === "review_refunded";
+
+function ReviewDialog({row, admin, close, saved}: {
+  row: ReviewRow; admin: boolean; close: () => void; saved: () => Promise<void>;
+}) {
+  const [action,setAction] = useState<Decision>(archivedReview(row) ? "reopen" : "comment");
+  const [evidence,setEvidence] = useState("");
+  const [nominal,setNominal] = useState("");
+  const [balance,setBalance] = useState("");
+  const [type,setType] = useState("");
+  const [issuedAt,setIssuedAt] = useState("");
+  const [validFrom,setValidFrom] = useState("");
+  const [validUntil,setValidUntil] = useState("");
+  const [busy,setBusy] = useState(false);
+  const [error,setError] = useState("");
+  const canSave = admin || !archivedReview(row);
+  const options: Decision[] = archivedReview(row) ? ["reopen"] : admin && row.state === "reserved"
+    ? ["comment","confirm","used","refunded"] : ["comment"];
+  const confirmation = action === "confirm";
+  async function submit(event: React.FormEvent) {
+    event.preventDefault();
+    if (busy || !canSave) return;
+    setBusy(true); setError("");
+    try {
+      await api.post("/certificates/" + encodeURIComponent(row.number) + "/review", {
+        decision:action, evidence:evidence.trim(), expectedNote:row.note, expectedState:row.state,
+        ...(confirmation ? {certificate:{type,nominal:Number(nominal.replace(",",".")),balance:Number(balance.replace(",",".")),issuedAt,validFrom,validUntil}} : {}),
+      });
+      await saved();
+      close();
+    } catch (e) {setError(e instanceof Error ? e.message : "Не удалось сохранить результат");}
+    finally {setBusy(false);}
+  }
+  return <Modal open title={"Сверка сертификата №" + row.number} onClose={() => {if (!busy) close();}}>
+    <form className="space-y-4" onSubmit={submit}>
+      <div className="rounded-lg border border-ink-700 p-3 whitespace-pre-line">{row.note.split("Сверка по источникам: ").at(-1) || "Сведений пока нет"}</div>
+      {row.state === "reserved_new" && <p>Номер закреплён за незавершённым выпуском. Проверь номинал и оплату в исходной заявке.
+        {row.amoLeadId && <a className="ml-2 underline" target="_blank" rel="noreferrer" href={"https://mansband.amocrm.ru/leads/detail/" + row.amoLeadId}>Открыть сделку</a>}</p>}
+      {canSave && <>
+        <Field label="Результат сверки"><select aria-label="Результат сверки" className="input" value={action} onChange={e=>setAction(e.target.value as Decision)}>
+          {options.map(key=><option key={key} value={key}>{reviewActions[key]}</option>)}</select></Field>
+        {confirmation && <div className="grid grid-cols-2 gap-3">
+          <Field label="Номинал, ₽"><input aria-label="Номинал" className="input" type="number" step="0.01" min="0.01" required value={nominal} onChange={e=>setNominal(e.target.value)}/></Field>
+          <Field label="Подтверждённый остаток, ₽"><input aria-label="Подтверждённый остаток" className="input" type="number" step="0.01" min="0.01" max={nominal || undefined} required value={balance} onChange={e=>setBalance(e.target.value)}/></Field>
+          <Field label="Тип"><select aria-label="Тип сертификата" className="input" required value={type} onChange={e=>setType(e.target.value)}><option value="">Выбери тип</option><option value="plastic">Пластиковый</option><option value="digital">Электронный</option></select></Field>
+          <Field label="Дата выдачи"><DatePicker className="input" aria-label="Дата выдачи" value={issuedAt} onChange={setIssuedAt}/></Field>
+          <Field label="Действует с"><DatePicker className="input" aria-label="Действует с" value={validFrom} onChange={setValidFrom}/></Field>
+          <Field label="Действует до"><DatePicker className="input" aria-label="Действует до" value={validUntil} onChange={setValidUntil} min={validFrom}/></Field>
+        </div>}
+        <Field label={action === "comment" ? "Что удалось выяснить" : "Документ, подтверждающий решение"}>
+          <textarea className="input" aria-label="Основание сверки" required minLength={3} maxLength={800} value={evidence} onChange={e=>setEvidence(e.target.value)} placeholder="Например, номер и дата документа"/>
+        </Field>
+        {!admin && <p className="text-sm text-mute">Сведения сохранятся для администратора, который подтверждает остаток или закрывает сверку.</p>}
+        {error && <p role="alert" className="text-red-300">{error}</p>}
+        <button className="btn btn-primary" type="submit" disabled={busy || evidence.trim().length < 3 || (confirmation && !(issuedAt && validFrom && validUntil && type && nominal && balance))}>{busy ? "Сохранение…" : "Сохранить результат"}</button>
+      </>}
+    </form>
+  </Modal>;
+}
+
 function wasSpent(c: Certificate): boolean {
   return c.status === "used" || c.balance < c.nominal;
 }
@@ -57,7 +125,9 @@ export function Certificates() {
   const [status, setStatus] = useState("all");
   const [type, setType] = useState("all");
   const [refreshing, setRefreshing] = useState(false);
-  const [reserved, setReserved] = useState<Array<{number:string;note:string}>>([]);
+  const [reserved, setReserved] = useState<ReviewRow[]>([]);
+  const [review,setReview] = useState<ReviewRow | null>(null);
+  const [savedMessage,setSavedMessage] = useState("");
   const [reservedError, setReservedError] = useState("");
   const [list, setList] = useState<Certificate[]>(certificates);
   const [importOpen, setImportOpen] = useState(false);
@@ -93,7 +163,7 @@ export function Certificates() {
     try {
       const rows = await api.get<Certificate[]>("/certificates");
       setList(rows);
-      setReserved(await api.get("/certificates/reserved"));
+      setReserved(await api.get("/certificates/reserved?includeReviewed=1"));
       setReservedError("");
     } catch {
       setReservedError("Не удалось обновить реестр. Повторите проверку.");
@@ -142,7 +212,9 @@ export function Certificates() {
   }, [list, q, validFrom, validTo, status, type]);
 
   const numberQuery = canonicalCertificateNumber(q).toLowerCase();
-  const matchingReserved = reserved.filter(row => row.number.toLowerCase().includes(numberQuery));
+  const matchesNumber = reserved.filter(row => row.number.toLowerCase().includes(numberQuery));
+  const matchingReserved = matchesNumber.filter(row => !archivedReview(row));
+  const reviewed = matchesNumber.filter(archivedReview);
   const foundReserved = !!numberQuery && matchingReserved.length > 0;
   const active = list.filter((c) => c.status === "active");
   const issuedSum = list.reduce((s, c) => s + c.nominal, 0);
@@ -161,18 +233,23 @@ export function Certificates() {
           </Button>
         </div>
       </div>
+      {savedMessage && <p role="status" className="my-2 text-emerald-300">{savedMessage}</p>}
+      {review && <ReviewDialog key={review.number} row={review} admin={user?.role === "admin"} close={()=>setReview(null)} saved={async()=>{
+        setSavedMessage("Результат сверки №" + review.number + " сохранён"); await refresh();
+      }}/>}
+      {reviewed.length > 0 && <details className="card my-3 p-4" open={Boolean(numberQuery)}>
+        <summary className="cursor-pointer font-semibold">Сверка завершена · {reviewed.length}</summary>
+        <ul className="mt-2 flex flex-wrap gap-2">{reviewed.map(row=><li key={row.number}><button type="button" className="rounded-lg border border-ink-600 px-3 py-2 underline" onClick={()=>setReview(row)}>{row.number} · {row.state === "review_used" ? "Погашен" : "Возврат"}</button></li>)}</ul>
+      </details>}
       {reservedError && <p role="alert" className="my-2 text-amber-300">{reservedError}</p>}
       {matchingReserved.length > 0 && (
         <details key={foundReserved ? "search" : "all"} open={foundReserved} className="card my-4 p-4">
           <summary className="cursor-pointer font-semibold">Требуют сверки · {matchingReserved.length}</summary>
-          <p className="my-3 text-sm text-mute">По этим номерам оплата станет доступна после подтверждения остатка и срока действия.</p>
+          <p className="my-3 text-sm text-mute">Выбери номер, чтобы посмотреть документы и сохранить результат проверки.</p>
           <ul className="flex flex-wrap gap-2">
             {matchingReserved.map(row => (
-              <li key={row.number} className="rounded-lg border border-ink-600 px-3 py-2">
-                <span className="font-mono">{row.number}</span>
-                {foundReserved && row.note.includes("Сверка по источникам: ") &&
-                  <p className="mt-1 text-sm text-mute">{row.note.split("Сверка по источникам: ").at(-1)}</p>}
-              </li>
+              <li key={row.number}><button type="button" onClick={()=>setReview(row)}
+                className="rounded-lg border border-ink-600 px-3 py-2 hover:border-gold underline underline-offset-4" aria-label={"Сверить №" + row.number}>{row.number}</button></li>
             ))}
           </ul>
         </details>
@@ -310,7 +387,7 @@ export function Certificates() {
                   </td>
                 </tr>
               ))}
-              {filtered.length === 0 && !foundReserved && (
+              {filtered.length === 0 && !foundReserved && !reviewed.length && (
                 <tr>
                   <td colSpan={8} className="px-4 py-10 text-center text-mute">
                     <Filter size={20} className="mx-auto mb-2 opacity-50" />

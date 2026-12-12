@@ -1,11 +1,25 @@
 import type { FastifyInstance } from "fastify";
 import { certificateImportSchema, redeemCertificateSchema } from "@kassa/shared";
 import * as certs from "../services/certificates.js";
-import { reservedNumbers } from "../services/certificateRegistry.js";
+import { reservedNumbers, reviewCertificate, reviewSchema } from "../services/certificateRegistry.js";
 import { appendAudit } from "../services/audit.js";
 
 export default async function certificatesRoutes(app: FastifyInstance) {
-  app.get("/certificates/reserved", { preHandler: [app.authenticate] }, async () => reservedNumbers());
+  app.get("/certificates/reserved", { preHandler: [app.authenticate] }, async req => reservedNumbers((req.query as {includeReviewed?:string}).includeReviewed === "1"));
+  app.post("/certificates/:number/review", {preHandler: [app.authenticate]}, async (req, reply) => {
+    const parsed = reviewSchema.safeParse(req.body);
+    if (!parsed.success) return reply.code(400).send({message: parsed.error.issues[0]?.message});
+    if (parsed.data.decision !== "comment" && req.user.role !== "admin")
+      return reply.code(403).send({message: "Подтвердить результат может администратор"});
+    try {
+      const actor = {id:req.user.sub, name:req.user.name, role:req.user.role};
+      return await reviewCertificate((req.params as {number:string}).number, parsed.data, actor);
+    } catch (error) {
+      if (error instanceof Error && error.name === "ZodError") return reply.code(400).send({message:"Проверь номинал, остаток и даты"});
+      if (error instanceof Error && /^[А-ЯЁ]/.test(error.message)) return reply.code(409).send({message:error.message});
+      throw error;
+    }
+  });
   app.get("/certificates", { preHandler: [app.authenticate] }, async () => certs.list());
 
   app.get("/certificates/:number", { preHandler: [app.authenticate] }, async (req, reply) => {
