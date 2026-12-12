@@ -138,7 +138,7 @@ function positionsFromDealData(data: unknown): DealQueueInfo["positions"] {
     if (!item || typeof item !== "object") continue;
     const row = item as { productId?: unknown; name?: unknown; qty?: unknown; barcode?: unknown };
     const productId = typeof row.productId === "string" ? row.productId : "";
-    if (!productId || productId === "rent") continue;
+    if (!productId || productId === "rent" || isSaleAccessory(productId)) continue;
     const quantity = Number(row.qty);
     out.push({
       productId,
