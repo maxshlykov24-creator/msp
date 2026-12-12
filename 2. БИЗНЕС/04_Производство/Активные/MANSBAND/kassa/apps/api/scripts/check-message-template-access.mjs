@@ -147,6 +147,17 @@ for(const type of ['product','variant','bundle','service']){
 }
 console.log(JSON.stringify({checks,result:'passed',scope:'including MS stock filters'}));
 
+const {pushEvent} = await import('../src/services/taskPush.ts');
+const assigned = '2026-12-12T23:59:55+03:00';
+const registered = '2026-12-12T12:00:00+03:00';
+const sticker = {id:'sticker', kind:'defect_sticker', metadata:{}, assigned};
+const beforeMidnight = pushEvent(sticker, registered, new Date(assigned));
+const afterMidnight = new Date('2026-12-13T00:00:10+03:00');
+assert(beforeMidnight && pushEvent(sticker, registered, afterMidnight)?.key === beforeMidnight.key, 'assignment keeps the same delivery key across midnight');checks++;
+assert(pushEvent(sticker, afterMidnight, afterMidnight) === null, 'a new subscription skips earlier assignments');checks++;
+assert(pushEvent(sticker, registered, new Date('2026-12-13T23:59:55+03:00')) === null, 'assignments expire after 24 hours');checks++;
+assert(pushEvent(sticker, registered, new Date('2026-12-12T23:59:54+03:00')) === null, 'future assignments wait for their timestamp');checks++;
+
 const healthApi = Fastify();
 await healthApi.register((await import('../src/routes/health.routes.ts')).default);
 await (await import('../src/db/index.ts')).sql.end();

@@ -6,7 +6,6 @@ const { sql } = await runtime("db/index.js");
 const { HttpClient } = await runtime("lib/http.js");
 const { withOperationLock, closeOperationLocks } = await runtime("lib/idempotency.js");
 const { accessoryCatalogRows } = await runtime("services/catalog.js");
-const accessoriesOnly = process.argv.includes("--accessories-only");
 const catalogId = 15336;
 const prefix = "mansband-kassa:";
 const base = process.env.AMOCRM_API_BASE;
@@ -17,7 +16,10 @@ const getField = (row, code) => row.custom_fields_values?.find(field => field.fi
 const field = (id, value) => ({field_id:id, values:[{value}]});
 async function run(){
   const catalog = await http.get(root);
-  if (catalog.account_id !== 32417154 || catalog.type !== "products" || catalog.name !== "Склад") throw Error("Проверьте каталог Склад MANSBAND");
+  if (catalog.account_id !== 32417154 || catalog.type !== "products" || catalog.id !== catalogId)
+    throw Error("Проверьте товарный каталог MANSBAND");
+  // A renamed catalog still accepts our seven IDs. Keep the existing whole-catalog guard.
+  const accessoriesOnly = process.argv.includes("--accessories-only") || catalog.name !== "Склад";
   const fields = (await http.get(root+"/custom_fields"))._embedded.custom_fields;
   const ids = Object.fromEntries(fields.map(f => [f.code, f.id]));
   if (!ids.EXTERNAL_ID || !ids.PRICE || !ids.SKU) throw Error("Нет системных полей товара");

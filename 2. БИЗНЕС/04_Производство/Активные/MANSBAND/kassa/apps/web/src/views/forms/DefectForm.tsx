@@ -124,7 +124,7 @@ export function DefectForm({
         <ConsultantFields data={consultants} onChange={setConsultants} />
       </Card>
 
-      <Card>
+      <Card className="relative has-[[data-reveal-popover]]:z-20">
         <SectionTitle>Позиции с дефектом</SectionTitle>
         <ProductPicker items={items} onChange={setItems} noPrice />
       </Card>

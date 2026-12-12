@@ -26,12 +26,13 @@ export async function pushKeys() {
 
 type Candidate={id:string;kind:string;deal_number:number|null;assignee_role:string;store:string|null;metadata:Record<string,unknown>;assigned:Date|string;};
 const msk = new Intl.DateTimeFormat("en-CA",{timeZone:"Europe/Moscow"});
+const assignmentWindowMs = 24 * 60 * 60 * 1000;
 export function pushEvent(task:Candidate,registered:Date|string,now:Date) {
   const due=taskDeadline(task);
   const assigned=new Date(task.assigned).getTime();
   const registeredAt=new Date(registered).getTime();
   const day=msk.format(now);
-  const assignment=assigned>=registeredAt;
+  const assignmentAge = now.getTime() - assigned;
   if(due) {
     const automatic = !task.metadata?.dueDate && ["reserve_call","unreserve"].includes(task.kind);
     const start=Date.parse(due+"T"+(automatic?"10":"12")+":00:00+03:00");
@@ -42,7 +43,9 @@ export function pushEvent(task:Candidate,registered:Date|string,now:Date) {
       }
     }
   }
-  if(assignment && msk.format(assigned)===day) return {key:task.id+":"+assigned+":assigned",title:"Вам назначена задача"};
+  if (assigned >= registeredAt && assignmentAge >= 0 && assignmentAge < assignmentWindowMs) {
+    return {key:task.id+":"+assigned+":assigned",title:"Вам назначена задача"};
+  }
   return null;
 }
 
