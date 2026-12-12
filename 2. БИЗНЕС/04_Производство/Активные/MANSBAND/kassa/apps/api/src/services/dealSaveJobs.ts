@@ -65,7 +65,8 @@ export async function processSaveJobs() {
   const launched: Promise<void>[] = [];
   try {
     const rows = await sql`select deal_number from deal_save_jobs where state='pending'
-      order by created_at, deal_number limit ${concurrency}`;
+      and not (deal_number = any(${sql.array([...active])}::int[]))
+      order by created_at, deal_number limit ${concurrency - active.size}`;
     for (const row of rows) {
       const number = Number(row.deal_number);
       if (active.has(number) || active.size >= concurrency) continue;

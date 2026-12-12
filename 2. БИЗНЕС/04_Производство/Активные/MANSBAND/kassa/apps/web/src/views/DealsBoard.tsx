@@ -45,7 +45,7 @@ export function DealsBoard({
   onReturnExchange?: (kind: "refund" | "exchange", dealNumber: number) => void;
   initialGroup?: string | null;
   initialStatus?: string | null;
-  initialDealNumber?: number | null;
+  initialDealNumber?: string | null;
   onBoardChange?: (group: string, status: string) => void;
   /** Откуда открыли карточку (очередь Эдвина, Миши, экран задач) — туда и вернёмся. */
   origin?: string | null;
@@ -91,9 +91,9 @@ export function DealsBoard({
     setActive(null);
     setDetailError("");
     if (!initialDealNumber) return;
-    if (USE_MOCK) { setActive(deals.find(d => d.number === initialDealNumber) ?? null); return; }
+    if (USE_MOCK) { setActive(deals.find(d => String(d.number) === initialDealNumber || d.id === initialDealNumber) ?? null); return; }
     const controller = new AbortController();
-    api.get<Deal>("/deals/" + initialDealNumber, controller.signal).then(d => {
+    api.get<Deal>("/deals/" + encodeURIComponent(initialDealNumber), controller.signal).then(d => {
       if (controller.signal.aborted) return;
       replaceRef.current(d);
       setActive(d);

@@ -159,7 +159,7 @@ export function visibleLocalDeals<T extends Pick<Deal, "id" | "amoLeadId">>(loca
 }
 
 export const boardFields = ["id", "number", "amoLeadId", "clientPhone", "clientName", "contactDeclined", "kind", "stage", "store", "consultant", "callManager", "funnel", "createdAt", "total", "paid", "actualUntil", "validUntil", "reservedUntil", "deferredUntil", "rentalTo", "rentalStatus", "rentalReturnedAt", "moneyCancellation", "isTest"] as const satisfies readonly (keyof Deal)[];
-export type BoardDeal = Pick<Deal, typeof boardFields[number]>;
+export type BoardDeal = Pick<Deal, Exclude<typeof boardFields[number], "moneyCancellation">> & { moneyCancellation?: Deal["moneyCancellation"] | true };
 export const KIND_GROUPS: {
   id: string;
   label: string;

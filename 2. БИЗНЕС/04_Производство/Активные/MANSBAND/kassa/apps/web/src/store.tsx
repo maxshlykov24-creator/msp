@@ -88,6 +88,8 @@ function isDealFormOpen(): boolean {
 export function StoreProvider({ children }: { children: ReactNode }) {
   const { user } = useAuth();
   const [restoredNumber,setRestoredNumber] = useState<number>();
+  const shownReceipt = useRef(restoredNumber);
+  shownReceipt.current = restoredNumber;
   const pendingPrefix = user ? "kassa:checkout:"+user.id+":" : "";
   useEffect(()=>{
     if (!pendingPrefix || USE_MOCK) return;
@@ -206,7 +208,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             case "deal.updated":
             case "deal.stage_changed":
               window.dispatchEvent(new Event("kassa:board"));
-              if (typeof payload.number === "number" && (route() !== "board" || window.location.hash.endsWith("/" + payload.number))) reloadOneDeal(payload.number);
+              if (typeof payload.number === "number" && (route() !== "board" || payload.number === shownReceipt.current || window.location.hash.endsWith("/" + payload.number))) reloadOneDeal(payload.number);
               break;
 
             case "certificate.updated":
@@ -606,7 +608,15 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     [deals, dealsLoading, certificates, queue, sary, activeStore, activeConsultant, pendingPrefix, checkoutDay]
   );
 
-  return <Ctx.Provider value={value}>{restoredNumber && <div role="status" className="p-3 text-center">Заявка №{restoredNumber} сохранена в кассе. <button onClick={()=>setRestoredNumber(undefined)}>Закрыть</button></div>}{children}</Ctx.Provider>;
+  const receipt = restoredNumber && deals.find(d => d.number === restoredNumber);
+  return <Ctx.Provider value={value}>
+    {restoredNumber && <div role="status" className="p-3 text-center">
+      <a className="underline" href={"#board/all/all/" + restoredNumber}>Заявка №{restoredNumber}</a>
+      {" сохранена. "}{receipt && (receipt.syncStatus === "pending" ? "Идёт проведение. " : receipt.syncStatus === "failed" ? "Требуется сверка. " : receipt.syncStatus === "synced" ? "Проведение завершено. " : "")}
+      <button onClick={() => setRestoredNumber(undefined)}>Закрыть</button>
+    </div>}
+    {children}
+  </Ctx.Provider>;
 }
 
 export function useStore(): StoreState {

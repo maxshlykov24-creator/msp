@@ -160,7 +160,10 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
     }
     const filtered = filterBoard(rows, q, overdue);
     const next = q.before ? filtered.filter(d => d.createdAt.localeCompare(q.before!) < 0 || (d.createdAt === q.before && d.number < Number(q.number))) : filtered;
-    const page = next.slice(0,60);
+    const page = next.slice(0,60).map(d => {
+      const { moneyCancellation, ...row } = d;
+      return moneyCancellation ? { ...row, moneyCancellation: true } : row;
+    });
     return { rows: page, matched: filtered.length, total: rows.length, overdue: overdue.size, more: next.length > page.length,
       stages: [...new Set(rows.map(d => d.stage))] };
   });

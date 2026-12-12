@@ -47,7 +47,7 @@ function Screens({
   sourceDealNumber?: number | null;
   boardGroup?: string | null;
   boardStatus?: string | null;
-  boardDealNumber?: number | null;
+  boardDealNumber?: string | null;
   origin?: string | null;
   navSeq: number;
   goBoard: (group: string, status: string) => void;
@@ -143,7 +143,7 @@ interface HashState {
   sourceDealNumber: number | null;
   boardGroup: string | null;
   boardStatus: string | null;
-  boardDealNumber: number | null;
+  boardDealNumber: string | null;
   /** Откуда открыли заявку — туда и вернём по закрытию карточки. */
   origin: string | null;
 }
@@ -184,7 +184,7 @@ function parseHash(): HashState {
       route,
       boardGroup: parts[1] || null,
       boardStatus: parts[2] || null,
-      boardDealNumber: parts[3] && Number.isFinite(Number(parts[3])) ? Number(parts[3]) : null,
+      boardDealNumber: parts[3] ? parts[3].slice(0, 384) : null,
       origin: parts[4] || null,
     };
   }
