@@ -44,8 +44,8 @@ def json_get(client, path, params=None):
 def history(client, owner, start, end):
     result = {}
     for page in range(1, 1001):
-        params = {"start_datetime": start.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S"),
-                  "end_datetime": end.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S"),
+        params = {"start_datetime": (start - dt.timedelta(days=1)).astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S"),
+                  "end_datetime": (end + dt.timedelta(days=1)).astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S"),
                   "page": page, "per_page": 100}
         data = json_get(client, f"/api/ver1.0/client/{owner}/call_history/", params)
         if int(data["page"]) != page:
@@ -254,6 +254,8 @@ def run_period(db, records, crm, first, last, apply):
         stat["accounted"] += 1
         snap = (call.result or {}).get("attribution_snapshot") or {}
         source = snap.get("tech_source") or (snap.get("tracking") or {}).get("utm_source") or "Не определён"
+        if source == "sms_numb":
+            source = "SMS Calltouch"
         call_sources[day][source] += 1
         if call.lead_id and tech_id:
             card = lookup.card(call.lead_id)
@@ -300,7 +302,9 @@ def main():
             with get_session_factory()() as db, httpx.Client(base_url=API, timeout=30) as provider:
                 state = db.get(KvState, "ct_cdr_check")
                 last = args.through or yesterday
-                first = args.from_day or (min(last, dt.date.fromisoformat(json.loads(state.value)["through"])) if state else last)
+                # Refresh the two previous days to include delayed CRM notes and goal linkage.
+                overlap = last - dt.timedelta(days=2)
+                first = args.from_day or (min(overlap, dt.date.fromisoformat(json.loads(state.value)["through"])) if state else overlap)
                 if first > last or last > yesterday:
                     raise ValueError("Expected completed Moscow days")
                 if args.input_history:

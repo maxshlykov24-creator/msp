@@ -425,7 +425,15 @@ def ct_health(db: Session = Depends(get_db)) -> Response:
                    "metrika_stalled": metric.get("stalled", 0),
                    "missing_identifier_recent": metric.get("missing_recent", 0),
                    "notification_failures": notification_failures}
+        from app.calltrack.pool import MSK
+        last_check = db.get(KvState, "ct_cdr_check")
+        today = datetime.now(MSK)
+        expected = (today - timedelta(days=1 if today.hour >= 9 else 2)).date().isoformat()
+        journal_through = json.loads(last_check.value).get("through") if last_check else None
+        if journal_through:
+            reasons["provider_journal_late"] = int(journal_through < expected)
         quality = {"status": "warning" if any(reasons.values()) else "ok", "reasons": reasons,
+                   "provider_journal_through": journal_through,
                    "history_unresolved": counts[2], "metrika_counts": metric.get("counts", {})}
         return JSONResponse({"status": "ok" if healthy else "degraded", "live": get_settings().ct_live, "quality": quality},
                             status_code=200 if healthy else 503, headers={"Cache-Control": "no-store"})

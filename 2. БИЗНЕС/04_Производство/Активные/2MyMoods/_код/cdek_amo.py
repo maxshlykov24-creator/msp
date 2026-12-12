@@ -508,12 +508,15 @@ def deal_contact(api, job):
 
 def talk_history(api, lid, cid):
     talks = {}
+    instagram_chats = set()
     for page in range(1, 101):
         data=crm(api,'GET',f'talks?filter[contact_id]={cid}&limit=100&page={page}')
         rows=data.get('_embedded',{}).get('talks',[])
         for t in rows:
             if t.get('contact_id')!=cid:
                 raise SyncError('talk_filter_mismatch')
+            if t.get('source_id')==IG and t.get('chat_id'):
+                instagram_chats.add(t['chat_id'])
             if (t.get('entity_id')==lid and t.get('entity_type') in ('lead','leads') and t.get('chat_id')
                     and t.get('source_id') in HANDOVER_CHANNELS and t.get('origin')==HANDOVER_CHANNELS[t['source_id']]):
                 talks[t['talk_id']]=t
@@ -569,6 +572,8 @@ def talk_history(api, lid, cid):
     if len(last)!=1:
         raise SyncError('ambiguous_last_chat')
     stamp,tid,mid=last[0]
+    if talks[tid]['source_id']==IG and len(instagram_chats)!=1:
+        raise SyncError('multiple_instagram_recipient_chats')
     return {'source':talks[tid]['source_id'],'talk':tid,'message':mid,
             'at':stamp,'ig_in':inbound_ig.get(tid,0)}
 
@@ -682,6 +687,11 @@ def next_attempt(api,key,job):
             move('needs_review',reason='unknown_after_interruption')
         return
     channel=job.get('channel')
+    if state=='needs_review':
+        receipt=get('receipt:'+job['message_id'],{}) if job.get('message_id') else {}
+        if receipt.get('delivered') or receipt.get('read'):
+            move('delivered',reason='late_provider_receipt')
+        return
     if state in ('waiting','sent'):
         if channel==IG:
             notes=notes_for(api,lid)
@@ -786,8 +796,10 @@ def next_attempt(api,key,job):
 def dispatch_handovers(api):
     config=get('handover_bot') or {}
     with database() as db:
-        rows=db.execute("select k,v from kv where k like 'handover:%' and json_extract(v,'$.state') in "
-             "('stage_pending','ready','requesting','waiting','sent','reserve_tg','reserve_wa') "
+        rows=db.execute("select k,v from kv where k like 'handover:%' and (json_extract(v,'$.state') in "
+             "('stage_pending','ready','requesting','waiting','sent','reserve_tg','reserve_wa') or "
+             "(json_extract(v,'$.state')='needs_review' and json_extract(v,'$.message_id') is not null "
+             "and json_extract(v,'$.started_at')>strftime('%s','now')-604800)) "
              "and coalesce(json_extract(v,'$.retry_at'),0)<=? order by coalesce(json_extract(v,'$.retry_at'),0),rowid limit 25",
              (time.time(),)).fetchall()
     for key,value in rows:
@@ -1186,7 +1198,7 @@ def main():
                                      "where k like 'handover:%' group by 1"))
             issues = [dict(lead=j['lead'], state=j['state'], reason=j.get('reason'), http=j.get('http'))
                       for (raw,) in db.execute("select v from kv where k like 'handover:%' "
-                                               "and json_extract(v,'$.state')!='accepted' order by rowid desc limit 100")
+                                               "and json_extract(v,'$.state') in ('needs_review','skipped','stage_pending','requesting') order by rowid desc limit 100")
                       for j in [json.loads(raw)]]
         print(json.dumps({'bot': get('handover_bot'), 'counts': counts, 'issues': issues}))
         return
@@ -1203,7 +1215,8 @@ def main():
             cfg=get('handover_bot') or {}
             if not cfg.get('id'):
                 raise SyncError('bot_missing')
-            put('handover_bot',dict(cfg,mode='live',since=time.time()))
+            if cfg.get('mode')!='live':
+                put('handover_bot',dict(cfg,mode='live',since=time.time()))
         elif args.command=='handover-preview':
             lead,contact=deal_contact(api,{'lead':args.lead,'pilot':True})
             print(json.dumps(talk_history(api,lead['id'],contact['id'])))

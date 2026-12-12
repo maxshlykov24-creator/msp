@@ -2,10 +2,11 @@
 
 import argparse
 import csv
+import hashlib
 import os
 import tempfile
 
-from db import cache_count, get_cabinet, init_db, replace_cache, run_lock
+from db import cache_count, get_cabinet, get_setting, init_db, replace_cache, run_lock
 from ms import kind_from_subject
 from net import OZON_BASE, YANDEX_BASE, req, ozon_headers, wb_headers, yandex_headers
 from products_push import gtin14
@@ -417,6 +418,14 @@ def write_csv(path, rows):
             w.writerow(row)
 
 
+def csv_digest(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as src:
+        for block in iter(lambda: src.read(65536), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
 def reindex_csvs():
     init_db()
     folder = out_dir()
@@ -430,9 +439,19 @@ def reindex_csvs():
         if not cab:
             print("пропуск %s: нет кабинета %s" % (name, cab_id))
             continue
-        with open(os.path.join(folder, name), encoding="utf-8-sig", newline="") as f:
-            rows = list(csv.DictReader(f, delimiter=";"))
-        replace_cache(cab["client_id"], cab["id"], rows)
+        with run_lock(name="catalog-%s" % cab_id):
+            path = os.path.join(folder, name)
+            expected = get_setting("catalog-csv:%d" % cab_id)
+            if expected and expected != csv_digest(path):
+                raise RuntimeError("CSV кабинета %s расходится с последним полным каталогом" % cab_id)
+            with open(path, encoding="utf-8-sig", newline="") as f:
+                reader = csv.DictReader(f, delimiter=";")
+                if reader.fieldnames != FIELDS:
+                    raise RuntimeError("Неполный заголовок CSV кабинета %s" % cab_id)
+                rows = list(reader)
+            if any(str(r["cabinet_id"]) != str(cab_id) or not r["ext_key"] for r in rows):
+                raise RuntimeError("Неполные строки CSV кабинета %s" % cab_id)
+            replace_cache(cab["client_id"], cab["id"], rows)
         print("кэш %s: %s строк" % (name, len(rows)))
 
 
@@ -457,13 +476,20 @@ def _pull_one(cab):
     else:
         return 0, "неизвестный marketplace %s" % cab["marketplace"]
     if not rows and cache_count(cabinet_id=cab["id"]):
-        return 0, "площадка вернула пустой каталог, прежние карточки сохранены"
+        if cab["marketplace"] == "wb":
+            still_listed = pull_wb(cab["token"])
+        elif cab["marketplace"] == "ozon":
+            still_listed = pull_ozon(cab["client_id_ext"], cab["token"])
+        else:
+            return 0, "Пустой каталог требует подтверждения"
+        if still_listed:
+            raise RuntimeError("Пустой каталог не подтвердился при повторном чтении")
     path = os.path.join(out_dir(), "catalog_%s_%s.csv" % (cab["marketplace"], cab["id"]))
     with tempfile.NamedTemporaryFile(dir=out_dir(), suffix=".tmp", delete=False) as tmp:
         staging = tmp.name
     try:
         write_csv(staging, rows)
-        replace_cache(cab["client_id"], cab["id"], rows)
+        replace_cache(cab["client_id"], cab["id"], rows, source_hash=csv_digest(staging))
         os.replace(staging, path)
     finally:
         if os.path.exists(staging):

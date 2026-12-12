@@ -1922,3 +1922,42 @@ def test_cdr_nearby_goal_is_reviewed_not_reposted(metrika_settings):
         state = db.query(KvState).filter(KvState.key.endswith(":"+str(recovered.id))).one()
         assert json.loads(state.value)["reason"] == "review_nearby_conversion"
 
+
+
+def test_expired_number_and_stalled_clientid_runtime():
+    import subprocess
+    script = r"""
+const vm=require('node:vm'), fs=require('node:fs'), assert=require('node:assert/strict');
+let now=0,fail=false,visit=1,heartbeat;
+const timers=new Map(), events={}, callbacks=[];let seq=0;
+function later(fn,ms){timers.set(++seq,{at:now+ms,fn});return seq;}
+function advance(t){now=t;for(const [k,v] of [...timers])if(v.at<=now){timers.delete(k);v.fn();}}
+const source=fs.readFileSync('app/calltrack/static/ct.js','utf8').replace('__CT_LIVE__','true')
+.replace('__CT_IDENTITY__','true').replace('__CT_COUNTER__','1').replace('__CT_API__','https://example.test')
+.replace('__CT_ORIGINAL__','9310000101');
+const anchor={href:'tel:+79310000101',getAttribute(){return this.href},setAttribute(_,v){this.href=v}};
+const store=new Map();const posted=[];
+const window={addEventListener(k,h){events[k]=h},removeEventListener(){},ym(id,op,cb){callbacks.push(cb)},
+sessionStorage:{getItem:k=>store.get(k),setItem:(k,v)=>store.set(k,v),removeItem:k=>store.delete(k)}};
+const location={origin:'https://mansband.ru',hostname:'mansband.ru',href:'https://mansband.ru/contact',search:''};
+store.set('mansband_ct_landing',JSON.stringify({url:'https://mansband.ru/?utm_source=yandex',referrer:'',at:0}));
+const document={body:null,cookie:'',referrer:'https://mansband.ru/',visibilityState:'visible',
+addEventListener(k,h){events[k]=h},querySelectorAll(){return [anchor]}};
+vm.runInNewContext(source,{window,document,location,navigator:{webdriver:false},URLSearchParams,URL,
+AbortController,Date:{now:()=>now},Promise,clearTimeout:id=>timers.delete(id),setTimeout:later,
+setInterval:fn=>{heartbeat=fn},fetch:async(_,opts)=>{const body=JSON.parse(opts.body);posted.push(body);
+if(fail)throw Error('offline');return {ok:true,json:async()=>({visit_id:visit,mode:'pool',number:'+79310000202',display:'pool',lease_seconds:300})}}});
+const settle=()=>new Promise(setImmediate);
+(async()=>{
+events.scroll();await settle();assert.equal(posted[0].url,'https://mansband.ru/?utm_source=yandex');
+assert.equal(window.ctVisit.utm.utm_source,'yandex');assert.equal(callbacks.length,1);
+visit=2;events.visibilitychange();await settle();assert.equal(callbacks.length,2);
+callbacks[0]('12345');await settle();assert.ok(!posted.some(x=>x.ym_uid==='12345'));
+advance(5000);advance(9000);assert.ok(callbacks.length>=3);
+fail=true;advance(310000);heartbeat();await settle();
+assert.equal(anchor.href,'tel:+79310000101');
+})().catch(e=>{console.error(e);process.exitCode=1});
+"""
+    subprocess.run(["node", "-e", script], check=True, timeout=12)
+
+

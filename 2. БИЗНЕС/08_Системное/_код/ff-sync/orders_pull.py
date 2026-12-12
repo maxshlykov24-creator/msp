@@ -454,10 +454,19 @@ def eligible_wb_orders(client, cab, orders):
     states = wb_statuses(cab["token"], candidates, strict=True)
     if set(candidates) != set(states):
         raise RuntimeError("WB не подтвердил статусы заданий перед записью в МойСклад")
-    if any(state["supplier"] not in WB_SUPPLIER or state["wb"] not in WB_STATUS for state in states.values()):
-        raise RuntimeError("WB вернул неизвестный статус задания перед записью в МойСклад")
-    excluded = {ext for ext, state in states.items() if wb_group(state["supplier"], state["wb"]) == CANCELLED}
-    return [o for o in scoped if str(o["id"]) not in excluded]
+    known = set(WB_STATUS) | {"waiting", "sorted", "postponed_delivery", "accepted_by_carrier", "sent_to_carrier"}
+    allowed = []
+    for order in scoped:
+        ext = str(order["id"])
+        state = states.get(ext)
+        if state is None:
+            allowed.append(order)
+        elif state["supplier"] not in WB_SUPPLIER or state["wb"] not in known:
+            upsert_order_log(cab["id"], ext, None, "требует сверки", "Неизвестный статус WB", now_iso())
+            allowed.append(dict(order, _ms_blocked=True))
+        elif wb_group(state["supplier"], state["wb"]) != CANCELLED:
+            allowed.append(order)
+    return allowed
 
 
 def handle_wb_fbs(client, cab, orders):
@@ -465,7 +474,7 @@ def handle_wb_fbs(client, cab, orders):
     n = 0
     for order in orders:
         ext_id = str(order.get("id") or order.get("rid") or "")
-        if not ext_id or already_ok(cab["id"], ext_id):
+        if order.get("_ms_blocked") or not ext_id or already_ok(cab["id"], ext_id):
             continue
         skus = order.get("skus") or []
         barcode = skus[0] if skus else ""

@@ -590,7 +590,7 @@ def barcode_norm(raw):
     return digits or s
 
 
-def replace_cache(client_id, cabinet_id, rows):
+def replace_cache(client_id, cabinet_id, rows, source_hash=None):
     conn = connect()
     conn.execute("DELETE FROM catalog_cache WHERE cabinet_id = ?", (cabinet_id,))
     conn.executemany(
@@ -619,6 +619,9 @@ def replace_cache(client_id, cabinet_id, rows):
             for row in rows
         ],
     )
+    if source_hash is not None:
+        conn.execute("INSERT OR REPLACE INTO settings(key,value) VALUES(?,?)",
+                     ("catalog-csv:%d" % cabinet_id, source_hash))
     conn.commit()
     conn.close()
 
