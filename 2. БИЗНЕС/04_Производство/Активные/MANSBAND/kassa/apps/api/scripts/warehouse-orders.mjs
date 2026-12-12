@@ -211,7 +211,10 @@ async function reconcile(lead){
     const original=state.pending?.from??remote;
     if(state.pending && Object.keys({...original,...cash,...remote}).some(k=>remote[k]!==original[k]&&remote[k]!==cash[k])) return hold("Товары изменились в процессе отправки");
     // On the first backfill protect historical budgets when catalog list prices differ.
-    if(!state.baseline && !state.pending && (locked || lead.price!==Math.abs(d.total))){
+    const newAccessorySale = d.kind === "sale" && !d.id.startsWith("amo-")
+      && d.items.some(item => accessoryProducts.has(item.productId))
+      && !Object.keys(remote).length && lead.price === Math.abs(d.total);
+    if(!newAccessorySale && !state.baseline && !state.pending && (locked || lead.price!==Math.abs(d.total))){
       const ids=Object.keys(cash).map(id=>reverse.get(Number(id)));
       const priced=await sql`select ms_id,price from products where ms_id in ${sql(ids.concat([""]))}`;
       priced.push(...ids.filter(id=>accessoryProducts.has(id)).map(id=>accessoryProducts.get(id)));

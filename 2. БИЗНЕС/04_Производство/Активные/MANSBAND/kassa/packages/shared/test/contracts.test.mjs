@@ -695,3 +695,21 @@ test("mixed-size suit surcharge survives edits and is allocated only to its suit
   assert.equal(recalculateDealTotals(sale, { suitSurcharge: 0 }).total, 53200);
   assert.equal(recalculateDealTotals(sale, { items: [extra], suitSurcharge: null }).total, 3800);
 });
+
+test("безостаточные аксессуары сохраняют платную и подарочную строки при частичном возврате", async () => {
+  const { SALE_ACCESSORY_DEFAULTS, isSaleAccessory, returnableItems, cartLineTotal } = await import("../dist/index.js");
+  assert.equal(SALE_ACCESSORY_DEFAULTS.length, 7);
+  assert.equal(new Set(SALE_ACCESSORY_DEFAULTS.map(p => p.id)).size, 7);
+  const [tie,, square] = SALE_ACCESSORY_DEFAULTS;
+  const line = (p, qty) => ({ productId:p.id, name:p.label, price:p.priceRub, qty });
+  assert.ok(isSaleAccessory(square.id));
+  assert.equal(isSaleAccessory("Платок"), false);
+  const source = {...baseDeal, number:900, kind:"sale", stage:"Успех", total:3700,
+    items:[line(tie,2), line(square,1), {...line(square,1), isGift:true}]};
+  const original = returnableItems(source, []);
+  assert.deepEqual(original.map(cartLineTotal), [3000,700,0]);
+  assert.equal(new Set(original.map(i => i.lineId)).size, 3);
+  const returned = {...source, number:901, linkedDealNumber:900, kind:"refund", items:[{...original[0], qty:1}, original[2]]};
+  assert.deepEqual(returnableItems(source,[returned]).map(i => [i.productId,i.qty,cartLineTotal(i)]),
+    [[tie.id,1,1500],[square.id,1,700]]);
+});
