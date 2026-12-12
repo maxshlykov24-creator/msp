@@ -649,6 +649,18 @@ test("test returns do not consume real stock return allowance, but still count w
 });
 
 
+test("defect sticker stays actionable after saving a terminal stage and belongs to its author", () => {
+  const deal = { ...baseDeal, id: "defect-check", kind: "defect", consultant: "Другой сотрудник" };
+  const task = { kind: "defect_sticker", idempotencyKey: "defect_sticker:defect-check", dealNumber: deal.number,
+    assigneeRole: "consultant", store: deal.store, status: "pending", metadata: { assigneeUserId: "author" } };
+  const user = { id: "author", name: "Автор", role: "consultant", store: deal.store };
+  for (const stage of ["Успех", "Провал"]) {
+    assert.equal(isObsoleteStageTask({ ...deal, stage }, task), false);
+  }
+  assert.equal(isDealRelevantToUser(deal, user, [task]), true);
+  assert.equal(isDealRelevantToUser(deal, { ...user, id: "colleague" }, [task]), false);
+});
+
 test("courier completion keeps assembled stage; only handing over means shipped", async () => {
   const { taskFlowOf, flowsForStage } = await import("../dist/index.js");
   const courier = taskFlowOf("call_courier");
