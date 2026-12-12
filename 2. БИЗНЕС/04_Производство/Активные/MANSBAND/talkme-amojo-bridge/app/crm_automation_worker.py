@@ -19,7 +19,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app import crm_automation as a
 from app import crm_automation_fields as f
 from app import crm_automation_messages as messages
-from app.crm_automation_rules import RULES, applicable, task_times
+from app.crm_automation_rules import RULES, VISIT, applicable, task_times
 from app.database import get_engine, get_session_factory
 from app.models import Base
 from app.pipeline_guard import migration_blocked
@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     store_fields_live_from: int = 0
     ad_call_live_from: int = 0
     visit_task_live_from: int = 0
+    sales_visit_lookup_live_from: int = 0
     typed_tasks_live_from: int = 0
     promise_users: dict[str, int] = {}
     sources_enabled: bool = False
@@ -352,8 +353,17 @@ def tick(settings: Settings):
                         dispatch(db, c, catalog, ids, cutover_at=settings.typed_tasks_live_from,
                                  pipelines={a.OFFLINE, a.ONLINE, a.RENTAL, a.COMPANY})
                         handoff_completed_couriers(db, c, catalog, ids)
+                    if settings.mode == "preview" and settings.sales_visit_lookup_live_from and "wants_visit" in ids:
+                        dispatch(db, c, catalog, {"wants_visit"}, cutover_at=settings.sales_visit_lookup_live_from,
+                                 pipelines={a.SALES}, new_entries_only=True)
                     if settings.visit_task_live_from > 0:
                         visit_tasks(db, c, datetime.now(timezone.utc), settings.visit_task_live_from)
+                    if settings.sales_visit_lookup_live_from:
+                        try:
+                            reconcile_visit_lookups(db, c, settings.sales_visit_lookup_live_from, through)
+                        except Exception as exc:
+                            db.rollback()
+                            log.error("Visit lookup completion: %s", type(exc).__name__)
                     if settings.routing_enabled:
                         try:
                             route_type_changes(db, c, catalog, through)
@@ -566,13 +576,12 @@ def apply_shared_ad_source(db, c, lead, fields, source):
 
 
 VISIT_TASK = "approximate_store_visit"
-VISIT_TEXT = "Уточнить, планирует ли клиент сегодня приехать в магазин, и зафиксировать договорённость"
 OLD_VISIT_TEXT = "Наступила примерная дата встречи. Выяснить планирует ли клиент сегодня приехать в магазин"
 
 
 def visit_tasks(db, c, now, live_from):
     from app.stage_notifications import CalendarSettings, calendar_date, calendar_scope
-    from app.message_templates import Job, all_pages
+    from app.message_templates import Job, all_pages, aware
     from app.pipeline_guard import messaging_allowed
     if live_from <= 0 or now.timestamp() < live_from:
         return
@@ -610,12 +619,12 @@ def visit_tasks(db, c, now, live_from):
         task.updated_at = now
         db.commit()
     rows = db.scalars(select(Job).where(Job.rule_id == "legacy-wants_visit",
-        Job.state != "cancelled", Job.due_at <= now,
-        Job.due_at >= datetime.combine(today, time.min, a.MSK),
+        Job.state != "cancelled", Job.due_at <= now.astimezone(timezone.utc),
+        Job.due_at >= datetime.combine(today, time.min, a.MSK).astimezone(timezone.utc),
         Job.due_at >= datetime.fromtimestamp(live_from, timezone.utc)))
     for row in rows:
         target = date.fromisoformat(row.occurrence)
-        if target < today:
+        if target != today + timedelta(days=2):
             continue
         key = "visit:" + row.occurrence
         prior = db.scalar(select(a.TaskExecution).where(a.TaskExecution.rule_id == VISIT_TASK,
@@ -640,9 +649,9 @@ def visit_tasks(db, c, now, live_from):
         legacy = any(t.get("task_type_id") == 2 and t.get("text","").strip() == OLD_VISIT_TEXT
                      and (not t.get("is_completed") or datetime.fromtimestamp(t["created_at"], a.MSK).date()==today)
                      for t in existing)
-        text = VISIT_TEXT if target == today else "Уточнить время визита на " + target.strftime("%d.%m.%Y") + " и назначить точную дату встречи"
+        text = f"Уточнить время визита на {target:%d.%m.%Y} и назначить точную дату встречи"
         job = prior or a.plan_task(db, VISIT_TASK, row.lead_id, key, text=text,
-            due=now+timedelta(hours=3), responsible=lead["responsible_user_id"], task_type=2,
+            due=aware(row.due_at), responsible=lead["responsible_user_id"], task_type=2,
             available_at=now)
         if legacy:
             job.state, job.reason = "preserved", "matching_legacy_visit_obligation"
@@ -808,7 +817,94 @@ def promise_details(snapshot, lead, users):
     return body, datetime.combine(day, time(23, 59), a.MSK), assignee
 
 
-def dispatch(db, c, catalog, ids, *, cutover_at, pipelines=None):
+VISIT_LOOKUP_TEXT = "Уточнить у клиента примерную дату визита и заполнить поле «Примерная дата встречи / отправки»."
+
+
+def has_visit_date(lead):
+    return bool(a.field_date(lead, 3185681) or a.field_date(lead, 3382311))
+
+
+def needs_visit_lookup(lead):
+    # In Sales the native stage trigger covers the historical 01.01.2001 placeholder.
+    return not has_visit_date(lead) and not (
+        lead.get("pipeline_id") == a.SALES and a.field_date(lead, 3185681, include_placeholder=True))
+
+
+def visit_date_changed_since(c, lead_id, boundary):
+    fields = (3185681, 3382311)
+    for field in fields:
+        kind = f"custom_field_{field}_value_changed"
+        events = c.get("/api/v4/events", limit=1, **{"filter[entity]":"lead", "filter[entity_id]":lead_id,
+            "filter[type]":kind, "filter[created_at][from]":boundary}).get("_embedded", {}).get("events", [])
+        for event in events:
+            if event.get("entity_type") != "lead" or event.get("entity_id") != lead_id or event.get("created_at", 0) < boundary:
+                continue
+            if event.get("type") == kind or (event.get("type") == "custom_field_value_changed" and
+                    any(v.get("custom_field_value", {}).get("field_id") == field
+                        for v in (event.get("value_after") or []) + (event.get("value_before") or []))):
+                return True
+    return False
+
+
+def reconcile_visit_lookups(db, c, boundary, through):
+    from app.message_templates import all_pages
+    if through < boundary:
+        return
+    cursor = db.get(Cursor, "visit-lookup-completion")
+    if cursor and through - cursor.through < 60:
+        return
+    # Scan the open obligations, so a date filled before the native task appeared
+    # or a field edit missed during downtime is still observed on the next pass.
+    tasks = all_pages(c, "/api/v4/tasks", "tasks", **{
+        "filter[is_completed]":0, "filter[entity_type]":"leads", "filter[task_type]":2, "order[id]":"asc"})
+    owned = {j.task_id:j for j in db.scalars(select(a.TaskExecution).where(
+        a.TaskExecution.rule_id == "wants_visit", a.TaskExecution.state == "created"))}
+    old_text = next(r.text for r in RULES if r.id == "wants_visit")
+    for task in tasks:
+        lid, tid = task.get("entity_id"), task.get("id")
+        if not lid or not tid or task.get("is_completed") or task.get("entity_type") != "leads" or task.get("task_type_id") != 2:
+            continue
+        job = owned.get(tid)
+        def lookup_matches(item):
+            if job:
+                return job.lead_id == lid and a.task_marker(job.rule_id, lid, job.occurrence) in item.get("text", "")
+            return item.get("created_by") == 0 and " ".join(item.get("text", "").split()) in (old_text, VISIT_LOOKUP_TEXT)
+        if not lookup_matches(task):
+            continue
+        lead = c.get(f"/api/v4/leads/{lid}")
+        if (lead.get("id") != lid or lead.get("pipeline_id") not in VISIT
+                or a.is_test(lead) or migration_blocked(lead) or lead.get("is_deleted") or not has_visit_date(lead)):
+            continue
+        if task.get("created_at", 0) < boundary and (
+                lead.get("updated_at", 0) < boundary or not visit_date_changed_since(c, lid, boundary)):
+            continue
+        migration = db.get(a.MigrationEntry, lid)
+        if migration and migration.state not in ("preview", "verified", "rolled_back"):
+            continue
+        if binding_issue(lead, c.kassa_state(lid)):
+            continue
+        current = c.get(f"/api/v4/tasks/{tid}")
+        if (current.get("id") != tid or current.get("entity_id") != lid or current.get("entity_type") != "leads"
+                or current.get("task_type_id") != 2 or not lookup_matches(current)):
+            continue
+        if not current.get("is_completed"):
+            fresh = c.get(f"/api/v4/leads/{lid}")
+            if (fresh.get("id") != lid or fresh.get("pipeline_id") != lead["pipeline_id"] or not has_visit_date(fresh)
+                    or a.is_test(fresh) or migration_blocked(fresh) or fresh.get("is_deleted")):
+                continue
+            c.patch("/api/v4/tasks", [{"id":tid, "is_completed":True,
+                "result":{"text":"Дата визита указана в сделке."}}])
+        if job:
+            job.state, job.reason = "completed", "visit_date_recorded"
+            db.commit()
+    if cursor:
+        cursor.through = through
+    else:
+        db.add(Cursor(id="visit-lookup-completion", activated_at=boundary, through=through))
+    db.commit()
+
+
+def dispatch(db, c, catalog, ids, *, cutover_at, pipelines=None, new_entries_only=False):
     if cutover_at <= 0: raise ValueError("explicit_cutover_boundary_required")
     rules = {r.id: r for r in RULES}
     query = select(a.TaskExecution).where(a.TaskExecution.state.in_(("planned", "created")),
@@ -816,6 +912,8 @@ def dispatch(db, c, catalog, ids, *, cutover_at, pipelines=None):
     if pipelines is not None:
         query = query.join(Event, a.TaskExecution.occurrence == "entry:" + Event.id).where(
             Event.after["pipeline_id"].as_integer().in_(pipelines))
+        if new_entries_only:
+            query = query.where(Event.at >= cutover_at)
     jobs = list(db.scalars(query.order_by(a.TaskExecution.updated_at).limit(25)))
     for job in jobs:
         job.updated_at = datetime.now(timezone.utc)
@@ -876,10 +974,15 @@ def dispatch(db, c, catalog, ids, *, cutover_at, pipelines=None):
             job.reason = "missing_required_date"
             db.commit()
             continue
-        if rule.id == "wants_visit" and a.field_date(lead, 3185681):
-            # The separate calendar obligation follows the actual visit date, even if it changes.
+        if rule.id == "wants_visit" and not needs_visit_lookup(lead):
+            # The open-task scan handles date completion. A manager or an earlier
+            # successful PATCH can already have removed this ID from that scan.
             if job.state == "created":
-                a.complete_owned_task(db, job, c, "Примерная дата визита указана", preview=False)
+                actual = c.get(f"/api/v4/tasks/{job.task_id}")
+                if (actual.get("id") == job.task_id and actual.get("entity_type") == "leads"
+                        and actual.get("entity_id") == job.lead_id and actual.get("is_completed")):
+                    job.state, job.reason = "completed", "completed_externally"
+                    db.commit()
             continue
         if not shop_control_needed(rule.id, snapshot):
             if job.state == "created":
@@ -898,9 +1001,20 @@ def dispatch(db, c, catalog, ids, *, cutover_at, pipelines=None):
             continue
         current = lambda value: (value.get("pipeline_id") == event.after["pipeline_id"]
                                  and applicable(rule, value, catalog)
-                                 and (rule.id != "wants_visit" or not a.field_date(value, 3185681)))
+                                 and (rule.id != "wants_visit" or needs_visit_lookup(value)))
         responsible = int(lead.get("responsible_user_id") or 0)
-        task_text = None
+        task_text = VISIT_LOOKUP_TEXT if rule.id == "wants_visit" else None
+        if rule.id == "wants_visit" and job.state == "planned" and lead["pipeline_id"] == a.SALES:
+            from app.message_templates import all_pages
+            tasks = all_pages(c, "/api/v4/tasks", "tasks", **{
+                "filter[entity_id]":job.lead_id, "filter[entity_type]":"leads"})
+            # A placeholder can be cleared between the native trigger and the event poll.
+            if any(t.get("entity_id") == job.lead_id and t.get("entity_type") == "leads"
+                   and t.get("created_by") == 0 and t.get("created_at", 0) >= event.at
+                   and t.get("text") == VISIT_LOOKUP_TEXT and t.get("task_type_id") == 2 for t in tasks):
+                job.state, job.reason = "preserved", "native_visit_lookup"
+                db.commit()
+                continue
         if rule.id == "promise" and snapshot.get("bindings"):
             try:
                 task_text, due, responsible = promise_details(snapshot, lead, c.settings.promise_users)

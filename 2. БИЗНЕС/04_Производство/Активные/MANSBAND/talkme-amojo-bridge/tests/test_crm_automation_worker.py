@@ -166,6 +166,71 @@ def test_creation_does_not_invent_initial_stage_after_transition(db):
     assert len(list(db.scalars(select(a.TaskExecution))))==1
 
 
+@pytest.mark.parametrize("pipeline,needed", [(a.SALES,False),(a.OFFLINE,True)])
+def test_visit_lookup_technical_date_has_one_owner(pipeline,needed):
+    placeholder = datetime(2001,1,1,tzinfo=a.MSK)
+    lead = {"pipeline_id":pipeline, "custom_fields_values":[
+        {"field_id":3185681,"values":[{"value":int(placeholder.timestamp())}]}]}
+    assert w.needs_visit_lookup(lead) == needed
+
+
+def test_sales_visit_lookup_respects_cutover_and_native_task(db):
+    c=Client();collect(db,c);saved=creation(db,c)
+    c.lead.update(created_at=1000,updated_at=1000,status_id=99)
+    cat=a.Catalog([{"id":a.SALES,"_embedded":{"statuses":[{"id":99,"name":"Хочет прийти","type":0}]}}])
+    w.process_event(db,c,saved,cat,{"wants_visit"})
+    w.dispatch(db,c,cat,{"wants_visit"},cutover_at=1001,pipelines={a.SALES},new_entries_only=True)
+    assert not c.posts
+    c.tasks[77]={"entity_id":55,"entity_type":"leads","task_type_id":2,"text":w.VISIT_LOOKUP_TEXT,
+        "created_by":0,"created_at":1000}
+    w.dispatch(db,c,cat,{"wants_visit"},cutover_at=1000,pipelines={a.SALES},new_entries_only=True)
+    assert not c.posts and db.scalar(select(a.TaskExecution)).state == "preserved"
+
+
+@pytest.mark.parametrize("field",[3185681,3382311])
+def test_date_completes_open_native_lookup_only(db,field):
+    c=Client()
+    c.lead["custom_fields_values"]=[{"field_id":field,"values":[{"value":1797030000}]}]
+    tasks = [w.VISIT_LOOKUP_TEXT, "1. Назначить примерную дату встречи\n2. Поменять этап",
+        w.VISIT_LOOKUP_TEXT, "Уточнить время визита", w.VISIT_LOOKUP_TEXT]
+    for tid,text in enumerate(tasks,1):
+        c.tasks[tid]={"id":tid,"entity_id":55,"entity_type":"leads","task_type_id":2,
+            "created_at":1000,"created_by": 45 if tid==3 else 0,"is_completed":tid==5,"text":text}
+    w.reconcile_visit_lookups(db,c,1000,1000)
+    w.reconcile_visit_lookups(db,c,1000,1100)
+    assert [patch[0]["id"] for patch in c.patches]==[1,2]
+    assert not w.needs_visit_lookup(c.lead)
+
+
+def test_old_lookup_closed_only_after_new_date_event(db):
+    c=Client()
+    c.lead.update(updated_at=1500,custom_fields_values=[{"field_id":3382311,"values":[{"value":1797030000}]}])
+    c.tasks[1]={"id":1,"created_at":900,"entity_id":55,"entity_type":"leads","task_type_id":2,
+        "created_by":0,"is_completed":False,"text":w.VISIT_LOOKUP_TEXT}
+    w.reconcile_visit_lookups(db,c,1000,1500)
+    assert not c.patches
+    c.events=[{"created_at":1400,"entity_id":55,"entity_type":"lead","type":"custom_field_3382311_value_changed"}]
+    w.reconcile_visit_lookups(db,c,1000,1600)
+    assert c.tasks[1]["is_completed"]
+
+
+def test_lookup_kept_when_date_cleared_before_completion(db):
+    c=Client()
+    c.tasks[1]={"id":1,"entity_id":55,"entity_type":"leads","task_type_id":2,
+        "created_at":1000,"created_by":0,"is_completed":False,"text":w.VISIT_LOOKUP_TEXT}
+    current=c.get
+    reads=0
+    def get(path,**params):
+        nonlocal reads
+        if path=="/api/v4/leads/55":
+            reads+=1
+            if reads==1:return dict(c.lead,custom_fields_values=[{"field_id":3185681,"values":[{"value":1797030000}]}])
+        return current(path,**params)
+    c.get=get
+    w.reconcile_visit_lookups(db,c,1,2000)
+    assert not c.patches
+
+
 def test_creation_same_second_does_not_block_verified_transition(db):
     c=Client([event("stage")]);collect(db,c)
     saved=creation(db,c)
@@ -177,12 +242,22 @@ def test_creation_same_second_does_not_block_verified_transition(db):
     assert len(c.posts)==1
 
 
-def test_creation_does_not_plan_transition_only_rule(db):
+@pytest.mark.parametrize("known_date", [False, True])
+def test_wants_visit_on_creation_asks_for_missing_date_only(db, known_date):
     c=Client();collect(db,c);saved=creation(db,c)
     c.lead.update(created_at=1000,updated_at=1000,status_id=99)
     cat=a.Catalog([{"id":a.SALES,"_embedded":{"statuses":[{"id":99,"name":"Хочет прийти","type":0}]}}])
     w.process_event(db,c,saved,cat,frozenset({"wants_visit"}))
-    assert list(db.scalars(select(a.TaskExecution)))==[]
+    if known_date:
+        c.lead["custom_fields_values"] = [{"field_id":3185681,"values":[{"value":1797030000}]}]
+    w.dispatch(db,c,cat,{"wants_visit"},cutover_at=1)
+    assert len(c.posts) == (0 if known_date else 1)
+    if not known_date:
+        c.lead["custom_fields_values"] = [{"field_id":3185681,"values":[{"value":1797030000}]}]
+        w.dispatch(db,c,cat,{"wants_visit"},cutover_at=1)
+        c.tasks[1]["created_at"]=1000
+        w.reconcile_visit_lookups(db,c,1,2000)
+        assert c.tasks[1]["is_completed"]
 
 
 def test_worker_reconciles_lost_post_response_without_resending(db):
@@ -415,21 +490,28 @@ def test_visit_task_only_for_current_store_visit(db,monkeypatch,stage,legacy,pos
     from datetime import timedelta
     Job.__table__.create(db.get_bind())
     monkeypatch.setenv("CALENDARNOTIFY_EXTRA_ENABLED","true")
-    now=datetime(2026,11,18,10,tzinfo=a.MSK)
+    now=datetime(2026,12,10,10,tzinfo=a.MSK)
+    target=now+timedelta(days=2)
     c=Client()
     c.lead.update(status_id=stage,custom_fields_values=[
-        {"field_id":3158921,"values":[{"enum_id":4765787}]},
-        {"field_id":3185681,"values":[{"value":int(now.timestamp())}]}])
-    db.add(Job(lead_id=55,rule_id="legacy-wants_visit",occurrence=now.date().isoformat(),
+        {"field_id":3185681,"values":[{"value":int(target.timestamp())}]}])
+    db.add(Job(lead_id=55,rule_id="legacy-wants_visit",occurrence=target.date().isoformat(),
         due_at=now.astimezone(timezone.utc),state="sent"))
     if legacy:
         c.tasks[77]={"id":77,"entity_id":55,"entity_type":"leads","text":w.OLD_VISIT_TEXT,"task_type_id":2}
     db.commit()
     w.visit_tasks(db,c,now,int(now.timestamp())+1)
     assert not c.posts
+    w.visit_tasks(db,c,now-timedelta(seconds=1),int(now.timestamp())-60)
+    assert not c.posts
     for _ in range(2): w.visit_tasks(db,c,now,int(now.timestamp())-1)
     assert len(c.posts)==posts
-    if posts: assert c.posts[0][0]["complete_till"]==int((now+timedelta(hours=3)).timestamp())
+    if posts:
+        assert c.posts[0][0]["complete_till"] == int(now.timestamp())
+        assert "12.12.2026" in c.posts[0][0]["text"]
+        c.lead["custom_fields_values"] = []
+        w.visit_tasks(db,c,now,int(now.timestamp())-1)
+        assert c.tasks[1]["is_completed"]
 
 
 def test_typed_cutover_ignores_sales_and_cross_pipeline_moves(db):

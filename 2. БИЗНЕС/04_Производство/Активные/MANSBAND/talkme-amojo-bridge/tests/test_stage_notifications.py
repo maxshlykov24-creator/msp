@@ -442,7 +442,7 @@ def test_fortnight_is_14_days_and_order_is_10_moscow():
 def extra_lead(kind='certificate_month',phone='8 (999) 000-00-02'):
     settings=CalendarSettings(extra_enabled=True)
     status,field,_,_,_=CALENDAR_RULES[kind]
-    target={'certificate_month':date(2026,11,29),'certificate_fortnight':date(2026,11,12),'wants_order':date(2026,10,29),'wants_visit':date(2026,10,29)}[kind]
+    target={'certificate_month':date(2026,11,29),'certificate_fortnight':date(2026,11,12),'wants_order':date(2026,10,29),'wants_visit':date(2026,10,31)}[kind]
     data=lead(getattr(settings,status))
     data['custom_fields_values']=[{'field_id':getattr(settings,field),'values':[
         {'value':int(datetime.combine(target,datetime.min.time(),MSK).timestamp())}]}]

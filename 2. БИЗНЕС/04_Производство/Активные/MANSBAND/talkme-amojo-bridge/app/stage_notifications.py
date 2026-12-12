@@ -564,7 +564,7 @@ CALENDAR_RULES = {
     "certificate_month": ("certificate_status", "certificate_until_field", 0, 11, 0),
     "certificate_fortnight": ("certificate_status", "certificate_until_field", -14, 11, 0),
     "wants_order": ("wants_order_status", "approximate_date_field", 0, 10, 0),
-    "wants_visit": ("wants_visit_status", "approximate_date_field", 0, 10, 0),
+    "wants_visit": ("wants_visit_status", "approximate_date_field", -2, 10, 0),
 }
 CERTIFICATE_KINDS = {"certificate_month", "certificate_fortnight"}
 EXTRA_KINDS = CERTIFICATE_KINDS | {"wants_order", "wants_visit"}

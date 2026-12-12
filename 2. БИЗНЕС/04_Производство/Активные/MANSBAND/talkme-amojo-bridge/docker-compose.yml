@@ -36,7 +36,7 @@ services:
     command: uvicorn app.main:app --host 0.0.0.0 --port 8080
 
   reminders:
-    image: talkme-amojo-bridge-reminders:collection100-status-20261204
+    image: talkme-amojo-bridge-reminders:visit-date-completion-20261212
     extra_hosts:
       - "api.telegram.org:149.154.167.220"
     build: .
@@ -45,6 +45,7 @@ services:
       - .env
       - .env.reminders
     environment:
+      CRM_AUTOMATION_SALES_VISIT_LOOKUP_LIVE_FROM: "1797069793"
       DATABASE_URL: postgresql+psycopg2://bridge:bridge@db:5432/bridge
     ports:
       - "127.0.0.1:19081:8080"
