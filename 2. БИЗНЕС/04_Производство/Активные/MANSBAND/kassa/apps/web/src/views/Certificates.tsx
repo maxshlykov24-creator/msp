@@ -93,7 +93,7 @@ function ReviewDialog({row, admin, close, saved}: {
         </Field>
         {!admin && <p className="text-sm text-mute">Сведения сохранятся для администратора, который подтверждает остаток или закрывает сверку.</p>}
         {error && <p role="alert" className="text-red-300">{error}</p>}
-        <button className="btn btn-primary" type="submit" disabled={busy || evidence.trim().length < 3 || (confirmation && !(issuedAt && validFrom && validUntil && type && nominal && balance))}>{busy ? "Сохранение…" : "Сохранить результат"}</button>
+        <Button type="submit" disabled={busy || evidence.trim().length < 3 || (confirmation && !(issuedAt && validFrom && validUntil && type && nominal && balance))}>{busy ? "Сохранение…" : "Сохранить результат"}</Button>
       </>}
     </form>
   </Modal>;
