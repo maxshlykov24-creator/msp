@@ -7,7 +7,9 @@ from app import campaign as m
 from app.reservation_reminders import ReminderEvent
 
 @pytest.fixture
-def db():
+def db(monkeypatch):
+    # Historical multi-channel scenarios were exercised before the MAX-only cutover.
+    monkeypatch.setattr(m, 'now', lambda: datetime(2026, 12, 11, 9, tzinfo=timezone.utc))
     engine=create_engine('sqlite://')
     m.Base.metadata.create_all(engine,tables=m.TABLES+[ReminderEvent.__table__])
     with Session(engine) as session:yield session

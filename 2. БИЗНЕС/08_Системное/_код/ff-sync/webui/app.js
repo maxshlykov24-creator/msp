@@ -1899,7 +1899,7 @@ function asmSupplyHtml(sup, rows) {
 }
 
 function renderSyncHealth(rows) {
-  const labels = { fbs: "Заказы FBS", fbo: "Заказы FBO", statuses: "Статусы FBS", supplies: "Поставки WB" };
+  const labels = { fbs: "Заказы FBS", fbo: "Заказы FBO", statuses: "Статусы FBS", supplies: "Поставки WB", ms_fbs: "МойСклад FBS", ms_fbo: "МойСклад FBO" };
   rows = rows || [];
   const errors = rows.filter((r) => r.error).length;
   const stale = rows.filter((r) => !r.error && r.stale).length;
@@ -2806,6 +2806,13 @@ $("kizSend").onclick = async () => {
       body: JSON.stringify({ gtin_checked: manualGtin, scan_trace: { version: 146, events: kizTrace }, codes: kizState.codes, assignments: kizState.codes.filter((code) => kizState.assignments[code] != null).map((code) => ({ code, product_id: kizState.assignments[code] })) }),
     });
     const row = state.asm.find((r) => r.id === kizState.id);
+    if (res.state === "validation_in_process") {
+      kizState.canSubmit = false;
+      kizState.refreshOnClose = true;
+      $("kizRefresh").hidden = false;
+      say($("kizMsg"), (res.notes || []).join(" ") || "Ожидает подтверждения Ozon.");
+      return;
+    }
     if (row) row.marks = res.sent;
     const btn = document.querySelector('button[data-kiz="' + kizState.id + '"]');
     if (btn) {

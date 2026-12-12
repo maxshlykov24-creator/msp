@@ -516,7 +516,7 @@ def sync_health(client_id=None, marketplace=""):
             continue
         if marketplace and cab["marketplace"] != marketplace:
             continue
-        streams = ["fbs", "fbo", "statuses"] + (["supplies"] if cab["marketplace"] == "wb" else [])
+        streams = ["fbs", "fbo", "statuses", "ms_fbs", "ms_fbo"] + (["supplies"] if cab["marketplace"] == "wb" else [])
         for stream in streams:
             data = json.loads(saved.get("sync:%s:%s" % (cab["id"], stream)) or "{}")
             age = None

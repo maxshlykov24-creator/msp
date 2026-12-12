@@ -552,7 +552,6 @@ def run(client_id=None, blocking=True):
 
 def _run(client_id=None):
     ensure_projects()
-    start = since_days(3)
     created = 0
     for cab in list_cabinets():
         if not cab["active"] or not cab["token"]:
@@ -562,23 +561,52 @@ def _run(client_id=None):
         client = get_client_by_id(cab["client_id"])
         if not client or not client["ms_counterparty_id"]:
             continue
-        try:
-            if cab["marketplace"] == "wb":
-                created += handle_wb_fbs(client, cab, pull_wb_fbs(cab["token"], start))
-                created += handle_wb_fbo(client, cab, pull_wb_fbo(cab["token"], start))
-            elif cab["marketplace"] == "ozon":
-                headers = ozon_headers(cab["client_id_ext"], cab["token"])
-                for kind, path in (("fbs", "/v4/posting/fbs/list"), ("fbo", "/v3/posting/fbo/list")):
-                    try:
-                        attempt = now_iso()
-                        window = ozon_since(cab["id"], kind, orders=True)
-                        posts = ozon_list(OZON_BASE + path, headers, window, strict=True)
-                        created += handle_ozon(client, cab, kind, posts)
-                        set_setting("orders:%s:%s:success" % (cab["id"], kind), attempt)
-                    except Exception as exc:
-                        print("кабинет %s Ozon %s сбой: %s" % (cab["id"], kind, exc))
-        except Exception as exc:
-            print("кабинет %s сбой: %s" % (cab["id"], exc))
+        if cab["marketplace"] not in ("wb", "ozon"):
+            continue
+        for kind in ("fbs", "fbo"):
+            stream = "ms_" + kind
+            attempt = now_iso()
+            try:
+                if cab["marketplace"] == "wb":
+                    pull, handle = (pull_wb_fbs, handle_wb_fbs) if kind == "fbs" else (pull_wb_fbo, handle_wb_fbo)
+                    window = since_days(3)
+                    success = get_setting("orders:%s:%s:success" % (cab["id"], kind))
+                    if success:
+                        window = min(window, datetime.fromisoformat(success.replace("Z", "+00:00")) - timedelta(days=1))
+                    rows = pull(cab["token"], window, strict=True)
+                    if kind == "fbs":
+                        rows = filter_wb_fbs(client, rows)
+                    else:
+                        rows = [r for r in rows if not r.get("isCancel")]
+                    created += handle(client, cab, rows)
+                    ids = [str(r["id"] if kind == "fbs" else r["srid"]) for r in rows]
+                else:
+                    window = ozon_since(cab["id"], kind, orders=True)
+                    path = "/v4/posting/fbs/list" if kind == "fbs" else "/v3/posting/fbo/list"
+                    rows = ozon_list(OZON_BASE + path, ozon_headers(cab["client_id_ext"], cab["token"]), window, strict=True)
+                    rows = [r for r in rows if r.get("status") not in ("cancelled", "canceled")
+                            and ozon_fbs_served(client, kind, r)]
+                    created += handle_ozon(client, cab, kind, rows)
+                    ids = [r["posting_number"] for r in rows]
+                # Список прочитан полностью. Непривязанные позиции остаются в orders_log.
+                set_setting("orders:%s:%s:success" % (cab["id"], kind), attempt)
+                confirmed = 0
+                with closing(connect()) as db:
+                    for i in range(0, len(ids), 300):
+                        chunk = ids[i:i + 300]
+                        holes = ",".join("?" for _ in chunk)
+                        confirmed += db.execute(
+                            "SELECT count(*) FROM orders_log WHERE cabinet_id=? AND result='ok' AND "
+                            "coalesce(ms_order_id,'')!='' AND ext_order_id IN (" + holes + ")", [cab["id"], *chunk]
+                        ).fetchone()[0]
+                pending = len(ids) - confirmed
+                issue = "Требуют сопоставления или сверки: %d" % pending if pending else ""
+                record_sync(cab["id"], stream, issue, confirmed)
+            except Exception as exc:
+                record_sync(cab["id"], stream, str(exc))
+                print("кабинет %s %s сбой: %s" % (cab["id"], stream, exc))
+
+
     print("заказов создано: %s" % created)
     return created
 

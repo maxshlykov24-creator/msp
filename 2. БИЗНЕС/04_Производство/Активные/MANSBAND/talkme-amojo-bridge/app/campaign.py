@@ -4,6 +4,7 @@ At-most-once provider claims; ambiguous outcomes require operator reconciliation
 Campaign identity survives template changes and CRM pipeline movement.
 """
 from __future__ import annotations
+from collections import Counter, defaultdict
 import csv
 import hashlib
 import io
@@ -51,7 +52,7 @@ DEAL_ROUTING = 'collection-deal-routing'
 NATIVE_TEXT = 'campaign_deal_text'
 
 def account_halt(db):
-    row=db.get(Control,'campaign-halt')
+    row=db.get(Control,'campaign-halt',populate_existing=True)
     if row and row.data.get('reason')=='channel_not_active':return None
     return row
 
@@ -92,7 +93,7 @@ def outbound_account(db, stamp):
     channel = ((routing.data.get('channels') or {}).get('max') or {}) if routing else {}
     account = channel.get('channel')
     configured = ReminderSettings().max_channel
-    if not account or not channel.get('source') or not channel.get('bot') or (configured and configured != account):
+    if not account or not (routing.data.get('enabled') or routing.data.get('test_lead_id')) or not channel.get('source') or not channel.get('bot') or (configured and configured != account):
         return ''
     return account
 
@@ -135,7 +136,7 @@ class Recipient(Base):
     state: Mapped[str] = mapped_column(String(32), default='prepared')
     reason: Mapped[str] = mapped_column(String(100), default='')
     snapshot: Mapped[dict] = mapped_column(JSON)
-    due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    due_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: now())
     sent_at: Mapped[datetime|None] = mapped_column(DateTime(timezone=True), nullable=True)
     replied_at: Mapped[datetime|None] = mapped_column(DateTime(timezone=True), nullable=True)
     classification: Mapped[str] = mapped_column(String(30), default='')
@@ -152,7 +153,7 @@ class Part(Base):
     message_id: Mapped[str] = mapped_column(String(100), default='', index=True)
     crm_id: Mapped[str] = mapped_column(String(100), unique=True)
     reason: Mapped[str] = mapped_column(String(100), default='')
-    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: now())
 
 class ResponseEvent(Base):
     __tablename__ = 'campaign_response'
@@ -171,7 +172,7 @@ class Notification(Base):
     id: Mapped[str] = mapped_column(String(100), primary_key=True)
     body: Mapped[str] = mapped_column(String(4000))
     sent: Mapped[bool] = mapped_column(Boolean, default=False)
-    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: now())
 
 class Purchase(Base):
     __tablename__ = 'campaign_purchase'
@@ -294,6 +295,13 @@ def record_messages(db,body):
         if incoming_phone:
             identity_ids.append(identity_key(str(m.get('chatType'))+':phone',incoming_phone))
         candidate_ids=set(db.scalars(select(Identity.recipient_id).where(Identity.id.in_(identity_ids))))
+        category = classify(m.get('text'))
+        account = outbound_account(db, now()) if category=='unsubscribe' else None
+        verified_optout = (account and account==m.get('channelId') and m.get('chatType')=='max'
+                           and bool(incoming_phone) and 10 <= len(phone(incoming_phone)) <= 15)
+        if verified_optout:
+            candidate_ids.update(db.scalars(select(Recipient.id).where(Recipient.campaign==CAMPAIGN,
+                                 Recipient.person==key(incoming_phone))))
         candidate_ids.update(db.scalars(select(Recipient.id).where(Recipient.test==True)))
         for j in db.scalars(select(Recipient).where(Recipient.id.in_(candidate_ids))):
             started=db.scalar(select(Part).where(Part.recipient_id==j.id,Part.kind=='text',or_(
@@ -301,17 +309,20 @@ def record_messages(db,body):
                 (Part.state=='inflight') & (Part.reason==NATIVE_TEXT),
                 (Part.state=='absent') & Part.reason.in_(ADDRESS_ERRORS),
             )).order_by(Part.at))
-            if not started or stamp<aware(started.at): continue
-            for position,route in enumerate(j.snapshot['routes']):
+            if verified_optout and j.person==key(incoming_phone):
+                matches.append(j)
+                continue
+            if (not started or stamp<aware(started.at)) and category!='unsubscribe': continue
+            for position,route in enumerate(j.snapshot.get('routes') or []):
                 ids={str(v) for v in route['recipient'].values()} | {route.get('resolved_chat_id','')}
                 # The first reply can reach us before the outgoing webhook resolves the messenger chat ID.
-                same_native_phone=(started.reason==NATIVE_TEXT and position==started.position
+                same_native_phone=(started and started.reason==NATIVE_TEXT and position==started.position
                                    and bool(incoming_phone) and key(incoming_phone)==j.person)
                 if (route['channelId']==m.get('channelId') and route['transport']==m.get('chatType')
                         and (str(m.get('chatId')) in ids or same_native_phone)):
                     matches.append(j);break
         if len(matches)!=1: continue
-        j=matches[0]; category=classify(m.get('text'))
+        j=matches[0]
         db.refresh(j,with_for_update=True)
         if db.get(ResponseEvent,mid):
             db.commit()
@@ -345,7 +356,7 @@ def bad_contact(db, j, p, code='BAD_CONTACT'):
         return 'halt'
 
     p.state = 'absent'
-    if j.replied_at or db.get(Control, 'unsubscribe-'+j.person):
+    if j.replied_at or j.classification in ('refusal','unsubscribe') or db.get(Control, 'unsubscribe-'+j.person):
         j.state, j.reason = 'reply_handoff', ''
     elif (j.state in ('pending','inflight') or
           (j.state == 'attention' and j.reason in ('provider_bad_contact','provider_confirmation_missing',
@@ -451,8 +462,25 @@ def campaign_talk_matches(talk, j, route):
             and talk.get('contact_id')==j.contact_id and ORIGINS.get(talk.get('origin'))==route['transport']
             and talk.get('source_id')==route.get('deal_source_id'))
 
+def pending_account_restrictions(db):
+    from app.reservation_reminders import ReminderEvent
+    acknowledged = select(Control.id).where(Control.id == 'restriction-seen-' + ReminderEvent.key).exists()
+    return select(ReminderEvent.key).join(Part, Part.message_id==ReminderEvent.message_id).join(
+        Recipient, Recipient.id==Part.recipient_id).where(Recipient.campaign==CAMPAIGN,
+        ReminderEvent.status=='error', ReminderEvent.error_code.in_(ACCOUNT_ERRORS), ~acknowledged).distinct()
+
+
 def reconcile(db, c=None):
     from app.reservation_reminders import ReminderEvent
+    # Capture restrictions even if an earlier confirmation already closed the part.
+    restrictions = list(db.scalars(pending_account_restrictions(db)))
+    if restrictions:
+        if not account_halt(db):
+            row = db.get(Control,'campaign-halt') or Control(id='campaign-halt')
+            row.data={'reason':'asynchronous_provider_restriction','at':now().isoformat()}
+            db.add(row)
+        db.add_all(Control(id='restriction-seen-'+k, data={'at':now().isoformat()}) for k in restrictions)
+        db.commit()
     for j in db.scalars(select(Recipient).where(Recipient.state=='crm_inflight')):
         stamp=j.snapshot.get('crm_claim_at')
         if stamp and now()-datetime.fromisoformat(stamp)>timedelta(minutes=5):stop(db,j,'crm_creation_requires_reconciliation')
@@ -642,7 +670,7 @@ def send_part(db,j,c,position,kind,asset):
         routes = j.snapshot.get('routes') or []
         if not 0 <= position < len(routes) or not account or routes[position].get('transport') != 'max' or routes[position].get('channelId') != account:
             return 'halt'
-    if j.replied_at or db.get(Control,'unsubscribe-'+j.person):
+    if j.replied_at or j.classification in ('refusal','unsubscribe') or db.get(Control,'unsubscribe-'+j.person):
         j.state='reply_handoff';db.commit();return 'halt'
     other=db.scalar(select(Part).where(Part.recipient_id==j.id,Part.kind=='text',Part.position!=position,Part.state!='absent'))
     if other:return 'halt'
@@ -717,7 +745,7 @@ def send_part(db,j,c,position,kind,asset):
             return 'halt'
     if kind == 'text' and position > 0:
         db.refresh(j)
-        if j.replied_at or db.get(Control,'unsubscribe-'+j.person):
+        if j.replied_at or j.classification in ('refusal','unsubscribe') or db.get(Control,'unsubscribe-'+j.person):
             j.state, j.reason = 'reply_handoff', ''
             db.commit()
             return 'halt'
@@ -746,8 +774,8 @@ def send_part(db,j,c,position,kind,asset):
     # Serialize the claim with replies. Flush native routing evidence before refreshing.
     db.flush()
     db.refresh(j, with_for_update=True)
-    if (j.replied_at or db.get(Control,'unsubscribe-'+j.person) or account_halt(db) or offer_closed(now())
-            or j.state not in ('prepared','photo_ready')):
+    if (j.replied_at or j.classification in ('refusal','unsubscribe') or db.get(Control,'unsubscribe-'+j.person) or account_halt(db) or offer_closed(now())
+            or j.state not in ('prepared','photo_ready') or db.scalar(pending_account_restrictions(db).limit(1))):
         db.rollback()
         return 'halt'
     p=Part(recipient_id=j.id,position=position,kind=kind,state='inflight',reason=NATIVE_TEXT if bot else '',
@@ -902,8 +930,64 @@ def handle_replies(db,c):
         j.moved = actual.get('pipeline_id')==9601214
         db.commit()
 
+def delivery_results(db, jobs, parts, stamp):
+    from app.reservation_reminders import ReminderEvent
+    ids = {p.message_id for p in parts if p.message_id}
+    delivered = set(db.scalars(select(ReminderEvent.message_id).where(
+        ReminderEvent.message_id.in_(ids), ReminderEvent.status.in_(('delivered','read'))))) if ids else set()
+    unsubscribed = set(db.scalars(select(Control.id).where(Control.id.startswith('unsubscribe-'))))
+    by_person = defaultdict(list)
+    for p in parts:
+        by_person[p.recipient_id].append(p)
+    outcomes, text_receipts = {}, set()
+    for j in jobs:
+        attempts = by_person[j.id]
+        sent = {p.kind for p in attempts if p.state=='sent'}
+        proof = {p.kind for p in attempts if p.message_id in delivered}
+        if 'text' in proof:
+            text_receipts.add(j.id)
+        if j.classification=='unsubscribe' or 'unsubscribe-'+j.person in unsubscribed:
+            outcome = 'unsubscribe'
+        elif j.classification=='refusal':
+            outcome = 'refusal'
+        elif {'text','photo'} <= proof:
+            outcome = 'bundle_delivered'
+        elif {'text','photo'} <= (sent | proof):
+            outcome = 'bundle_sent_delivery_unconfirmed'
+        elif sent or proof or j.sent_at:
+            outcome = 'partial_bundle'
+        elif j.state in ('excluded','duplicate','unreachable'):
+            outcome = j.state
+        elif j.state=='attention' or attempts or j.state in BUNDLE_STATES or j.replied_at:
+            outcome = 'requires_review'
+        else:
+            outcome = 'offer_ended_untouched' if offer_closed(stamp) else 'untouched'
+        outcomes[j.id] = outcome
+    return outcomes, text_receipts
+
+
+def route_preview(j, account, attempted, global_reason, stamp, unsubscribed):
+    plan = outbound_routes(j, account)
+    allowed = plan[0][1]['transport'] if plan and account else None
+    if j.classification in ('refusal','unsubscribe') or j.replied_at or j.person in unsubscribed:
+        reason = 'recipient_declined_or_replied'
+    elif j.state not in ('queued','prepared') or j.sent_at:
+        reason = j.reason or j.state
+    elif attempted:
+        reason = 'prior_attempt_check'
+    elif offer_closed(stamp):
+        reason = 'offer_expired'
+    elif not j.snapshot.get('enriched'):
+        reason = 'awaiting_identity_check'
+    elif not allowed:
+        reason = 'collection_route_unavailable'
+    else:
+        reason = j.reason or 'awaiting_dispatch_checks'
+    return {'candidate_channel':allowed,'recipient_reason':reason,'campaign_hold':global_reason}
+
+
 def detailed_report(db, tests=False, day=None):
-    jobs=list(db.scalars(select(Recipient).where(Recipient.test==tests,Recipient.segment.between(1,6))))
+    jobs=list(db.scalars(select(Recipient).where(Recipient.campaign==CAMPAIGN,Recipient.test==tests,Recipient.segment.between(1,6))))
     if day:
         jobs=[j for j in jobs if j.sent_at and aware(j.sent_at).astimezone(MSK).date()==day]
     ids={j.id for j in jobs}
@@ -920,7 +1004,9 @@ def detailed_report(db, tests=False, day=None):
             by_channel[transport]=by_channel.get(transport,0)+1
     purchases=list(db.scalars(select(Purchase).where(Purchase.recipient_id.in_(ids)))) if ids else []
     purchases=[p for p in purchases if p.evidence.get('active',True)]
-    return {'recipients':len(jobs),'text_sent':len(text_sent),'complete':complete,
+    outcomes, receipts = delivery_results(db, jobs, parts, now())
+    return {'outcomes':dict(Counter(outcomes.values())), 'text_delivered_or_read':len(receipts),
+        'offer_closed':offer_closed(now()), 'recipients':len(jobs),'text_sent':len(text_sent),'complete':complete,
         'partial':len(text_sent)-complete,'replied':sum(bool(j.replied_at) for j in jobs),
         'reply_activity_today':len(set(db.scalars(select(ResponseEvent.recipient_id).where(ResponseEvent.recipient_id.in_(ids),ResponseEvent.at>=datetime.combine(now().astimezone(MSK).date(),datetime.min.time(),MSK))))),
         'responses':{v:sum(j.classification==v for j in jobs) for v in ('interest','refusal','unsubscribe','review')},
@@ -953,7 +1039,7 @@ def sync_reply_notes(db,c):
 
 
 def report(db,tests=False):
-    jobs=list(db.scalars(select(Recipient).where(Recipient.test==tests,Recipient.segment.between(1,6))))
+    jobs=list(db.scalars(select(Recipient).where(Recipient.campaign==CAMPAIGN,Recipient.test==tests,Recipient.segment.between(1,6))))
     counts={s:sum(j.state==s for j in jobs) for s in {'complete','attention','pending','prepared','reply_handoff'}}
     counts.update(recipients=len(jobs),text_sent=sum(bool(j.sent_at) for j in jobs),replied=sum(bool(j.replied_at) for j in jobs))
     counts['responses']={s:sum(j.classification==s for j in jobs) for s in ('interest','refusal','unsubscribe','review')}
@@ -1363,8 +1449,6 @@ def production_tick(db,c,asset):
         if time.monotonic()-started>15:break
     if not production_enabled(db) or account_halt(db):return
     local=now().astimezone(MSK)
-    if local.date()>date(2026,12,31):
-        notice(db,'offer-expired','MANSBAND · Очередь остановлена\nСрок исходных шаблонов закончился. Нужны новые утверждённые тексты и изображение.');return
     segment = active_segment(db)
     if segment is None:return
     cap = day_budget(db, segment, local)
@@ -1374,7 +1458,7 @@ def production_tick(db,c,asset):
     if pending or provider_retry_at(db, local):return
     first=db.get(Control,'segment-start-1')
     account = outbound_account(db, local)
-    if account == '':return
+    if account is not None and (not account or not db.get(Control,DEAL_ROUTING).data.get('enabled')):return
     pilot_day=account is None and segment==1 and (not first or first.data['day']==local.date().isoformat())
     used, channels = daily_usage(db,local)
     limits = channel_budgets(db,local)
@@ -1393,7 +1477,7 @@ def production_tick(db,c,asset):
         j.state, j.reason = 'attention', 'collection_route_unavailable'
         db.commit()
         return
-    if j.replied_at or db.get(Control, 'unsubscribe-'+j.person):
+    if j.replied_at or j.classification in ('refusal','unsubscribe') or db.get(Control, 'unsubscribe-'+j.person):
         j.state = 'reply_handoff'
         db.commit()
         return
@@ -1528,7 +1612,7 @@ class QueueCommand(BaseModel):
 def queue_status(state: str='', page: int=1, segment: int=0, search: str=''):
     if page<1 or page>1000 or segment not in range(7) or len(search)>100:raise HTTPException(400)
     with get_session_factory()() as db:
-        base=select(Recipient).where(Recipient.test==False,Recipient.segment.between(1,6))
+        base=campaign_queue()
         query=base
         if state=='buyers':
             live_purchases=select(Purchase.recipient_id).where(or_(Purchase.evidence['active'].as_boolean()==True,Purchase.evidence['active'].as_boolean().is_(None)))
@@ -1566,6 +1650,9 @@ def queue_status(state: str='', page: int=1, segment: int=0, search: str=''):
         for n,count,sent,done,attention,existing,checked in grouped:
             segments.append({'segment':n,'total':count,'sent':sent,'processed':done,'attention':attention,'existing':existing,'checked':checked})
         ctl=db.get(Control,'production');queue_mode,halt_reason,status=queue_condition(db)
+        account = outbound_account(db, now())
+        excluded_keys = set(db.scalars(select(Control.id).where(Control.id.in_(['unsubscribe-'+j.person for j in jobs]))))
+        unsubscribed = {j.person for j in jobs if 'unsubscribe-'+j.person in excluded_keys}
         start=(ctl.data.get('start_day') if ctl else None)
         local=now().astimezone(MSK)
         day=max(local.date(),date.fromisoformat(start)) if start else local.date()
@@ -1586,7 +1673,8 @@ def queue_status(state: str='', page: int=1, segment: int=0, search: str=''):
             'halt_reason':halt_reason,'segments':segments,'total':total,'page_size':50,
             'channel_usage':channels,'channel_budgets':channel_budgets(db,local),'purchase_sync_fresh':purchase_sync_fresh(db),
             'purchase_coverage':'Касса: оплаченные проведённые документы МойСклад. Продажи вне кассы требуют сверки.',
-            'items':[{'id':j.id,'name':j.snapshot.get('name') or '',
+            'items':[{'id':j.id,'route_preview':route_preview(j,account,j.id in attempted,
+                          halt_reason or ('paused' if queue_mode=='paused' else None),local,unsubscribed),'name':j.snapshot.get('name') or '',
                 'phone_tail':str(j.snapshot.get('phone') or '')[-4:],
                 'segment':j.segment,'state':j.state,'reason':j.reason,'lead_id':j.lead_id,'contact_id':j.contact_id,'matched_contact_ids':j.snapshot.get('matched_contact_ids',[]),
                 'can_exclude':j.id not in attempted,'can_classify':bool(j.replied_at),

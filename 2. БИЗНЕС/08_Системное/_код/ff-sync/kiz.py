@@ -306,6 +306,21 @@ def _ozon_exemplar(ex):
     return body
 
 
+def _ozon_fields_note(prod, body):
+    marks = {m["mark_type"] for m in body["marks"]}
+    fields = {
+        "is_gtd_needed": bool(body.get("gtd") or body.get("is_gtd_absent")),
+        "is_rnpt_needed": bool(body.get("rnpt") or body.get("is_rnpt_absent")),
+        "is_weight_needed": bool(body.get("weight")),
+        "is_jw_uin_needed": "jw_uin" in marks,
+        "is_imei_needed": "imei" in marks,
+        "is_seal_number_needed": "seal_number" in marks,
+    }
+    absent = [field for field, value in prod.items() if value is True and field.endswith("_needed")
+              and field != "is_mandatory_mark_needed" and not fields.get(field)]
+    return "Заполни реквизиты экземпляра в Ozon: " + ", ".join(absent) if absent else ""
+
+
 def _ozon_state(row, cab):
     r = req("POST", OZON_STATUS, headers=ozon_headers(cab["client_id_ext"], cab["token"]),
             json={"posting_number": row["ext_id"]})
@@ -506,6 +521,9 @@ def _ozon_submit(row, cab, codes, assignments=None):
             for mark in body["marks"]:
                 if mark["mark_type"] == "mandatory_mark":
                     previous.add(wb_marks.identity(mark["mark"]))
+            note = _ozon_fields_note(prod, body)
+            if note:
+                raise KizError((item.get("article") or str(prod["product_id"])) + ": " + note)
             code = assigned.get((int(prod["product_id"]), str(ex["exemplar_id"])))
             if code:
                 body["marks"] = [m for m in body["marks"] if m["mark_type"] != "mandatory_mark"]
@@ -640,7 +658,7 @@ def wb_dispatch_gap(rows, stage="preflight", attempt=None):
                     continue
                 decision = field.get("decision")
                 if decision not in ("optional", "filled") and not (
-                    field.get("key") == "uin" and decision in ("uinValid",)
+                    field.get("key") == "uin" and decision in ("uinMaySell", "deadlineExceeded")
                 ):
                     problems.append("%s: проверь реквизит %s в кабинете WB (%s)." %
                                     (who, field.get("key") or "без названия", decision or "нет статуса"))
@@ -725,7 +743,17 @@ def missing_mark_note(rows, moved=None):
                 if note:
                     wrong.append('%s: %s' % (row['ext_id'], note))
             codes = [m["code"] for m in remote.get("_remote_marks", [])]
-            issue = wb_marks.other_assignments(row, codes, normalize_wb_code)
+            units = [wb_marks.identity(normalize_wb_code(code)) for code in codes]
+            issue = "Один КиЗ указан у нескольких экземпляров." if len(units) != len(set(units)) else ""
+            issue = issue or wb_marks.other_assignments(row, codes, normalize_wb_code)
+            for prod in remote.get("_remote_products") or []:
+                for ex in prod["exemplars"]:
+                    issue = issue or _ozon_fields_note(prod, _ozon_exemplar(ex))
+            expected_gtin = {p["article"]: p.get("gtin") for p in remote["products"] if p.get("gtin")}
+            for mark in remote.get("_remote_marks") or []:
+                expected = expected_gtin.get(mark["article"])
+                if expected and gtin_pairs.digits14(expected) != gtin_pairs.digits14(mark["gtin"]):
+                    issue = issue or "GTIN экземпляра расходится с артикулом " + mark["article"]
             reserved = wb_marks.reservation(row)
             observed = remote.get("_remote_products") or []
             if reserved:

@@ -390,11 +390,13 @@ def send_ozon(client_id_ext, token, warehouse_id, items):
     if r.status_code != 200:
         raise Stop("запись Ozon %s %s" % (r.status_code, (r.text or "")[:180]))
     result = r.json().get("result") or []
-    if {str(x.get("offer_id")) for x in result} != {str(x["offer"]) for x in items}:
+    if (not isinstance(result, list) or len(result) != len(items) or
+            {str(x.get("offer_id")) for x in result} != {str(x["offer"]) for x in items}):
         raise Stop("Ozon вернул неполное подтверждение записи")
     bad = []
     for row in result:
-        if not row.get("updated"):
+        if (row.get("updated") is not True or row.get("errors") or
+                str(row.get("warehouse_id", warehouse_id)) != str(warehouse_id)):
             bad.append("%s: %s" % (row.get("offer_id"), row.get("errors")))
     if bad:
         raise Stop("Ozon не принял: %s" % "; ".join(bad)[:300])

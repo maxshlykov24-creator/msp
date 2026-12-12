@@ -88,6 +88,21 @@ class TestCdekAmo(unittest.TestCase):
         self.assertEqual(m.normalized(m.DATE, m.fields(self.lead())[m.DATE]), '2026-12-01')
         self.batch()
         self.assertEqual(len(self.api.writes), 2)
+    def test_poll_checkpoint_and_missing_track_coverage(self):
+        self.lead()['custom_fields_values'] = [
+            {'field_id': m.SHIPPING_METHOD, 'values': [{'value': 'СДЭК'}]}]
+        result = self.batch()
+        self.assertEqual(m.get('missing_tracks'), [100])
+        slot = result['at'] // m.POLL_SECONDS
+        m.record_poll(slot, result)
+        m.record_poll(slot, result)
+        self.assertEqual(len(m.poll_status()['history']), 1)
+        with patch.object(m.time, 'time', return_value=result['at'] + 1800):
+            self.assertTrue(m.poll_status()['overdue'])
+        self.lead()['custom_fields_values'][0]['values'][0]['value'] = 'Самовывоз'
+        self.batch()
+        self.assertEqual(m.get('missing_tracks'), [])
+
     def test_legacy_and_lost_remain_in_stage(self):
         self.car.data = order('DELIVERED', [1])
         m.put('hold:100', TRACK)

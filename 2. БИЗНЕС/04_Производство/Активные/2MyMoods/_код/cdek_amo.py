@@ -40,6 +40,9 @@ HANDOVER_CHANNELS = {23495411: 'com.wazzup24.wz', 23495409: 'com.wazzup24-1',
 MSK = dt.timezone(dt.timedelta(hours=3))
 ROOT = Path(os.environ.get('CDEK_AMO_STATE', '/var/lib/2my-cdek/amo'))
 UID = r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
+POLL_SECONDS = 15 * 60
+SHIPPED = 88727602
+SHIPPING_METHOD = 928941
 CRM_GATE = threading.Lock()
 next_crm_request = 0.0
 
@@ -148,7 +151,16 @@ def source(lead):
     return str(vals[0].get('value') or '').strip() if len(vals) == 1 else ('#ambiguous' if vals else '')
 
 
-def open_shipments(api, stages):
+def missing_shipment_track(lead):
+    if lead.get('status_id') != SHIPPED or source(lead):
+        return False
+    methods = [str(v.get('value') or '').strip().casefold()
+               for f in lead.get('custom_fields_values') or [] if f.get('field_id') == SHIPPING_METHOD
+               for v in f.get('values') or []]
+    return any('сдэк' in val or 'cdek' in val for val in methods)
+
+
+def open_shipments(api, stages, missing=None):
     query = [(f'filter[statuses][{i}][{k}]', v) for i, s in enumerate(stages)
              for k, v in [('pipeline_id', SALES), ('status_id', s)]]
     q = urllib.parse.urlencode(query)
@@ -160,8 +172,11 @@ def open_shipments(api, stages):
             if lead.get('pipeline_id') != SALES or lead.get('status_id') not in stages:
                 raise SyncError('crm_filter_mismatch')
             number = source(lead)
-            if active(lead) and number:
-                rows[lead['id']] = number
+            if active(lead):
+                if number:
+                    rows[lead['id']] = number
+                elif missing is not None and missing_shipment_track(lead):
+                    missing.append(lead['id'])
         if not (data.get('_links') or {}).get('next') and len(group) < 250:
             return rows
     raise SyncError('incomplete_sales_scan')
@@ -541,7 +556,8 @@ def batch(api, carrier, stages, hourly, apply):
                         and all(normalized(k, vals.get(k)) == v for k, v in managed_values(saved.get('owned', {})).items())):
                     settled.add(lid)
     needs_index = hourly or any(lid not in settled and active(l) and source(l) for lid, l in candidates.items())
-    indexed = open_shipments(api, stages) if needs_index else {}
+    missing = []
+    indexed = open_shipments(api, stages, missing) if needs_index else {}
     dup = {n for n, count in collections.Counter(indexed.values()).items() if count > 1}
     for lid, number in indexed.items():
         if any(other != lid and s.get('number') == number and s.get('stage') == WON for other, s in watched.items()):
@@ -585,7 +601,28 @@ def batch(api, carrier, stages, hourly, apply):
     result = {'at': int(time.time()), 'checked': len(ids), 'actions': dict(counts), 'issues': issues}
     if apply:
         put('last_hour' if hourly else 'last_event', result)
+        if hourly:
+            put('missing_tracks', sorted(missing))
     return result
+
+def record_poll(slot, result):
+    # The worker owns an exclusive lock. Commit the checkpoint and its evidence together.
+    with database() as db:
+        row = db.execute("select v from kv where k='poll_history'").fetchone()
+        history = json.loads(row[0]) if row else []
+        history = [item for item in history if item['slot'] != slot]
+        history.append({'slot': slot, 'at': result['at'], 'checked': result['checked'],
+                        'issues': len(result['issues'])})
+        db.executemany('insert or replace into kv values (?,?)',
+                       [('poll_history', json.dumps(history[-96:])), ('completed_poll', json.dumps(slot))])
+
+
+def poll_status():
+    history = get('poll_history', [])
+    return {'interval_seconds': POLL_SECONDS, 'history': history[-8:],
+            'overdue': not history or time.time() - history[-1]['at'] >= 2 * POLL_SECONDS,
+            'missing_tracks': get('missing_tracks', [])}
+
 
 def printed(carrier, uid, kind):
     """Keep only the carrier job reference. Serve PDF bytes from CDEK on demand."""
@@ -728,7 +765,7 @@ def route(handler, method):
     if path == PREFIX + '/status':
         with database() as db:
             queued = db.execute('select count(*) from events').fetchone()[0]
-        handler._json(200, {'last_hour': get('last_hour'), 'last_event': get('last_event'), 'queued': queued,
+        handler._json(200, {'last_hour': get('last_hour'), 'last_event': get('last_event'), 'queued': queued, 'poll': poll_status(),
                             'worker': get('worker'), 'issues': {lid: s['error'] for lid, s in tracked().items() if s.get('error')}})
         return True
     m = re.fullmatch(re.escape(PREFIX) + r'/doc/([1-9][0-9]{0,14})/(' + UID + ')/(invoice|barcode)', path)
@@ -770,7 +807,7 @@ def subscribe(api):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('command', choices=['preview', 'baseline', 'worker', 'subscribe', 'init', 'hold', 'release',
-                                            'handover-script', 'bind-handover', 'handover-status'])
+                                            'handover-script', 'bind-handover', 'handover-status', 'poll-status'])
     parser.add_argument('--lead', type=int)
     parser.add_argument('--bot-id', type=int)
     args = parser.parse_args()
@@ -783,6 +820,9 @@ def main():
         if not key.exists():
             with key.open('x') as f:
                 f.write(secrets.token_urlsafe(32))
+        return
+    if args.command == 'poll-status':
+        print(json.dumps(poll_status()))
         return
     if args.command == 'handover-status':
         with database() as db:
@@ -843,15 +883,15 @@ def main():
     with (ROOT / 'worker.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         while True:
-            hour = int(time.time() // 3600)
-            full = get('completed_hour') != hour
+            slot = int(time.time() // POLL_SECONDS)
+            full = get('completed_poll') != slot
             try:
                 if full:
                     stages = catalog(api)
                 result = batch(api, carrier, stages, full, True)
-                dispatch_handovers(api)
                 if full:
-                    put('completed_hour', hour)
+                    record_poll(slot, result)
+                dispatch_handovers(api)
                 if result:
                     put('worker', {'at': int(time.time()), 'ok': True})
                     print(json.dumps(result, ensure_ascii=False), flush=True)
