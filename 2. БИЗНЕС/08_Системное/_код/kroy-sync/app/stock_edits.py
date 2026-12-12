@@ -20,7 +20,10 @@ def apply_changes(s, doc, payload):
         changed_items = set(s.scalars(select(Movement.item_id).join(Document,Document.id==Movement.document_id).where(
             Movement.location==location, Movement.item_id.in_([r['item_id'] for r in rows]),
             Document.created_at>counted.astimezone(timezone.utc))))
-        require(not changed_items,'После подсчёта были движения. Сверь затронутые позиции и внеси актуальный пересчёт')
+        if changed_items:
+            names=[get_item(s,i).name for i in sorted(changed_items)]
+            require(False,'После подсчёта были движения. Пересчитай позиции: '+', '.join(names[:12])+
+                    (' (всего '+str(len(names))+')' if len(names)>12 else ''))
     seen, changes = set(), []
     for row in rows:
         item = get_item(s, row['item_id'])

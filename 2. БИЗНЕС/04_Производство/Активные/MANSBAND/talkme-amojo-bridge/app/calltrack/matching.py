@@ -192,7 +192,8 @@ def plan_lead_patch(
     """Пустые поля меток и пустой список «Источник (техническое)». Занятое не трогаем."""
     from app import amo_v4
 
-    busy = set(amo_v4.existing_tracking_values(lead=lead, id_by_key=id_by_key))
+    existing = amo_v4.existing_tracking_values(lead=lead, id_by_key=id_by_key)
+    busy = set(existing)
     values = amo_v4.build_custom_fields_payload(
         tracking=tracking, id_by_key=id_by_key, skip_keys=busy
     )
@@ -214,7 +215,10 @@ def plan_lead_patch(
                 }
             )
             tech_written = True
-    return values, {"written": written, "tech_written": tech_written}
+    # SMS attribution is deliberately stored as UTM alone on MANSBAND cards.
+    sms_utm = (tracking.get("utm_source") == "sms_numb"
+               and (written.get("utm_source") or existing.get("utm_source")) == "sms_numb")
+    return values, {"written": written, "tech_written": tech_written, "sms_utm": sms_utm}
 
 
 def call_note(call: CallEvent, attr: CallAttribution) -> str:
@@ -337,7 +341,7 @@ def apply_call(
         call.visit_id = attr.visit.id if attr.visit else None
         call.number_kind = attr.kind
         # Произвольное заполненное UTM-поле не доказывает наличие источника.
-        has_source = bool(meta["tech_written"])
+        has_source = bool(meta["tech_written"] or meta["sms_utm"])
         call.status = "matched" if has_source else "unattributed"
         if has_source:
             meta_old.pop("source_recheck_at", None)
@@ -346,7 +350,8 @@ def apply_call(
             delay = timedelta(minutes=10) if now - _aware(call.started_at) < timedelta(days=1) else timedelta(hours=6)
             meta_old["source_recheck_at"] = (now + delay).timestamp()
         call.result = {**meta_old, "written": meta["written"],
-                       "tech_source": attr.tech_source, "tech_written": has_source,
+                       "tech_source": attr.tech_source, "tech_written": meta["tech_written"],
+                       "sms_utm": meta["sms_utm"],
                        "disputed": attr.disputed, "error": None,
                        "apply_failures": 0, "reconcile_attempts": 0}
         db.commit()

@@ -2005,3 +2005,27 @@ def test_journal_keeps_snapshot_after_refresh_and_rerun(metrika_settings, monkey
             assert report["call_sources"] == {"SMS Calltouch": 1}
             assert db.query(KvState).filter(KvState.key.like("ct_metrika:%")).count() == 1
         assert "SMS Calltouch · визиты: 1" in summary_text(db, now)
+
+
+def test_journal_honors_crm_retry_after(monkeypatch):
+    from app.calltrack import cdr
+    import httpx
+    delays = []
+    replies = [httpx.Response(429, headers={"Retry-After": "5"}), httpx.Response(200, json={"ok": True})]
+    with httpx.Client(base_url="https://example.test",
+                      transport=httpx.MockTransport(lambda request: replies.pop(0))) as crm:
+        monkeypatch.setattr(cdr.time, "sleep", delays.append)
+        assert cdr.json_get(crm, "/notes") == {"ok": True}
+    assert 5 in delays and not replies
+
+
+def test_sms_utm_is_confirmed_only_when_written_or_matching_existing_value():
+    from app.calltrack.matching import plan_lead_patch
+    tracking={"utm_source": "sms_numb"}
+    select={"field_id": 42, "enums": {"Другое": 2}}
+    for value, confirmed in ((None, True), ("sms_numb", True), ("yandex", False)):
+        card={"custom_fields_values": [{"field_id": 10, "values": [{"value": value}]}]}
+        changes, meta = plan_lead_patch(tracking=tracking, tech_source=None, lead=card,
+                                        id_by_key={"utm_source": 10}, select_info=select)
+        assert meta["sms_utm"] is confirmed and not meta["tech_written"]
+        assert all(change["field_id"] == 10 for change in changes)

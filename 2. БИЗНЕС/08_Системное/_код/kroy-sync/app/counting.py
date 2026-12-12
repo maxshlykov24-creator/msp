@@ -52,7 +52,13 @@ def scan(s, d, barcode):
     if i.id not in d['items']:
         require(len(d['items']) < 1000, 'Не более 1000 позиций в документе', 422)
         d['items'][i.id] = snapshot(s, i.id, d['location'])
-    d['items'][i.id]['count'] = str(Decimal(d['items'][i.id]['count']) + 1)
+    row = d['items'][i.id]
+    if row.get('recount_required'):
+        require(snapshot(s,i.id,d['location'])['version']==row['version'],'После сверки были движения. Обнови затронутую строку')
+        row.pop('recount_required')
+        row['count']='0'
+        row['observed_at']=now().isoformat()
+    row['count'] = str(Decimal(row['count'])+1)
 
 
 def count_command(s, doc, command, p):

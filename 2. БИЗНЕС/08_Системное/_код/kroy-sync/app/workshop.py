@@ -43,7 +43,7 @@ def record(s,doc,p):
     later = s.scalar(select(Entity.id).where(Entity.kind=='workshop_close', Entity.id>'workshop:'+month).limit(1))
     require(not later, 'Более поздний месяц закрыт. Внеси корректировку в открытом периоде')
     require(not s.get(Entity,'workshop:'+month),'Месяц уже закрыт. Внеси корректировку в открытый период')
-    ref=str(p.get('reference','')).strip()
+    ref=str(p.get('reference') or '').strip()
     require(ref and len(ref)<=200,'Укажи документ или основание',422)
     data=dict(kind=kind,effective_date=str(effective),month=month,reference=ref)
     rows=[e.data for e in s.scalars(select(Entity).where(Entity.kind=='finance'))]
@@ -96,6 +96,10 @@ def record(s,doc,p):
         amount=quantity(p.get('amount'),positive=False)
         require(amount==amount.quantize(Decimal('.01')) and (kind in ('opening','correction') or amount>0),'Проверь сумму в рублях и копейках',422)
         data['amount']=str(amount)
+        if kind=='correction' and p.get('opening_ack'):
+            prior=previous_close(s,month)
+            require(prior and p['opening_ack']==prior.data['document_id'], 'Проверь предыдущий закрытый месяц')
+            data['opening_ack']=p['opening_ack']
         if kind=='rate':
             require(not any(r.get('kind')=='rate' and r.get('item_id')==data['item_id'] and r.get('effective_date')==data['effective_date'] for r in rows),'Ставка на эту дату уже есть')
         elif kind=='opening':
@@ -173,7 +177,7 @@ def worksheet(s,month):
             sources.append(dict(source=channel,title=title,state=('ready' if reviewed and not issues and not unresolved and feed.get('state')=='partial' else feed.get('state','empty')),at=feed.get('progress_at') if in_progress else feed.get('verified_at'),
                                 incomplete=in_progress, disputes=reviewed,
                                 error=feed.get('error'),issues=issues,unidentified=snapshot.get('unidentified'),
-                                units=sum(r['quantity'] for r in lines) if snapshot else None))
+                                units=sum(r['quantity'] for r in lines) if lines or (snapshot and feed.get('state')=='ready') else None))
         sources[-1]['last_complete_at']=feed.get('last_complete_at') or (feed.get('verified_at') if 'snapshot' in feed and not snapshot.get('issues') else None)
         platform,scheme=channel.split('-')
         for line in lines:
@@ -182,7 +186,9 @@ def worksheet(s,month):
     moscow=ZoneInfo('Europe/Moscow')
     for src in sources:
         if src['state']!='ready':problems.append(src['title']+' — '+(src.get('error') or 'не все приёмки подтверждены'))
-        elif src['at'] and datetime.fromisoformat(src['at']).astimezone(moscow).date().isoformat()<=end<str(datetime.now(moscow).date()):
+        elif not src.get('at'):
+            problems.append(src['title']+' — нет времени подтверждения источника')
+        elif datetime.fromisoformat(src['at']).astimezone(moscow).date().isoformat()<=end<str(datetime.now(moscow).date()):
             problems.append('Обнови отгрузки после завершения месяца')
     docs={}
     for r in auto:
@@ -230,16 +236,19 @@ def worksheet(s,month):
         earlier = s.scalar(select(Entity.id).where(Entity.kind=='workshop_close',Entity.id<'workshop:'+month).limit(1))
         if earlier:
             problems.append('Сначала закрой предыдущий месяц для переноса сальдо')
+        elif any(r.get('month',str(r.get('effective_date',''))[:7])<month and r['kind'] in ('opening','advance','payment','receipt','correction') for r in records):
+            problems.append('Сначала закрой предыдущий период учёта цеха')
         elif not opening:
             problems.append('Укажи начальное сальдо, включая нулевое')
-    elif opening and Decimal(opening['amount'])!=Decimal(prior.data['balance']):
+    elif opening and Decimal(opening['amount'])!=Decimal(prior.data['balance']) and not any(
+            r['kind']=='correction' and r.get('opening_ack')==prior.data['document_id'] for r in current):
         problems.append('Внесённое сальдо расходится с закрытым месяцем. Нужна сверка')
     sums={k:sum((Decimal(r['amount']) for r in current if r['kind']==k),Decimal(0)) for k in ('advance','payment','correction','opening')}
     if prior:
         sums['opening']=Decimal(prior.data['balance'])
     accrued=sum((Decimal(r['accrual']) for r in receipts if r['accrual'] is not None),Decimal(0))
     total=sums['opening']+accrued+sums['correction']-sums['advance']-sums['payment']
-    report=dict(month=month,closed=False,opening_from=prior.data['month'] if prior else None,receipts=receipts,entries=current,accrued=str(accrued),problems=list(dict.fromkeys(problems)),
+    report=dict(month=month,closed=False,opening_from=prior.data['month'] if prior else None,opening_document=prior.data['document_id'] if prior else None,receipts=receipts,entries=current,accrued=str(accrued),problems=list(dict.fromkeys(problems)),
                 sources=sources,monthly_due=None if monthly_problems else str(total-sums['opening']),
                 totals={k:str(v) for k,v in sums.items()},balance=None if problems else str(total))
     report['fingerprint']=hashlib.sha256(json.dumps(report,sort_keys=True).encode()).hexdigest()

@@ -115,7 +115,11 @@ def setup(tmp_path):
         schema = 'test_' + uuid4().hex
         with engine.begin() as c:
             c.execute(text('CREATE SCHEMA ' + schema))
-        engine = engine.execution_options(schema_translate_map={None: schema})
+        # The sales reader also uses textual SQL. Keep its unqualified tables in the fixture.
+        isolated_url=engine.url.update_query_dict({'options':'-csearch_path='+schema})
+        engine.dispose()
+        engine=engine_for(isolated_url.render_as_string(hide_password=False))
+        engine=engine.execution_options(schema_translate_map={None:schema})
     Base.metadata.create_all(engine)
     user = User(id='owner', name='Test', role='owner', active=True, token_hash=hashlib.sha256(b'test-only').hexdigest())
     with transaction(engine) as s:

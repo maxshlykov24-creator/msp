@@ -634,6 +634,10 @@ setInterval(() => {
   if (["quality", "queue"].includes(page) && !document.hidden) requestSla();
 }, 60000);
 let callsFailed = false;
+function callsAreStale() {
+  return !meta.calls || Date.now() - meta.calls.through > 32 * 60000;
+}
+let callsWereStale = callsAreStale();
 let callsRequestedAt = 0;
 function requestCalls() {
   if (!embedded || page !== "quality" || document.hidden || Date.now() - callsRequestedAt < 55000) return;
@@ -648,8 +652,10 @@ window.addEventListener("message", event => {
   const updated = next?.version === 2 && next.through > (meta.calls?.through || 0);
   const failed = !!event.data.failed;
   if (updated) meta.calls = next;
-  if (!updated && failed === callsFailed) return;
+  const stale = callsAreStale();
+  if (!updated && failed === callsFailed && stale === callsWereStale) return;
   callsFailed = failed;
+  callsWereStale = stale;
   if (page !== "quality") return;
   const panel = document.getElementById("call-history");
   if (panel) {
@@ -678,14 +684,14 @@ function renderCallHistory(period) {
     return panel(title, "", `<p class="note">Звонки доступны с ${stamp(snapshot.from)} по ${stamp(snapshot.through)} МСК.</p>`);
   }
   const stats = callbackMetrics(snapshot, callPeriod, state.manager);
-  const totalMissed = snapshot.rows.filter(row => row.at >= availableFrom && row.at < callPeriod.cut).length;
+  const totalMissed = snapshot.rows.filter(row => row.at >= availableFrom && row.at < callPeriod.cut && (row.settledAt ?? row.at) <= stats.cutoff).length;
   const kinds = {attempt:"Перезвон",late:"Поздний перезвон",incoming:"Клиент позвонил сам"};
   const who = id => qualityManagers.find(([user]) => user === id)?.[1] ?? (id ? "Сотрудник №" + id : "Ответственный не установлен");
   const showCalls = (title, rows) => show(title, rows.length ? fmt(rows.length) + " звонков" : "", rows.map(row => {
     const link = ["contacts","leads"].includes(row.link?.kind) && Number.isSafeInteger(row.link.id) && row.link.id > 0
       ? `<a href="https://mansband.amocrm.ru/${row.link.kind}/detail/${row.link.id}" target="_blank" rel="noopener">${row.link.kind === "leads" ? "Сделка" : "Контакт"} №${row.link.id}</a>` : "";
     const history = row.history.filter(item => item.at <= stats.cutoff).map(item =>
-      `<li>${esc(kinds[item.kind])} · ${stamp(item.at)} · ${esc(who(item.actor))}${item.kind === "incoming" ? "" : item.reached ? " · разговор состоялся" : " · без разговора"}</li>`).join("");
+      `<li>${esc(kinds[item.kind])} · ${stamp(item.at)} · ${esc(who(item.actor))}${item.kind === "incoming" ? "" : item.reached && (item.connectedAt ?? item.at) <= stats.cutoff ? " · разговор состоялся" : item.endedAt > stats.cutoff ? " · результат ещё не известен" : " · без разговора"}</li>`).join("");
     return `<div class="dlgrow" data-call-id="${esc(row.id)}"><span>${link}<br>${stamp(row.at)} · ${esc(who(row.owner))}
       ${(row.ambiguous || row.reviewAt <= stats.cutoff) ? "<br>Связь требует проверки" : ""}${history ? '<ul class="reasonlist">'+history+'</ul>' : ""}</span><strong>Срок ${stamp(row.due)}</strong></div>`;
   }).join("") || empty("За выбранный период звонков нет."));
@@ -693,7 +699,7 @@ function renderCallHistory(period) {
     ["Ещё в сроке", "pending", false], ["Срок истёк без попытки", "expired", false], ["На проверку", "unassigned", false]];
   const coverage = availableFrom > period.from || callPeriod.cut < period.cut
     ? `Данные с ${stamp(availableFrom)} по ${stamp(callPeriod.cut - 1)} МСК.` : "";
-  const stale = Date.now() - snapshot.through > 32 * 60000;
+  const stale = callsAreStale();
   const notice = [coverage, snapshot.crmThrough < snapshot.through - 32*60000 ? "Привязки CRM обновляются с задержкой." : "", stale || callsFailed ? "Обновление задержано." : ""].filter(Boolean).join(" ");
   return panel(title, `Телфин · срез ${stamp(snapshot.through)} МСК. Статус на конец периода.`, `${notice ? `<p class="note">${notice}</p>` : ""}<div class="metrics">${cards.map(([name,key,ratio]) => {
     const sub = key === "missed" && state.manager !== "all" ? `из ${fmt(totalMissed)} за период` : null;

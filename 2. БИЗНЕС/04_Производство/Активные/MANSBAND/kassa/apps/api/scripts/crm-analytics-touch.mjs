@@ -3,9 +3,9 @@ import path from "node:path";
 import { REPORT_PIPELINES, WON, kassaNumberFromLink } from "../reports/crm-analytics-calc.mjs";
 
 const communication = new Set([
-  "incoming_chat_message", "outgoing_chat_message", "incoming_call", "outgoing_call",
+  "incoming_chat_message", "outgoing_chat_message",
   "incoming_sms", "outgoing_sms", "incoming_email", "outgoing_email",
-  "call_in", "call_out", "sms_in", "sms_out", "mail_in", "mail_out",
+  "sms_in", "sms_out", "mail_in", "mail_out",
 ]);
 const phone = (value) => String(value ?? "").replace(/\D/g, "").replace(/^8(?=\d{10}$)/, "7").replace(/^(?=\d{10}$)/, "7");
 const contactPhones = (contact) => (contact.custom_fields_values ?? [])
@@ -90,15 +90,19 @@ export async function collectTouch(deals, { amo, pages, testKassaNumbers, testLe
   function entityNotes(entity, id) {
     return complete(`/${entity}s/${id}/notes`, "notes", {}, row => !row.entity_id || Number(row.entity_id) === id);
   }
-  function wroteOrCalled(records, close) {
-    return records.some(row => before(row, close) && communication.has(row.type ?? row.note_type));
-  }
   async function check(deal, row) {
     const id = deal.id;
     const live = await amo(`/leads/${id}`, { with: "contacts" });
     if (live?.id !== id || live.is_deleted || live.status_id !== WON || !live.closed_at ||
        live.closed_at * 1000 !== deal.closed) return unknown("sale_changed");
     const close = live.closed_at;
+    let unverifiedCall = false;
+    const communicationBeforeSale = records => records.some(row => {
+      if (!before(row,close)) return false;
+      const type = row.type ?? row.note_type;
+      if (["call_in","call_out","incoming_call","outgoing_call"].includes(type)) unverifiedCall = true;
+      return communication.has(type);
+    });
     const events = await entityEvents("lead", id);
     if (live.created_at !== close || events.some(e => e.type === "lead_status_changed" && before(e, close))) return "workflow";
     const leadAdded = events.some(e => e.type === "lead_added" && e.created_at === live.created_at);
@@ -112,7 +116,7 @@ export async function collectTouch(deals, { amo, pages, testKassaNumbers, testLe
       deal.history = [{ stage: "Успех", at: live.created_at * 1000, pipelineId: live.pipeline_id }];
       deal.historyComplete = true;
     }
-    if (wroteOrCalled(events, close) || wroteOrCalled(await entityNotes("lead", id), close)) return "prior";
+    if (communicationBeforeSale(events) || communicationBeforeSale(await entityNotes("lead", id))) return "prior";
     const number = phone(row.data.clientPhone);
     if (!/^\d{11,15}$/.test(number)) return unknown("missing_phone");
     const attached = live._embedded?.contacts ?? [];
@@ -127,10 +131,10 @@ export async function collectTouch(deals, { amo, pages, testKassaNumbers, testLe
     if (priorCalls.some(identified) || exact.length === 1 &&
         priorCalls.some(f => !f.contacts?.length && !f.link)) return "prior";
     const priorLeads = new Set();
-    for (const contact of exact) {
+    for (const contact of exact.filter(c => c.id === primary.id)) {
       const cid = Number(contact.id);
       const contactEvents = await entityEvents("contact", cid);
-      if (wroteOrCalled(contactEvents, close) || wroteOrCalled(await entityNotes("contact", cid), close)) return "prior";
+      if (communicationBeforeSale(contactEvents) || communicationBeforeSale(await entityNotes("contact", cid))) return "prior";
       const talks = await complete("/talks", "talks", { "filter[contact_id]": cid }, row => Number(row.contact_id) === cid);
       if (talks.some(talk => before(talk, close))) return "prior";
       const links = await complete(`/contacts/${cid}/links`, "links", {});
@@ -142,6 +146,7 @@ export async function collectTouch(deals, { amo, pages, testKassaNumbers, testLe
         }
       }
     }
+    if (priorCalls.some(f => f.link?.kind === "leads" && priorLeads.has(f.link.id))) return "prior";
     let incomplete = false;
     for (const leadId of priorLeads) {
       if (!leadId || leadId === id || testLeadIds.has(leadId)) continue;
@@ -152,14 +157,15 @@ export async function collectTouch(deals, { amo, pages, testKassaNumbers, testLe
       if (prior?.id === leadId && prior.created_at > close) continue;
       // Earlier real sale is a prior store interaction as well.
       if (prior?.status_id === WON && prior.closed_at && prior.closed_at <= close) return "prior";
-      if (wroteOrCalled(await entityEvents("lead", leadId), close)) return "prior";
+      if (communicationBeforeSale(await entityEvents("lead", leadId))) return "prior";
       if (prior?.id === leadId) {
-        if (wroteOrCalled(await entityNotes("lead", leadId), close)) return "prior";
+        if (communicationBeforeSale(await entityNotes("lead", leadId))) return "prior";
       } else {
         incomplete = true;
       }
     }
     if (incomplete) return unknown("old_lead_unavailable");
+    if (unverifiedCall) return unknown("crm_call_unconfirmed");
     if (exact.length !== 1 || priorCalls.length) return unknown("shared_phone");
     if (!callFacts || callFacts.through < close*1000 || !exact[0].created_at ||
         callFacts.from > Math.min(exact[0].created_at, live.created_at)*1000) return unknown("call_coverage");

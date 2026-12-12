@@ -23,17 +23,25 @@ export function providerCall(raw) {
   const at = utc(raw.init_time_gmt);
   if (!raw.call_uuid || !at || !["in","out"].includes(raw.flow) || !results.has(raw.result))
     throw Error("Неполная или неизвестная запись Телфин");
+  const end = utc(raw.hangup_time_gmt);
+  const bridge = utc(raw.bridged_time_gmt);
+  if (end && end < at || bridge && (bridge < at || end && bridge > end))
+    throw Error("Несогласованные отметки времени Телфин");
   const phone = externalPhone(inbound ? raw.from_username : raw.to_username);
   const external = inbound ? Boolean(raw.did_number || phone) : Boolean(phone);
-  return { id: String(raw.call_uuid).toLowerCase(), at, end: utc(raw.hangup_time_gmt),
-    inbound, phone, result: raw.result, external, extension: raw.extension_id };
+  return { id: String(raw.call_uuid).toLowerCase(), at, end, connectedAt: bridge,
+    inbound, phone, result: raw.result, external, extension: raw.extension_id,
+    // Only the private reconciliation cache needs the PBX address for inspecting exclusions.
+    pbxPeer: external ? null : String(inbound ? raw.from_username ?? "" : raw.to_username ?? ""),
+    peerDomain: external ? null : String(inbound ? raw.from_domain ?? "" : raw.to_domain ?? "") };
 }
 
 export function crmNote(kind, note) {
   const p = note.params ?? {};
   if (!/телфин|telphin/i.test(p.source ?? "") || !["call_in","call_out"].includes(note.note_type)) return null;
   const inbound = note.note_type === "call_in";
-  const owner = Number(p.call_responsible || (inbound ? note.responsible_user_id : note.created_by));
+  // The note owner can change with the contact. It does not establish who took the call.
+  const owner = Number(p.call_responsible);
   return { kind, noteId: Number(note.id), entity: Number(note.entity_id), at: Number(note.created_at)*1000,
     uniq: String(p.uniq ?? "").toLowerCase(), inbound, phone: externalPhone(p.phone),
     owner: owner > 0 && owner !== 9490530 ? owner : null };
@@ -98,7 +106,7 @@ export function makeProviderSnapshot(calls, matches, from, through) {
   for(const c of [...calls].sort((a,b)=>a.at-b.at || a.id.localeCompare(b.id))) {
     if(c.at>through) continue;
     const m=matches.get(c.id);
-    const excluded=!c.external ? "internal" : m?.test ? "test" : null;
+    const excluded=!c.external ? "internal_or_service" : m?.test ? "test" : !c.end || c.end>through ? "in_progress" : null;
     audit.push({id:c.id, at:c.at, direction:c.inbound?"in":"out", result:c.result,
       decision:excluded || "included", crm:!!m});
     if(excluded) continue;
@@ -106,17 +114,25 @@ export function makeProviderSnapshot(calls, matches, from, through) {
     if(c.phone) facts.push({at:c.at,phone:c.phone,contacts:m?.contacts ?? [],link:m?.link ?? null});
     const reached=c.result==="bridged";
     if(c.inbound && !reached) {
-      const row={id:c.id,at:c.at,due:slaMidnight(c.at,1)+23*hour,owner:m?.owner ?? null,
+      const row={id:c.id,at:c.at,settledAt:c.end,due:slaMidnight(c.at,1)+23*hour,owner:m?.owner ?? null,
         link:m?.link ?? null,ambiguous:!c.phone || !!m?.attributionConflict,history:[]};
       if(c.at>=from) rows.push(row);
       if(c.phone) add(open,c.phone,{row,contacts:m?.contacts ?? []});
       continue;
     }
     if(!c.phone) continue;
-    let candidates=(open.get(c.phone) ?? []).filter(({row})=>row.at<c.at);
-    if(!candidates.length) continue;
+    const prior=(open.get(c.phone) ?? []).filter(({row})=>row.at<c.at);
+    let candidates=prior.filter(({row})=>row.settledAt<=c.at);
+    if(!candidates.length) {
+      if(!c.inbound) for(const {row} of prior) row.reviewAt ??= row.settledAt;
+      continue;
+    }
     const timely=candidates.filter(({row})=>c.at<=row.due);
     if(timely.length) candidates=timely;
+    if(!timely.length && !c.inbound) {
+      candidates=candidates.filter(({row})=>!row.reached && !row.history.some(e=>e.kind==="late" && e.reached));
+      if(!candidates.length) continue;
+    }
     const contacts=new Set([...candidates.flatMap(s=>s.contacts),...(m?.contacts ?? [])]);
     if(contacts.size>1) {
       const contact=m?.contacts.length===1 ? m.contacts[0] : null;
@@ -130,12 +146,15 @@ export function makeProviderSnapshot(calls, matches, from, through) {
     const target=c.inbound || !timely.length ? candidates.at(-1) :
       candidates.find(({row})=>!row.attempt) ?? candidates.find(({row})=>!row.reached) ?? candidates.at(-1);
     const {row}=target;
-    const event={id:c.id,at:c.at,actor:m?.owner ?? null,reached,
+    // When PBX omitted bridge time, hangup is the latest provable connection time.
+    const connectedAt=reached ? c.connectedAt ?? c.end : null;
+    const event={id:c.id,at:c.at,connectedAt,endedAt:c.end,actor:m?.owner ?? null,reached,
       kind:c.inbound ? "incoming" : c.at<=row.due ? "attempt" : "late"};
     row.history.push(event);
     if(event.kind==="attempt") {
       row.attempt ??= event;
-      if(reached) row.reached ??= event;
+      if(reached && connectedAt<=row.due) row.reached ??= event;
+      if(reached && !c.connectedAt && connectedAt>row.due) row.reviewAt ??= c.end;
     }
   }
   return {snapshot:{version:2,scope:"Телфин",from,through,inbound,outgoing,rows},audit,facts};

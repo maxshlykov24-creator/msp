@@ -82,7 +82,7 @@ async function loadPeriod(api,from,to) {
   return records;
 }
 
-async function loadNotes(previous,through,full) {
+export async function loadNotes(previous,through,full) {
   const base=process.env.AMOCRM_API_BASE, token=process.env.AMOCRM_LONG_LIVED_TOKEN;
   if(!base || new URL(base).origin!=="https://mansband.amocrm.ru" || !token) throw Error("Нет подключения MANSBAND amoCRM");
   const notes=new Map((full?[]:previous.notes).map(n=>[n.kind+":"+n.noteId,n]));
@@ -115,7 +115,7 @@ export async function sync() {
   // Leave time for calls being finalized by the PBX. Re-read recent history every run.
   const to=Math.floor((Date.now()-120000)/1000)*1000;
   if(cache && to<cache.to) throw Error("Обратный ход времени среза");
-  const full=!cache || Date.now()-cache.fullAt>=day || process.argv.includes("--full");
+  const full=!cache || cache.schema!==3 || Date.now()-cache.fullAt>=day || process.argv.includes("--full");
   const since=full ? start-2*day : Math.max(start-2*day,Math.min(cache.to,to)-2*day);
   const calls=full ? [] : cache.calls.filter(c=>c.at<since);
   for(let from=since;from<to;) {
@@ -126,7 +126,7 @@ export async function sync() {
   let enrichment;
   try { enrichment=await loadNotes(cache,to,full || !cache?.notesAt); }
   catch(e) {
-    if(!cache?.notesAt) throw e;
+    if(!cache?.notesAt || cache.schema!==3) throw e;
     enrichment={notes:cache.notes,notesAt:cache.notesAt};
     console.warn("Привязки CRM остались на предыдущем срезе");
   }
@@ -138,7 +138,7 @@ export async function sync() {
   const decision={};
   for(const r of audit) if(r.at>=start) decision[r.decision]=(decision[r.decision] || 0)+1;
   if(snapshot.inbound+snapshot.outgoing!== (decision.included || 0)) throw Error("Нарушен баланс отчёта");
-  write("telphin-cache.json",{account:api.account,calls,...enrichment,to,fullAt:full?to:cache.fullAt});
+  write("telphin-cache.json",{schema:3,account:api.account,calls,...enrichment,to,fullAt:full?to:cache.fullAt});
   write("telphin-audit.json",{from:start,through:to-1,decision,rows:audit,reconciliation});
   write("telphin-touch.json",{from:start-2*day,through:to-1,facts});
   write("telphin-calls.json",snapshot);

@@ -22,7 +22,10 @@ with TemporaryDirectory() as directory:
     try:
         subprocess.run(['docker','cp',str(dump),container+':'+remote],check=True)
         with dump.open('rb') as f:
-            expected=hashlib.file_digest(f,'sha256').hexdigest()
+            digest=hashlib.sha256()
+            for block in iter(lambda:f.read(1024*1024),b''):
+                digest.update(block)
+            expected=digest.hexdigest()
         actual=subprocess.check_output(base+['sha256sum',remote],text=True).split()[0]
         if actual!=expected:raise SystemExit('Incomplete backup transfer')
         subprocess.run(base+['pg_restore','-f','/dev/null',remote],check=True)

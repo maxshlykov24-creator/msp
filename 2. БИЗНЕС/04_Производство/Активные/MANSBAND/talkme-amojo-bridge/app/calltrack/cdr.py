@@ -4,6 +4,7 @@ import datetime as dt
 import json
 import re
 import sys
+import time
 from collections import Counter, defaultdict
 
 import httpx
@@ -36,9 +37,17 @@ def moment(value):
 
 
 def json_get(client, path, params=None):
-    response = client.get(path, params=params)
-    response.raise_for_status()
-    return response.json() if response.status_code != 204 else {}
+    for attempt in range(4):
+        # Leave room for the live bridge in the same provider/CRM account.
+        time.sleep(0.35)
+        response = client.get(path, params=params)
+        if response.status_code not in (429, 502, 503, 504) or attempt == 3:
+            response.raise_for_status()
+            return response.json() if response.status_code != 204 else {}
+        retry = response.headers.get("Retry-After", "")
+        if retry and (not retry.isdigit() or int(retry) > 90):
+            response.raise_for_status()
+        time.sleep(max(2 ** attempt, int(retry) if retry else 0))
 
 
 def history(client, owner, start, end):

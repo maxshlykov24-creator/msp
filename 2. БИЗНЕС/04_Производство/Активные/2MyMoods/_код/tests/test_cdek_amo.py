@@ -1,8 +1,10 @@
 import copy
+import io
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import cdek_amo as m
@@ -321,6 +323,59 @@ class TestCdekAmo(unittest.TestCase):
             self.assertEqual(send.call_count, 1)
         self.assertEqual(m.get(key)['state'], 'delivered')
 
+    def test_instagram_refusal_then_telegram_read_finishes_without_whatsapp(self):
+        self.handover_api()
+        self.car.data = order('DELIVERED', [1])
+        self.batch()
+        m.dispatch_handovers(self.api)
+        key = 'handover:' + UID
+        job = m.get(key)
+        note = {'id': 91, 'entity_id': 100, 'created_at': job['started_at'], 'params': {'text': m.IG_REFUSAL}}
+        self.notes = [dict(note, created_by=123)]
+        m.next_attempt(self.api, key, job)
+        self.assertEqual(m.get(key)['state'], 'waiting')
+        self.notes = [dict(note, created_by=0)]
+        m.capture_amo_outgoing({
+            'contact_id': 101, 'element_id': 100, 'element_type': 2, 'talk_id': job['history']['talk'],
+            'author': {'type': 'bot'}, 'created_at': job['started_at'], 'id': 'amo-bot-message',
+            'origin': 'instagram_business',
+            'text': 'Здравствуйте! Надеемся, ваше новое изделие 2MY. Очень ценно. команда 2MY',
+        })
+        m.next_attempt(self.api, key, m.get(key))
+        with patch.object(m, 'wz_request', return_value=(201, {'messageId': UID})) as sender:
+            m.next_attempt(self.api, key, m.get(key))
+            m.record_receipts({'statuses': [{'messageId': UID, 'status': 'read'}]})
+            m.next_attempt(self.api, key, m.get(key))
+            m.dispatch_handovers(self.api)
+        self.assertEqual(sender.call_count, 1)
+        job = m.get(key)
+        self.assertEqual(job['state'], 'delivered')
+        self.assertEqual(job['attempts'][str(m.IG)]['amo_message_id'], 'amo-bot-message')
+        self.assertEqual(job['attempts'][str(m.IG)]['refusal_note'], 91)
+        self.assertNotIn(str(m.WA), job['attempts'])
+
+    def test_receiver_error_echo_does_not_mark_manual_send(self):
+        key = 'handover:' + UID
+        m.put(key, {'state': 'waiting', 'message_id': UID})
+        body = {'messages': [{
+            'isEcho': True, 'messageId': UID, 'channelId': m.WZ_CHANNELS[m.TG], 'chatId': '1166',
+            'status': 'error', 'error': {'error': 'CONTACT_CAN_NOT_CREATE'},
+            'text': 'Здравствуйте! Надеемся, ваше новое изделие 2MY. Очень ценно. команда 2MY',
+        }]}
+        m.record_receipts(body)
+        self.assertIsNone(m.get(m.echo_key('wz', '1166')))
+        self.assertEqual(m.get('receipt:' + UID)['code'], 'CONTACT_CAN_NOT_CREATE')
+
+    def test_second_unresolved_instagram_attempt_is_held(self):
+        self.handover_api()
+        m.put('handover:prior', {'state': 'needs_review', 'channel': m.IG, 'lead': 100})
+        self.car.data = order('DELIVERED', [1])
+        self.batch()
+        key = 'handover:pilot-another'
+        m.put(key, {'state': 'ready', 'lead': 100})
+        self.assertFalse(m.move_notice(key, 100, 'ready', 'requesting', channel=m.IG, started_at=1796108460))
+        self.assertEqual(m.get(key)['reason'], 'other_unresolved_instagram_attempt')
+
     def test_missing_phone_and_ambiguous_telegram_refusal(self):
         self.handover_api()
         self.car.data = order('DELIVERED', [1])
@@ -340,6 +395,100 @@ class TestCdekAmo(unittest.TestCase):
         )
         m.next_attempt(self.api, key, m.get(key))
         self.assertEqual(m.get(key)['state'], 'needs_review')
+
+    def test_webhook_persists_before_ack_and_can_retry_after_db_error(self):
+        import webhook_server as hook
+        req = Mock(path='/wazzup/test', headers={'Content-Length': '15'})
+        events = []
+        req._send.side_effect = lambda status, body: events.append(status)
+        raw = b'{"statuses":[]}'
+        with patch.object(hook, 'token', return_value='test'), patch.object(
+            m, 'record_receipts', side_effect=sqlite3.OperationalError('busy')
+        ):
+            req.rfile = io.BytesIO(raw)
+            hook.Handler.do_POST(req)
+        with patch.object(hook, 'token', return_value='test'), patch.object(
+            m, 'record_receipts', side_effect=lambda body: events.append('saved')
+        ):
+            req.rfile = io.BytesIO(raw)
+            hook.Handler.do_POST(req)
+        self.assertEqual(events, [503, 'saved', 200])
+
+    def test_bot_echo_and_manual_template_do_not_promote_fresh_deals(self):
+        import wazzup_in
+        import webhook_server as hook
+        self.handover_api()
+        self.car.data = order('DELIVERED', [1])
+        self.batch()
+        m.dispatch_handovers(self.api)
+        key = 'handover:' + UID
+        job = m.get(key)
+        template = 'Здравствуйте! Надеемся, ваше новое изделие 2MY. Для нас очень ценно ваше мнение. команда 2MY'
+        row = {'text': template, 'id': 'msg', 'element_id': 100, 'element_type': 2,
+               'contact_id': 101, 'talk_id': job['history']['talk'], 'created_at': job['started_at'],
+               'origin': 'instagram_business'}
+        fields = {'outgoing_message[add][0][author][type]': 'bot', 'outgoing_message[add][0][author][user_id]': '0'}
+        author = hook.parse_outgoing(m.urllib.parse.urlencode(fields).encode(), 'application/x-www-form-urlencoded')[0]['author']
+        m.capture_amo_outgoing(dict(row, author=author))
+        self.assertEqual(m.get(key)['amo_message_id'], 'msg')
+        self.assertIsNone(m.get(m.echo_key('amo', 100)))
+        m.capture_amo_outgoing(dict(row, author={'type': 'user', 'user_id': 9}))
+        self.assertIsNotNone(m.get(m.echo_key('amo', 100)))
+        with patch.object(wazzup_in, '_reply_wazzup') as reply, patch.object(wazzup_in.lib, 'Amo') as crm:
+            wazzup_in.handle_body({'messages': [dict(row, status='sent', isEcho=True)]})
+            wazzup_in.reply_from_amo(row)
+            reply.assert_not_called()
+            crm.assert_not_called()
+
+    def test_late_telegram_receipt_cancels_whatsapp_and_preserves_attempts(self):
+        self.handover_api()
+        key = 'handover:' + UID
+        m.put(key, {'lead': 100, 'contact': 101, 'state': 'reserve_wa', 'channel': m.TG,
+                    'started_at': 1796108400, 'handed_at': 1796108300,
+                    'message_id': UID, 'reason': 'CONTACT_CAN_NOT_CREATE'})
+        m.record_receipts({'statuses': [{'messageId': UID, 'status': 'delivered'}]})
+        self.assertFalse(m.move_notice(key, 100, 'reserve_wa', 'requesting', channel=m.WA, started_at=1796108460))
+        job = m.get(key)
+        self.assertEqual((job['state'], job['channel'], job['message_id']), ('needs_review', m.TG, UID))
+        self.assertEqual(job['attempts'][str(m.TG)]['reason'], 'CONTACT_CAN_NOT_CREATE')
+        self.assertNotIn(str(m.WA), job['attempts'])
+        m.next_attempt(self.api, key, job)
+        self.assertEqual(m.get(key)['state'], 'delivered')
+
+    def test_delayed_native_refusal_is_only_used_within_handover_deadline(self):
+        self.handover_api()
+        self.car.data = order('DELIVERED', [1])
+        self.batch()
+        m.dispatch_handovers(self.api)
+        key = 'handover:' + UID
+        job = m.get(key)
+        m.move_notice(key, 100, 'waiting', 'needs_review', reason='instagram_receipt_unconfirmed')
+        self.notes.append({'id': 7, 'entity_id': 100, 'created_by': 0, 'created_at': job['started_at'],
+                           'params': {'text': m.IG_REFUSAL}})
+        with patch.object(m.time, 'time', return_value=job['handed_at'] + m.NOTICE_AGE + 1):
+            m.next_attempt(self.api, key, m.get(key))
+        self.assertEqual(m.get(key)['state'], 'needs_review')
+        m.next_attempt(self.api, key, m.get(key))
+        self.assertEqual(m.get(key)['state'], 'reserve_tg')
+
+    def test_missing_track_note_reconciles_a_lost_response_without_repeating_post(self):
+        lead = self.lead()
+        lead['custom_fields_values'] = [{'field_id': m.SHIPPING_METHOD, 'values': [{'value': 'СДЭК'}]}]
+        m.put('missing_tracks', [100])
+        notes = []
+        def request(api, method, path, body=None):
+            if method == 'POST':
+                notes.append(body[0])
+                raise OSError('response lost')
+            return {'_embedded': {'notes': notes}}
+        with patch.object(m, 'fresh', return_value=lead), patch.object(m, 'crm', side_effect=request):
+            with self.assertRaises(OSError):
+                m.report_missing_tracks(self.api)
+            with patch.object(m.time, 'time', return_value=m.time.time() + 601):
+                m.report_missing_tracks(self.api)
+                m.report_missing_tracks(self.api)
+        self.assertEqual(len(notes), 1)
+        self.assertTrue(m.get('missing-track-note:100')['recorded'])
 
     def test_neighbouring_deal_is_not_proof_of_conversation(self):
         self.handover_api(

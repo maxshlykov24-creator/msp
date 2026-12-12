@@ -458,6 +458,16 @@ def moment_of(raw):
     return text
 
 
+def moscow_stamp(raw, seconds=False):
+    """Время события WB FBS или Ozon в часовом поясе склада."""
+    if not raw:
+        return ""
+    dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(MSK).strftime("%Y-%m-%d %H:%M:%S" if seconds else "%Y-%m-%d %H:%M")
+
+
 def eligible_wb_orders(client, cab, orders):
     from shipments_pull import wb_statuses
     from statuses import CANCELLED, WB_STATUS, WB_SUPPLIER, wb_group
@@ -502,6 +512,7 @@ def handle_wb_fbs(client, cab, orders):
         if not pid:
             upsert_order_log(cab["id"], ext_id, None, "нет товара", "Нет подтверждённого соответствия для артикула " + str(order.get("article") or ""), now_iso())
             continue
+        accepted_msk = moscow_stamp(order.get("createdAt"), seconds=True)
         oid, msg = create_order(
             client,
             cab,
@@ -509,9 +520,9 @@ def handle_wb_fbs(client, cab, orders):
             ext_id,
             [{"product_id": pid, "qty": 1}],
             str(order.get("id") or ext_id),
-            moment_of(order.get("createdAt")),
+            accepted_msk,
             "FBS",
-            moment_of(order.get("createdAt")),
+            accepted_msk,
         )
         print("WB FBS %s: %s" % (ext_id, msg))
         if oid:
@@ -536,12 +547,15 @@ def handle_wb_fbo(client, cab, orders):
         if not pid:
             upsert_order_log(cab["id"], ext_id, None, "нет товара", "Нет подтверждённого соответствия для артикула " + str(order.get("supplierArticle") or ""), now_iso())
             continue
+        qty = float(order.get("quantity", 1))
+        if not qty.is_integer() or qty <= 0:
+            raise RuntimeError("WB FBO не подтвердил целое положительное количество")
         oid, msg = create_order(
             client,
             cab,
             "fbo",
             ext_id,
-            [{"product_id": pid, "qty": 1}],
+            [{"product_id": pid, "qty": int(qty)}],
             ext_id,
             moment_of(order.get("date")),
             "FBO",
@@ -553,6 +567,14 @@ def handle_wb_fbo(client, cab, orders):
     return n
 
 
+def ozon_order_active(post):
+    from statuses import OZON, CANCELLED
+    status = post.get("status")
+    if status not in OZON:
+        raise RuntimeError("Ozon не подтвердил статус заказа для МойСклада")
+    return OZON[status] != CANCELLED
+
+
 def handle_ozon(client, cab, kind, postings):
     from shipments_pull import ozon_composition, ozon_stamp
     n = 0
@@ -562,7 +584,7 @@ def handle_ozon(client, cab, kind, postings):
             continue
         if not ozon_fbs_served(client, kind, post):
             continue
-        if post.get('status') in ('cancelled', 'canceled'):
+        if not ozon_order_active(post):
             continue
         positions = []
         missing = []
@@ -615,8 +637,11 @@ def update_order_backlog(client, cab, kind, rows):
         for start in range(0, len(ids), 300):
             chunk = ids[start:start + 300]
             holes = ",".join("?" for _ in chunk)
-            good.update(r[0] for r in conn.execute("SELECT ext_order_id FROM orders_log WHERE cabinet_id=? AND "
-                        "result='ok' AND coalesce(ms_order_id,'')!='' AND ext_order_id IN (" + holes + ")", [cab["id"], *chunk]))
+            good.update(r[0] for r in conn.execute(
+                "SELECT o.ext_order_id FROM orders_log o JOIN settings s "
+                "ON s.key='ms-order-verified:' || o.cabinet_id || ':' || o.ext_order_id AND s.value=o.ms_order_id "
+                "WHERE o.cabinet_id=? AND o.result='ok' AND o.ms_order_id!='' AND o.ext_order_id IN (" + holes + ")",
+                [cab["id"], *chunk]))
         last_invoice = conn.execute(
             "SELECT max(period_to) FROM invoices WHERE client_id=? AND coalesce(ms_invoice_id,'')!=''",
             (client["id"],)).fetchone()[0] or ""
@@ -631,6 +656,8 @@ def update_order_backlog(client, cab, kind, rows):
                 data = {}
             before = queue.get(ext, {})
             stamp = row.get("createdAt") or row.get("in_process_at") or row.get("date") or before.get("date") or ""
+            if row.get("createdAt") or row.get("in_process_at"):
+                stamp = moscow_stamp(stamp)
             queue[ext] = {"date":stamp[:10], "data":data}
     # Сохраняем результат до любых дальнейших запросов. В старые выставленные периоды автомат не пишет.
     set_setting(key, json.dumps(queue, ensure_ascii=False))
@@ -650,7 +677,7 @@ def update_order_backlog(client, cab, kind, rows):
                 post = pull_ozon_get(headers, kind, ext, strict=True)
                 if post.get("posting_number") != ext or not post.get("status"):
                     raise RuntimeError("Ozon не подтвердил номер или статус при повторной обработке заказа")
-                if post["status"] in ("cancelled", "canceled") or not ozon_fbs_served(client, kind, post):
+                if not ozon_order_active(post) or not ozon_fbs_served(client, kind, post):
                     queue.pop(ext)
                     continue
                 handle_ozon(client, cab, kind, [post])
@@ -709,13 +736,13 @@ def _run(client_id=None):
                     window = ozon_since(cab["id"], kind, orders=True)
                     path = "/v4/posting/fbs/list" if kind == "fbs" else "/v3/posting/fbo/list"
                     rows = ozon_list(OZON_BASE + path, ozon_headers(cab["client_id_ext"], cab["token"]), window, strict=True)
-                    rows = [r for r in rows if r.get("status") not in ("cancelled", "canceled")
+                    rows = [r for r in rows if ozon_order_active(r)
                             and ozon_fbs_served(client, kind, r)]
                     created += handle_ozon(client, cab, kind, rows)
                     ids = [r["posting_number"] for r in rows]
                 # Список прочитан полностью. Непривязанные позиции остаются в orders_log.
-                set_setting("orders:%s:%s:success" % (cab["id"], kind), attempt)
                 pending = update_order_backlog(client, cab, kind, rows)
+                set_setting("orders:%s:%s:success" % (cab["id"], kind), attempt)
                 issue = "В очереди на сопоставление или сверку: %d" % pending if pending else ""
                 record_sync(cab["id"], stream, issue, len(ids))
             except Exception as exc:

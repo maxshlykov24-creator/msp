@@ -112,6 +112,12 @@ def reconcile(engine,location):
                 if len(candidates)==1:
                     ledger=candidates[0];d={**d,'ledger_id':ledger.id};e.data=d
                 elif len(candidates)>1:e.data={**d,'accounting_state':'needs_review','accounting_note':'Найдено несколько учётных документов'};continue
+            if ledger is None and (d.get('historical_capture_review') or (
+                    d.get('accounting_state')=='history' and capture_allowed(s,d,location,initial,gate))):
+                note='Ранее заказ был отнесён к истории. Сверь отгрузку с пересчётом и проведёнными документами'
+                if d.get('accounting_state')!='needs_review' or not d.get('historical_capture_review'):
+                    e.data={**d,'historical_capture_review':True,'accounting_state':'needs_review','accounting_note':note}
+                continue
             if ledger is None and (d['scheme']!='fbs' or d['needs_mapping'] or d['status'] not in PENDING and not (gate and capture_allowed(s,d,location,initial,gate)) or d['status'] in PENDING and not d.get('status_verified')):
                 label='needs_mapping' if d['needs_mapping'] else 'marketplace' if d['scheme']!='fbs' else 'needs_review' if d['status'] in PENDING and not d.get('status_verified') else 'history'
                 if d.get('accounting_state')!=label:e.data={**d,'accounting_state':label}

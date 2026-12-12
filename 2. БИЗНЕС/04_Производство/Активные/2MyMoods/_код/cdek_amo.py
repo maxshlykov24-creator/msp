@@ -389,6 +389,14 @@ def move_notice(key, lid, old, new, **details):
             target = str(details['channel'])
             if target in attempts:
                 return False
+            if details['channel'] == IG and db.execute(
+                "select 1 from kv where k like 'handover:%' and k!=? and json_extract(v,'$.lead')=? "
+                "and json_extract(v,'$.channel')=? and json_extract(v,'$.state') in "
+                "('requesting','waiting','needs_review') limit 1", (key, lid, IG)
+            ).fetchone():
+                current.update(state='needs_review', reason='other_unresolved_instagram_attempt', updated_at=now)
+                db.execute('update kv set v=? where k=?', (json.dumps(current), key))
+                return False
             # A late result for the preceding channel must never be attributed to this one.
             for name in ('message_id', 'amo_message_id', 'http', 'refusal_note'):
                 current.pop(name, None)
@@ -416,8 +424,8 @@ def move_notice(key, lid, old, new, **details):
 IG, TG, WA = 23496967, 23495409, 23495411
 WZ_CHANNELS = {TG: 'f28e090c-eb8e-4c09-886c-a87e4a44dce9', WA: '22e0ad38-ae93-4c8f-b852-d35422976e05'}
 IG_REFUSAL = 'СДЭК 2MY · Instagram · отказ при отправке шаблона 15534'
-RECIPIENT_ERRORS = {'BAD_CONTACT', 'CONTACT_CAN_NOT_CREATE', 'MESSAGES_NOT_TEXT_FIRST_FROM_TELEGRAM_BOT',
-                    'PHONE_NOT_OCCUPIED', 'USER_PRIVACY_RESTRICTED'}
+RECIPIENT_ERRORS = {'CONTACT_CAN_NOT_CREATE', 'PHONE_NOT_OCCUPIED', 'PHONE_NUMBER_UNOCCUPIED',
+                    'USER_PRIVACY_RESTRICTED'}
 NOTICE_AGE = 86400
 
 
@@ -593,6 +601,7 @@ def record_receipts(body):
         if (
             isinstance(msg, dict)
             and msg.get('channelId') in WZ_CHANNELS.values()
+            and msg.get('status') != 'error'
             and (msg.get('isEcho') is True or msg.get('status') in ('sent', 'delivered', 'read', 'outbound'))
         ):
             capture_template_echo(
@@ -610,7 +619,7 @@ def record_receipts(body):
         db.execute('begin immediate')
         if not db.execute(
             "select 1 from kv where k like 'handover:%' and "
-            "json_extract(v,'$.state') in ('requesting','waiting','sent','needs_review') limit 1"
+            "json_extract(v,'$.state') in ('requesting','waiting','sent','needs_review','reserve_tg','reserve_wa') limit 1"
         ).fetchone():
             return
         now = time.time()
@@ -671,15 +680,15 @@ def deal_contact(api, job):
 
 def talk_history(api, lid, cid, ignore=()):
     talks = {}
-    instagram_chats = set()
+    recipient_chats = collections.defaultdict(set)
     for page in range(1, 101):
         data = crm(api, 'GET', f'talks?filter[contact_id]={cid}&limit=100&page={page}')
         rows = data.get('_embedded', {}).get('talks', [])
         for t in rows:
             if t.get('contact_id') != cid:
                 raise SyncError('talk_filter_mismatch')
-            if t.get('source_id') == IG and t.get('chat_id'):
-                instagram_chats.add(t['chat_id'])
+            if t.get('source_id') in HANDOVER_CHANNELS and t.get('chat_id'):
+                recipient_chats[t['source_id']].add(t['chat_id'])
             if (
                 t.get('entity_id') == lid
                 and t.get('entity_type') in ('lead', 'leads')
@@ -756,8 +765,9 @@ def talk_history(api, lid, cid, ignore=()):
     if len(last) != 1:
         raise SyncError('ambiguous_last_chat')
     stamp, tid, mid = last[0]
-    if talks[tid]['source_id'] == IG and len(instagram_chats) != 1:
-        raise SyncError('multiple_instagram_recipient_chats')
+    selected = talks[tid]['source_id']
+    if len(recipient_chats[selected]) != 1:
+        raise SyncError('multiple_recipient_chats')
     return {
         'source': talks[tid]['source_id'],
         'talk': tid,
@@ -872,11 +882,20 @@ def crm_ticket(api, key, job):
         'other_fresh_deal_may_be_promoted': 'У контакта есть другая новая сделка. Проверь её этап и переписку.',
         'late_handover': 'После вручения прошло больше суток.',
         'no_previous_chat': 'У основного контакта нет подтверждённой переписки по заказу.',
+        'multiple_recipient_chats': 'У контакта несколько диалогов в этом канале. Уточни получателя.',
+        'other_unresolved_instagram_attempt': 'В этой сделке есть незавершённая отправка в Instagram.',
         'handover_text_already_seen': 'В переписке уже найден этот шаблон.',
         'provider_result_unknown': 'Сервис не подтвердил результат. Проверь переписку перед повтором.',
     }
     if job.get('reason'):
         text += ' ' + reasons.get(job['reason'], str(job['reason']))
+    channels = {IG: 'Instagram', TG: 'Telegram', WA: 'WhatsApp'}
+    for source, attempt in (job.get('attempts') or {}).items():
+        prior = int(source)
+        if prior == job.get('channel') or not (attempt.get('refusal_note') or attempt.get('reason') in RECIPIENT_ERRORS):
+            continue
+        stamp = dt.datetime.fromtimestamp(attempt['started_at'], MSK).strftime('%d.%m %H:%M')
+        text += f' {channels[prior]}, {stamp} МСК: отказ по предыдущей попытке.'
     text += ' [' + key + ':' + state + ']'
     notes = notes_for(api, job['lead'])
     if not any(n.get('params', {}).get('text') == text for n in notes):
@@ -997,9 +1016,12 @@ def next_attempt(api, key, job):
         # A specifically authorized internal recipient and route; never chosen by live customers.
         hist = job['history']
     else:
-        hist = talk_history(
-            api, lid, person['id'], [x for x in (job.get('message_id'), job.get('amo_message_id')) if x]
-        )
+        known_attempts = [job, *(job.get('attempts') or {}).values()]
+        own_messages = {
+            attempt[field] for attempt in known_attempts for field in ('message_id', 'amo_message_id')
+            if attempt.get(field)
+        }
+        hist = talk_history(api, lid, person['id'], own_messages)
     reserve = state in ('reserve_tg', 'reserve_wa')
     phone = one_phone(person)
     if reserve and (hist != job['history'] or phone != job.get('phone')):

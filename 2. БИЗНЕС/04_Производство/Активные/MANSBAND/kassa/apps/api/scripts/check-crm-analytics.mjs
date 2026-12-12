@@ -6,7 +6,7 @@ import {
   overdueTasks, periodBounds, periodCovered, qualOutsideTarget, queueArchiveStart, queueAt, queueHistory, stageAt, zonedParts, zonedTimeToUtc,
 } from "../reports/crm-analytics-calc.mjs";
 import { collectTouch } from "./crm-analytics-touch.mjs";
-import { makeProviderSnapshot, relateCalls, providerCall } from "./crm-analytics-calls.mjs";
+import { makeProviderSnapshot, relateCalls, providerCall, crmNote } from "./crm-analytics-calls.mjs";
 import { callbackMetrics } from "../reports/crm-analytics-calc.mjs";
 
 const TZ = "Europe/Moscow";
@@ -108,7 +108,7 @@ const touchDeals = [31, 32, 33, 34, 35, 36, 37, 38].map(id => ({
   id, pipelineId: SALES, result: "Успех", created: purchaseAt * 1000, closed: purchaseAt * 1000, history: [],
 }));
 const touchOptions = {
-  callFacts:{from:0,through:purchaseAt*1000+1,facts:[]},
+  callFacts:{from:0,through:purchaseAt*1000+1,facts:[{at:(purchaseAt-1)*1000,phone:"79100000032",contacts:[132]}]},
   testKassaNumbers: new Set(), testLeadIds: new Set(),
   readCash: async () => touchDeals.filter(({id}) => id !== 37).map(({id}) => ({
     number: id, amo_lead_id: id, created_lead: id, movement: id === 34,
@@ -143,6 +143,15 @@ assert.equal(touchResult.direct, 2);
 assert.equal(touchResult.prior, 2);
 assert.equal(touchResult.workflow, 1);
 assert.equal(dealOutcome(touchDeals[0], "sources", { cut: purchaseAt * 1000 + 1 }), "success");
+
+const outsideCoverage = structuredClone(touchDeals);
+await collectTouch(outsideCoverage,{...touchOptions,callFacts:{from:(purchaseAt+1)*1000,through:(purchaseAt+2)*1000,facts:[]}});
+assert.equal(outsideCoverage[0].touch,"unknown");
+assert.equal(outsideCoverage[1].touch,"unknown"); // Old CRM note alone cannot prove a phone interaction.
+const afterSale = structuredClone(touchDeals);
+await collectTouch(afterSale,{...touchOptions,callFacts:{from:0,through:(purchaseAt+10)*1000,
+  facts:[{at:(purchaseAt+1)*1000,phone:"79100000031",contacts:[131]}]}});
+assert.equal(afterSale[0].touch,"no");
 
 const tagged = deal({ id: 11, tags: [{ name: TEST_TAG }] });
 const named = deal({ id: 12, name: "тест клиента" });
@@ -454,7 +463,7 @@ assert.equal(periodCovered("sources", bounds, { complete: true, closedFrom: boun
   }
 }
 
-console.log("check-crm-analytics: ok");
+
 
 const atMsk = (day,time) => Date.parse(`2026-12-${day}T${time}+03:00`);
 const entered = atMsk("01","12:00:00");
@@ -479,6 +488,10 @@ assert.equal(overdueTasks([openTask],TZ,atMsk("01","23:59:59")+999).length,0);
 
 const callDay = Date.parse("2026-12-02T00:00:00+03:00");
 const callHour = 3600000;
+const genericNote={id:1,entity_id:3,note_type:"call_in",created_at:1,responsible_user_id:9,
+  params:{source:"Телфин",uniq:"sample"}};
+assert.equal(crmNote("contacts",genericNote).owner,null);
+assert.equal(crmNote("contacts",{...genericNote,params:{...genericNote.params,call_responsible:11}}).owner,11);
 const phone = "+79990000001";
 const ev = (id,h,inbound,result) => ({id,at:callDay+h*callHour,end:callDay+h*callHour+5000,
   inbound,result,phone,external:true});
@@ -507,7 +520,7 @@ assert.equal(extendedPeriodCalls.reached.length, 2);
 const snapshotAt = (events,links=new Map()) => makeProviderSnapshot(events,links,callDay,callDay+100*callHour).snapshot;
 const opening=ev("open",12,true,"answered");
 const nextDue=callDay+47*callHour;
-const exactDeadline={...ev("deadline",47,false,"bridged"),at:nextDue};
+const exactDeadline={...ev("deadline",47,false,"bridged"),at:nextDue,connectedAt:nextDue};
 const onTime=snapshotAt([opening,exactDeadline]);
 assert.equal(onTime.rows[0].reached.id,"deadline");
 const late=snapshotAt([opening,{...exactDeadline,at:nextDue+1}]);
@@ -520,3 +533,15 @@ const disputed=snapshotAt([opening,ev("other",35,false,"bridged")],ambiguousLink
 assert.equal(callbackMetrics(disputed,callPeriod,"all").unassigned.length,0);
 assert.equal(callbackMetrics(disputed,{...callPeriod,cut:nextDue},"all").unassigned.length,1);
 assert.equal(disputed.rows[0].attempt,undefined);
+
+const acrossDeadline = snapshotAt([opening,{...exactDeadline,at:nextDue-1000,connectedAt:nextDue+1000,end:nextDue+5000}]);
+assert.equal(acrossDeadline.rows[0].attempt.id,"deadline");
+assert.equal(acrossDeadline.rows[0].reached,undefined);
+const unfinished = snapshotAt([{...opening,at:callPeriod.cut-1000,end:callPeriod.cut+30000}]);
+assert.equal(callbackMetrics(unfinished,callPeriod,"all").missed.length,0);
+
+const sameRing=snapshotAt([{...opening,end:opening.at+17000},{...exactDeadline,at:opening.at+1000,
+  connectedAt:opening.at+3000,end:opening.at+20000}],new Map([["open",{owner:1,contacts:[]}]]));
+assert.equal(sameRing.rows[0].attempt,undefined);
+assert.equal(sameRing.rows[0].reviewAt,opening.at+17000);
+console.log("check-crm-analytics: ok");

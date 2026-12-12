@@ -129,7 +129,7 @@ def ingest(engine,platform,scheme,account,rows,source,observed_at=None,only_new=
 def ingest_returns(engine, account, rows, observed_at=None):
     at=timestamp(observed_at) if observed_at else now().isoformat()
     with transaction(engine) as s:
-        _,skus,_=index(s)
+        _,skus,_=index(s,account)
         for r in rows:
             p=r.get('product') or {};visual=r.get('visual') or {};status=visual.get('status') or {};ids=skus.get(str(p.get('sku')),set());rid=str(r['id']);schema=str(r.get('schema','')).lower()
             require(schema in ('fbs','fbo'),'Неизвестная схема возврата',422)

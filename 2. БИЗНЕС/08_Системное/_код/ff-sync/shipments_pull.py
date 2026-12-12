@@ -26,6 +26,7 @@ from db import (
 )
 from net import OZON_BASE, WB_BASE, ozon_headers, req, wb_headers, wb_read
 from orders_pull import WB_FBS_WAREHOUSES, filter_wb_fbs, ozon_fbs_served, moment_of, ozon_list, pull_wb_fbo, pull_wb_fbs, since_days
+from orders_pull import moscow_stamp as ozon_stamp
 
 MSK = timezone(timedelta(hours=3))
 MARK_KEYS = {
@@ -52,16 +53,6 @@ def day_of(raw):
 def stamp_of(raw):
     """Дата и время до минуты: смена делит заказы по времени поступления."""
     return (moment_of(raw) or "")[:16]
-
-
-def ozon_stamp(raw, seconds=False):
-    """Ozon отдаёт UTC; смена и крайний срок отображаются по Москве."""
-    if not raw:
-        return ''
-    dt = datetime.fromisoformat(str(raw).replace('Z', '+00:00'))
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(MSK).strftime('%Y-%m-%d %H:%M:%S' if seconds else '%Y-%m-%d %H:%M')
 
 
 def ozon_composition(products):
@@ -254,11 +245,20 @@ def wb_statuses(token, order_ids, strict=False):
             if strict:
                 raise RuntimeError("WB статусы: HTTP %s" % r.status_code)
             continue
-        for row in (r.json() or {}).get("orders") or []:
-            found[str(row.get("id") or "")] = {
-                "supplier": row.get("supplierStatus") or "",
-                "wb": row.get("wbStatus") or "",
-            }
+        requested = set(map(str, ids[i : i + 1000]))
+        batch = r.json().get("orders")
+        if not isinstance(batch, list):
+            if strict:
+                raise RuntimeError("WB не вернул список статусов")
+            continue
+        for row in batch:
+            ext = str(row.get("id") or "") if isinstance(row, dict) else ""
+            if (ext not in requested or ext in found or not row.get("supplierStatus")
+                    or not row.get("wbStatus")):
+                if strict:
+                    raise RuntimeError("WB вернул неполный или неоднозначный статус задания")
+                continue
+            found[ext] = {"supplier": row["supplierStatus"], "wb": row["wbStatus"]}
     if strict and set(map(str, ids)) - set(found):
         raise RuntimeError("WB статусы: ответ неполный, прежние статусы сохранены")
     return found
@@ -311,7 +311,12 @@ def pull_ozon_get(headers, kind, posting_number, strict=False):
         r = req("POST", url, headers=headers, json=body)
         if r.status_code == 200:
             data = r.json()
-            return data.get("result") or data
+            detail = data.get("result", data) if isinstance(data, dict) else None
+            if isinstance(detail, dict) and detail.get("posting_number") == str(posting_number):
+                return detail
+            if strict:
+                raise RuntimeError("Ozon не подтвердил запрошенный номер отправления")
+            return None
     if strict:
         raise RuntimeError("Ozon детали: HTTP %s" % r.status_code)
     return None
@@ -494,12 +499,13 @@ def handle_wb_fbs(client, cab, orders, status_cache=None):
         supply_id = str(order.get("supplyId") or "").strip()
         if row is not None and supply_id and str(row["supply_ext"] or "") != supply_id:
             set_shipment_supply([row["id"]], supply_id)
-        if row is not None and ext_id not in fresh:
-            if (row["status"] or "") == status and (row["status_group"] or "") == group:
-                continue
         skus = order.get("skus") or []
         article = order.get("article") or ""
         barcode = skus[0] if skus else ""
+        if (row is not None and ext_id not in fresh and row["status"] == status
+                and row["status_group"] == group and row["article"] == article
+                and row["barcode"] == barcode and row["qty"] == 1):
+            continue
         cat = catalog_of(client["id"], barcode, article)
         n += save_row(
             client,
@@ -550,12 +556,16 @@ def handle_wb_fbo(client, cab, orders):
     for order in orders:
         status = "отменён" if order.get("isCancel") else "со склада WB"
         row = known.get(str(order.get("srid") or ""))
-        if row is not None and (row["status"] or "") == status:
-            continue
         bag = []
         collect_marks(order, bag)
         article = order.get("supplierArticle") or ""
         barcode = order.get("barcode") or ""
+        qty = float(order.get("quantity", 1))
+        if not qty.is_integer() or qty <= 0:
+            raise RuntimeError("WB FBO не подтвердил целое положительное количество")
+        if (row is not None and row["status"] == status and row["article"] == article
+                and row["barcode"] == barcode and row["qty"] == qty):
+            continue
         cat = catalog_of(client["id"], barcode, article)
         n += save_row(
             client,
@@ -567,7 +577,7 @@ def handle_wb_fbo(client, cab, orders):
             article,
             barcode,
             cat["name"] or article,
-            float(order.get("quantity") or 1),
+            qty,
             uniq_marks(bag),
             extra={
                 # заказ по стоку WB: товар уже на складе площадки, статуса доставки

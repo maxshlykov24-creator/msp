@@ -944,13 +944,14 @@ export function medianHours(rows, stages) {
 
 export function callbackMetrics(snapshot, period, owner) {
   const cutoff = Math.min(snapshot.through, period.cut - 1);
-  const rows = snapshot.rows.filter(row => row.at >= period.from && row.at < period.cut &&
+  const rows = snapshot.rows.filter(row => row.at >= period.from && row.at < period.cut && (row.settledAt ?? row.at) <= cutoff &&
     (owner === "all" || row.owner === owner));
   const timely = (row, event) => event != null && event.at <= cutoff && event.at <= row.due;
   return {
     missed: rows,
     attempted: rows.filter(row => timely(row, row.attempt)),
-    reached: rows.filter(row => timely(row, row.reached)),
+    reached: rows.filter(row => timely(row, row.reached) && (row.reached.connectedAt ?? row.reached.at) <= cutoff &&
+      (row.reached.connectedAt ?? row.reached.at) <= row.due),
     pending: rows.filter(row => !timely(row, row.attempt) && row.due >= cutoff),
     expired: rows.filter(row => !timely(row, row.attempt) && row.due < cutoff),
     unassigned: rows.filter(row => !row.owner || row.ambiguous || row.reviewAt <= cutoff),
