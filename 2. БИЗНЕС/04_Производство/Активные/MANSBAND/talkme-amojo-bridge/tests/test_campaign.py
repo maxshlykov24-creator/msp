@@ -808,3 +808,153 @@ def test_budget_wait_resumes_existing_deal_and_intended_channel(db,monkeypatch):
     m.production_tick(db,object(),'asset')
     assert seen==[(123,'prepared',1)]
     assert db.scalars(select(m.Part)).one().state=='absent'
+
+
+@pytest.fixture
+def max_window(db, native, monkeypatch):
+    stamp = [datetime(2026, 12, 12, 9, tzinfo=timezone.utc)]
+    monkeypatch.setattr(m, 'now', lambda: stamp[0])
+    monkeypatch.setattr(m, 'duty', lambda _: 1)
+    native.lead['responsible_user_id'] = 1
+    j = native.j
+    j.snapshot = {**j.snapshot, 'phone':j.snapshot['routes'][0]['recipient']['phone'], 'enriched':True,
+                  'chat_history':'new', 'routes':[*j.snapshot['routes'],
+                  {'channelId':'wa', 'transport':'whatsapp', 'recipient':{'chatId':'legacy'}}]}
+    db.add(m.Control(id='pilot', data={'allowlist':[j.person]}))
+    db.commit()
+    return native, stamp
+
+
+def test_max_first_message_and_photo_keep_original_position(db, max_window):
+    n, stamp = max_window
+    j = n.j
+    assert not n.history
+    assert m.send_part(db,j,n.c,0,'text','asset') == 'halt'
+    assert m.send_part(db,j,n.c,2,'text','asset') == 'halt'
+    m.dispatch(db,j,n.c,'asset')
+    m.dispatch(db,j,n.c,'asset')
+    assert [path for path, body in n.calls] == ['/api/v4/bots/22/run']
+    assert db.scalars(select(m.Part.position)).all() == [1]
+    n.echo(position=1)
+    n.echo(position=1)
+    m.reconcile(db,n.c)
+    stamp[0] += timedelta(seconds=30)
+    def photo(path,json,**options):
+        n.c.wz.posts.append(json)
+        return httpx.Response(201,json={'messageId':'photo-id'})
+    n.c.wz.post = photo
+    m.dispatch(db,j,n.c,'asset')
+    m.dispatch(db,j,n.c,'asset')
+    assert len(n.c.wz.posts) == 1
+    assert (n.c.wz.posts[0]['channelId'], n.c.wz.posts[0]['chatId']) == ('two','resolved')
+    assert [(p.position,p.kind) for p in db.scalars(select(m.Part).order_by(m.Part.id))] == [(1,'text'),(1,'photo')]
+
+
+def test_max_preview_does_not_modify_frozen_routes_or_require_history(db, max_window):
+    n, _ = max_window
+    j = n.j
+    original = [n.j.snapshot['routes'][0], n.j.snapshot['routes'][2]]
+    j.snapshot = {**j.snapshot, 'routes':original}
+    db.commit()
+    assert m.outbound_routes(j, m.outbound_account(db,m.now())) == [
+        (2, {'transport':'max','channelId':'two','recipient':{'phone':j.snapshot['phone']}})]
+    assert j.snapshot['routes'] == original
+    m.dispatch(db,j,n.c,'asset')
+    assert j.snapshot['routes'][:2] == original
+    assert db.scalars(select(m.Part.position)).all() == [2]
+    assert n.calls[0][0] == '/api/v4/bots/22/run'
+
+
+@pytest.mark.parametrize('event',['SPAM','BAD_CONTACT','timeout'])
+def test_max_errors_do_not_repeat_advertisement(db, max_window, event):
+    n, stamp = max_window
+    m.dispatch(db,n.j,n.c,'asset')
+    if event != 'timeout':
+        n.echo('error',event,position=1)
+    stamp[0] += timedelta(minutes=7)
+    m.reconcile(db,n.c)
+    m.dispatch(db,n.j,n.c,'asset')
+    assert len(n.calls)==1 and not n.c.wz.posts
+    assert n.j.state == ('unreachable' if event=='BAD_CONTACT' else 'attention')
+    assert bool(m.account_halt(db)) == (event=='SPAM')
+
+
+def test_wrong_source_and_global_halt_prevent_even_direct_send(db,max_window,monkeypatch):
+    from app import reservation_reminders as reminders
+    from types import SimpleNamespace
+    n, _ = max_window
+    monkeypatch.setattr(reminders,'ReminderSettings',lambda:SimpleNamespace(max_channel='another-account'))
+    assert not m.outbound_routes(n.j,m.outbound_account(db,m.now()))
+    assert m.send_part(db,n.j,n.c,1,'text','asset')=='halt'
+    monkeypatch.setattr(reminders,'ReminderSettings',lambda:SimpleNamespace(max_channel='two'))
+    db.add(m.Control(id='campaign-halt',data={'reason':'SPAM'}));db.commit()
+    m.dispatch(db,n.j,n.c,'asset')
+    assert m.send_part(db,n.j,n.c,1,'text','asset')=='halt'
+    assert not n.calls and not n.c.wz.posts
+
+
+def test_unsubscribe_before_first_contact_is_durable_and_deduplicated(db, max_window):
+    n, _ = max_window
+    n.j.test=False
+    db.commit()
+    msg={'messageId':'opt','channelId':'two','chatType':'max','chatId':'remote-id','isEcho':False,
+         'dateTime':m.now().isoformat(),'contact':{'phone':n.j.snapshot['phone']},'text':'СТОП'}
+    m.record_messages(db,{'messages':[msg,msg]})
+    assert db.get(m.Control,'unsubscribe-'+n.j.person)
+    assert len(db.scalars(select(m.ResponseEvent)).all())==1
+    assert m.send_part(db,n.j,n.c,1,'text','asset')=='halt' and not n.calls
+
+
+def test_max_wrong_source_echo_cannot_rebind_photo(db,max_window):
+    n,_=max_window
+    m.dispatch(db,n.j,n.c,'asset')
+    n.echo(position=1)
+    m.reconcile(db,n.c)
+    bad={'messageId':'next-id','channelId':'one','chatType':'telegram','chatId':'other',
+         'isEcho':True,'dateTime':m.now().isoformat()}
+    m.record_messages(db,{'messages':[bad]})
+    assert n.j.snapshot['routes'][1]['resolved_chat_id']=='resolved'
+
+
+def test_late_restriction_after_completion_and_report_after_final_window(db, max_window):
+    n, stamp = max_window
+    j=n.j
+    j.test=False
+    j.state='complete'
+    j.sent_at=stamp[0]
+    db.add_all([m.Part(recipient_id=j.id,position=1,kind=k,crm_id=k,state='sent',message_id=k)
+                for k in ('text','photo')])
+    untouched=m.Recipient(campaign=m.CAMPAIGN,person='untouched',segment=4,test=False,state='queued',snapshot={})
+    db.add(untouched)
+    db.add(ReminderEvent(key='text-read',message_id='text',status='read'))
+    db.commit()
+    before=m.detailed_report(db)
+    assert before['outcomes']=={'bundle_sent_delivery_unconfirmed':1,'untouched':1}
+    assert before['text_delivered_or_read']==1
+    db.add(ReminderEvent(key='late-error',message_id='photo',status='error',error_code='SPAM'))
+    db.commit()
+    m.reconcile(db,n.c)
+    m.reconcile(db,n.c)
+    assert m.account_halt(db)
+    stamp[0]=datetime(2026,12,31,17,tzinfo=timezone.utc)
+    db.add(ReminderEvent(key='late-photo',message_id='photo',status='delivered'))
+    db.commit()
+    after=m.detailed_report(db)
+    assert after['outcomes']=={'bundle_delivered':1,'offer_ended_untouched':1}
+    assert after['offer_closed'] and sum(after['outcomes'].values())==after['recipients']
+    assert m.queue_condition(db)[1]=='offer_expired'
+    assert m.send_part(db,j,n.c,1,'text','asset')=='halt' and not n.calls
+
+
+def test_max_budget_uses_eligible_route_and_preserves_attempted_snapshot(db,max_window):
+    n,_=max_window
+    j=n.j
+    j.state='queued'
+    j.test=False
+    db.commit()
+    assert m.queue_next(db,available_channels={'telegram','whatsapp'}) is None
+    assert m.queue_next(db,available_channels={'max'})==j
+    db.add(m.Part(recipient_id=j.id,position=0,kind='text',crm_id='frozen',state='absent',reason='BAD_CONTACT'))
+    db.commit()
+    m.refresh_history_day(db)
+    assert j.snapshot['enriched'] and j.snapshot['routes'][0]['transport']=='telegram'

@@ -204,7 +204,10 @@ def _ozon_product_info(row, data):
         if prod.get('quantity') != int(item.get('qty') or 0):
             raise KizError('Количество товара изменилось. Обнови отправления и открой КиЗ заново.')
         examples = prod.get("exemplars")
-        if not isinstance(examples, list) or len(examples) != int(prod["quantity"]):
+        if examples in (None, []) and not _ozon_mark_available(prod) and not any(
+                v is True and k.endswith("_needed") for k, v in prod.items()):
+            prod["exemplars"] = examples = []
+        elif not isinstance(examples, list) or len(examples) != int(prod["quantity"]):
             raise KizError("Ozon вернул неполный список экземпляров товара")
         ids = {str(ex.get("exemplar_id") or "") for ex in examples if isinstance(ex, dict)}
         if "" in ids or len(ids) != len(examples):
@@ -327,6 +330,8 @@ def _ozon_state(row, cab):
     if r.status_code != 200:
         _fail(r, "Ozon не подтвердил результат проверки экземпляров")
     data = r.json() or {}
+    if not isinstance(data, dict):
+        raise KizError("Ozon не подтвердил результат проверки экземпляров")
     if data.get("posting_number") not in (None, row["ext_id"]):
         raise KizError("Ozon вернул статус другого отправления")
     return str(data.get("status") or "")
@@ -1026,11 +1031,11 @@ def clear_ozon_marks(ship_id):
             if prior:
                 if _ozon_reconcile(row, cab, prior, data["products"]):
                     wb_marks.release(row)
-                elif _ozon_state(row, cab) != "ship_not_available":
+                elif _ozon_state(row, cab) not in ("ship_available", "ship_not_available"):
                     raise KizError("Ozon ещё не подтвердил отправленные КиЗ. Обнови статус перед удалением.")
-                elif not previous:
+                elif not previous and not products:
                     raise KizError("Сверь отклонённые экземпляры в Ozon перед новой передачей.")
-            if previous:
+            if previous or prior:
                 wb_marks.reserve(row, [], previous.union((prior or {}).get("held", [])), products)
                 r = req("POST", OZON_SET, headers=ozon_headers(cab["client_id_ext"], cab["token"]),
                         json={"posting_number": row["ext_id"], "products": products}, retry_safe=False)

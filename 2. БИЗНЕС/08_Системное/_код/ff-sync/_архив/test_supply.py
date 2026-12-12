@@ -1395,10 +1395,17 @@ remote_exemplars=copy.deepcopy(exemplars)
 remote_code='010463056831742321FROMOZONXL'
 remote_exemplars['products'][1]['exemplars'][0]['marks']=[{'mark':remote_code,'mark_type':'mandatory_mark'}]
 with patch.object(kiz,'_ozon_create',return_value=remote_exemplars):
-    remote_plan=kiz.plan(mid)
-    assert remote_code in remote_plan['codes']
-    assert {'code':remote_code,'product_id':5655501130} in remote_plan['assignments']
-assert next(m for m in db.list_shipment_marks([mid]) if m['code']==remote_code)['article']=='Комбинезон XL'
+    assert "измен" in kiz.plan(mid)["note"]
+    assert kiz.missing_mark_note(db.get_shipments_by_ids([mid]))
+    assert {m["code"] for m in db.list_shipment_marks([mid])} == set(multi_codes)
+    # Другой заказ, ранее заполненный только через личный кабинет.
+    external = dict(multi, posting_number="MULTI-LK-2X2")
+    with patch.object(shipments_pull, "pull_ozon_get", return_value=external):
+        shipments_pull.handle_ozon(client, cab, "fbs", [external], {})
+    external_id = db.get_shipments_by_ext(oz_cab, "fbs", [external["posting_number"]])[0]["id"]
+    remote_plan = kiz.plan(external_id)
+    assert {"code":remote_code,"product_id":5655501130} in remote_plan["assignments"]
+assert next(m for m in db.list_shipment_marks([external_id]) if m["code"]==remote_code)["article"]=="Комбинезон XL"
 
 test_ozon_cursor()
 print('Ozon: состав 2×2, поиск, московское время, печать, отчёты, КиЗ по SKU, обновление состава и защита частичной записи проверены')
@@ -1494,15 +1501,16 @@ print('Ozon: существующие экземпляры с запретом �
 # Требование Ozon сильнее локального кеша; коды из ЛК признаются перед сборкой.
 with patch.object(kiz, '_ozon_create', return_value=unmarked):
     assert kiz.plan(mid)['need'] == 0
-    assert kiz.missing_mark_note(db.get_shipments_by_ids([mid])) == ''
+    assert kiz.missing_mark_note(db.get_shipments_by_ids([mid]))
+    assert kiz.missing_mark_note(db.get_shipments_by_ids([external_id])) == ''
 required_data = copy.deepcopy(exemplars)
 with patch.object(kiz, '_ozon_create', return_value=required_data):
     assert kiz.missing_mark_note(db.get_shipments_by_ids([mid]))
 for p in required_data['products']:
     for ex in p['exemplars']:
-        ex['marks'] = [{'mark_type':'mandatory_mark', 'mark':'already-in-ozon'}]
+        ex['marks'] = [{'mark_type':'mandatory_mark', 'mark':'010463056831742321LK' + str(ex["exemplar_id"])}]
 with patch.object(kiz, '_ozon_create', return_value=required_data):
-    assert kiz.missing_mark_note(db.get_shipments_by_ids([mid])) == ''
+    assert kiz.missing_mark_note(db.get_shipments_by_ids([external_id])) == ''
 optional_data = copy.deepcopy(exemplars)
 for p in optional_data['products']:
     p['is_mandatory_mark_needed'] = False
@@ -1511,7 +1519,7 @@ with patch.object(kiz, '_ozon_create', side_effect=editable(optional_data)):
     assert kiz.plan(mid)['need'] == 0
     assert kiz.plan(mid)['can_submit'] is True
     assert kiz.plan(mid)['skip_scan'] is True
-    assert kiz.missing_mark_note(db.get_shipments_by_ids([mid])) == ''
+    assert kiz.missing_mark_note(db.get_shipments_by_ids([external_id])) == ''
     CALLS.clear()
     assert kiz.submit(mid,scan_raw,scan_assign)['sent'] == 4
 print('Ozon: требования API, необязательные КиЗ и коды из ЛК проверены')

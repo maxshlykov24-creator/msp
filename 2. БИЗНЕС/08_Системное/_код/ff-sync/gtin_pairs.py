@@ -90,7 +90,7 @@ if len(_BY_ARTICLE) != 33 or len(_BY_GTIN) != 33:
 
 
 def applies(client_code, client_id_ext):
-    return bool(_BY_ARTICLE) and str(client_code or "").strip() == CLIENT_CODE and str(client_id_ext or "").strip() == CABINET_EXT
+    return str(client_code or "").strip() == CLIENT_CODE and str(client_id_ext or "").strip() == CABINET_EXT
 
 
 def listed_gtin(client_code, client_id_ext, article):
@@ -105,6 +105,8 @@ def bind_gtin(client_code, client_id_ext, article, item_gtin):
     None значит, что список этот артикул не ведёт и поле заказа остаётся как было.
     Сообщение значит, что в заказе уже лежит другой номер: победителя не выбираем.
     """
+    if applies(client_code, client_id_ext) and not _BY_ARTICLE:
+        return None, "Справочник GTIN кабинета не прошёл проверку. Сверь список перед сборкой."
     number = listed_gtin(client_code, client_id_ext, article)
     if not number:
         return None, ""
@@ -118,6 +120,8 @@ def scan_stop(client_code, client_id_ext, article, code_gtin):
     """Пусто, если код можно нести дальше. В тексте нет самого кода."""
     if not applies(client_code, client_id_ext):
         return ""
+    if not _BY_ARTICLE:
+        return "Справочник GTIN кабинета не прошёл проверку. Сверь список перед сборкой."
     number = _BY_ARTICLE.get(article_key(article), "")
     got = str(code_gtin or "")
     if got and (len(got) != 14 or not got.isdigit()):

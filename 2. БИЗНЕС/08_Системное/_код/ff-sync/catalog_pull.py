@@ -101,6 +101,10 @@ def pull_wb(token):
         if not isinstance(batch, list) or not isinstance(cur, dict) or cur.get("total") != len(batch):
             raise RuntimeError("WB: неполная страница каталога")
         for card in batch:
+            if not isinstance(card, dict) or not card.get("vendorCode") or not isinstance(card.get("sizes"), list) or not card["sizes"]:
+                raise RuntimeError("WB: карточка без артикула или списка вариантов")
+            if any(not isinstance(size, dict) or not size.get("chrtID") or not isinstance(size.get("skus"), list) for size in card["sizes"]):
+                raise RuntimeError("WB: неполная строка варианта товара")
             key = card.get("nmID") if isinstance(card, dict) else None
             if not key or key in seen:
                 raise RuntimeError("WB: отсутствующий или повторный nmID в каталоге")
@@ -244,6 +248,8 @@ def ozon_info(client_id, api_key, offer_ids):
         } != set(chunk):
             raise RuntimeError("Ozon: ответ с карточками товаров неполный")
         for item in details:
+            if not item.get("name") or not isinstance(item.get("barcodes"), list):
+                raise RuntimeError("Ozon: карточка без названия или списка штрихкодов")
             out[item["offer_id"]] = item
     return out
 
