@@ -321,35 +321,25 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         const slot = pendingPrefix+Array.from(new Uint8Array(fingerprint), byte=>byte.toString(16).padStart(2,"0")).join("");
         const key = sessionStorage.getItem(slot) ?? id;
         sessionStorage.setItem(slot,key);
+        let saved: Deal;
         try {
-          const saved = await api.post<Deal>("/deals?background=1", {...d,id:key,idempotencyKey:key,photos,checkoutDay});
-          sessionStorage.removeItem(slot);
-          setDeals(prev => [saved, ...prev.filter(row => row.number !== saved.number && row.id !== saved.id)]);
-          setRestoredNumber(saved.number);
-          // После продажи/оплаты сертификатом — обновить реестр балансов
-          const touchedCert =
-            d.kind === "cert_plastic" ||
-            d.kind === "cert_digital" ||
-            d.payments.some((p) => !!p.certificateNumber);
-          if (touchedCert) {
-            api.get<Certificate[]>("/certificates").then(setCertificates).catch(() => {});
+          saved = await api.post<Deal>("/deals?background=1", {...d,id:key,idempotencyKey:key,photos,checkoutDay});
+        } catch (error) {
+          if (error instanceof ApiError && error.status < 500 && ![0,408,409].includes(error.status)) {
+            sessionStorage.removeItem(slot);
+            throw error;
           }
-
-          return saved;
-        } catch (err) {
-          if (!(err instanceof ApiError) || err.status>=500 || [0,408,409].includes(err.status)) {
-            const saved=await api.get<Deal>("/deals/saved/"+encodeURIComponent(key)).catch(()=>null);
-            if(saved) {
-              setDeals(prev=>[saved,...prev.filter(row=>row.id!==d.id && row.number!==saved.number)]);
-              sessionStorage.removeItem(slot);
-              return saved;
-            }
-          } else sessionStorage.removeItem(slot);
-          // Неподтверждённый локальный номер не показываем как принятый.
-          setDeals((prev) => prev.filter((x) => x.id !== d.id));
-
-          throw err;
+          const confirmed = await api.get<Deal>("/deals/saved/" + encodeURIComponent(key)).catch(() => null);
+          if (!confirmed) throw error;
+          saved = confirmed;
         }
+        sessionStorage.removeItem(slot);
+        setDeals(prev => [saved, ...prev.filter(row => row.number !== saved.number && row.id !== saved.id)]);
+        setRestoredNumber(saved.number);
+        if (d.kind === "cert_plastic" || d.kind === "cert_digital" || d.payments.some(p => p.certificateNumber)) {
+          api.get<Certificate[]>("/certificates").then(setCertificates).catch(() => {});
+        }
+        return saved;
       },
       updateDealStage: (id, stage, reason) => {
         setDeals((prev) =>
