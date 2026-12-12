@@ -1,3 +1,4 @@
+import { onlySaleAccessories } from "@kassa/shared";
 import { acceptsSuitSurcharge, isDealOverdue, recalculateDealTotals } from "@kassa/shared";
 import { DatePicker } from "../components/DatePicker";
 import { canCancelMoney, holdPaymentError, isPaidHold, amoOtlozhka, AUTOMATIC_HOLD_STAGES, HOLD_DEAL_KINDS, RESERVE_UNTIL_KINDS, isApproxDateStage, isHoldStage, isPartialPayment, defaultPromiseUntil, defaultHoldUntil, holdStageError, reserveUntilForSave, stageDateError } from "@kassa/shared";
@@ -426,7 +427,7 @@ export function DealWorkspace({
   ].filter(Boolean) as string[];
   const missingRequired = [
     ...fieldGaps,
-    tracksCart ? movementRequiredGap(stage, movementSatisfied) : false,
+    tracksCart && !onlySaleAccessories(items) ? movementRequiredGap(stage, movementSatisfied) : false,
   ].filter(Boolean) as string[];
   const baseFilled = missingRequired.length === 0;
   const due = total;
@@ -854,6 +855,7 @@ export function DealWorkspace({
             readOnly={readOnly || posted}
             noPrice={live.kind === "rental"}
             dealNumber={live.number}
+            allowAccessories={canEdit}
             dealKind={live.kind}
             movementStore={live.store || "На Бауманской"}
             onMovementCreated={(summary) => {

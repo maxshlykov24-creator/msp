@@ -24,6 +24,10 @@ export const SALE_ACCESSORY_DEFAULTS = [
 const accessoryIds = new Set<string>(SALE_ACCESSORY_DEFAULTS.map(row => row.id));
 export const isSaleAccessory = (productId: string) => accessoryIds.has(productId);
 
+export function onlySaleAccessories(items: readonly {productId: string}[]): boolean {
+  return items.length > 0 && items.every(item => isSaleAccessory(item.productId));
+}
+
 export const STORES = ["На Бауманской", "На Пятницкой", "Онлайн-магазин"] as const;
 
 export const STORE_ADDRESS: Record<Store, string> = {

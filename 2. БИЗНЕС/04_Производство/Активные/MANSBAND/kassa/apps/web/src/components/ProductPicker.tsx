@@ -132,7 +132,7 @@ function SuitBreakWarning({ items, store }: { items: CartItem[]; store: string }
   const payload = useMemo(
     () =>
       items
-        .filter((it) => !it.isReturn && it.qty > 0 && it.productId)
+        .filter((it) => !it.isReturn && it.qty > 0 && it.productId && !isSaleAccessory(it.productId))
         .map((it) => ({ productId: it.productId, qty: it.qty })),
     [items]
   );
@@ -253,7 +253,7 @@ function useSuitGrouping(items: CartItem[], onChange: (items: CartItem[]) => voi
   const payload = useMemo(
     () =>
       items
-        .filter((it) => !it.isReturn && it.qty > 0 && it.productId && !it.suitSplit)
+        .filter((it) => !it.isReturn && it.qty > 0 && it.productId && !isSaleAccessory(it.productId) && !it.suitSplit)
         .map((it) => ({ productId: it.productId, qty: it.qty })),
     [items]
   );
@@ -373,6 +373,7 @@ export function ProductPicker({
   dealNumber,
   dealKind,
   showMovement = true,
+  allowAccessories = true,
   ensureDeal,
   onMovementCreated,
   movementStore,
@@ -385,6 +386,7 @@ export function ProductPicker({
   dealNumber?: number;
   dealKind?: string;
   showMovement?: boolean;
+  allowAccessories?: boolean;
   /** Черновик ещё не в базе: по «Запустить» сначала сохранить заявку. */
   ensureDeal?: () => Promise<{ dealNumber: number; store: string } | null>;
   onMovementCreated?: (summary: string) => void;
@@ -908,7 +910,7 @@ export function ProductPicker({
         )}
       </div>}
 
-      {dealKind === "sale" && !readOnly && !allowedMap && (
+      {allowAccessories && dealKind === "sale" && !readOnly && !allowedMap && (
         <SaleAccessories items={items} onChange={onChange} />
       )}
 

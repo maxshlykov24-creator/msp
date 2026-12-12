@@ -1,3 +1,4 @@
+import { onlySaleAccessories } from "@kassa/shared";
 import { DatePicker } from "../../components/DatePicker";
 import { defaultPromiseUntil, isApproxDateStage } from "@kassa/shared";
 import { useEffect, useRef, useState } from "react";
@@ -128,7 +129,7 @@ export function SaleForm({ onDone, onBack = onDone }: { onDone: () => void; onBa
     stage !== "Дано обещание" && items.length === 0 && "Товары",
     ...changeTipsMissing(paid, total, changeInfo, tips),
   ].filter(Boolean) as string[];
-  const missingRequired = [...fieldGaps, movementRequiredGap(stage, movementCreated)].filter(Boolean) as string[];
+  const missingRequired = [...fieldGaps, !onlySaleAccessories(items) && movementRequiredGap(stage, movementCreated)].filter(Boolean) as string[];
   const fieldsFilled = fieldGaps.length === 0;
   const missingForSuccess = sourceMissingForSuccess(client);
   const baseFilled = missingRequired.length === 0;
