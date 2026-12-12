@@ -174,7 +174,7 @@ export async function issue(cert: Certificate, reviewedLegacy=false): Promise<bo
   const number=canonicalNumber(cert.number);
   return db.transaction(async tx=>{
     const held=await tx.execute(sql`SELECT * FROM certificate_numbers WHERE number=${number} FOR UPDATE`);
-    if(held.length && !(reviewedLegacy && held[0]!.state==='reserved'))return false;
+    if(held.length && !(reviewedLegacy && held[0]!.state==='reserved' && held[0]!.source_key == null))return false;
     if(!held.length){const reserved=await tx.execute(sql`INSERT INTO certificate_numbers(number,state) VALUES (${number},'issued') ON CONFLICT DO NOTHING RETURNING number`);if(!reserved.length)return false;}
     const inserted=await tx.insert(certificates).values({number,nominal:Math.round(cert.nominal*100),balance:Math.round(cert.balance*100),status:cert.status,type:cert.type,guestName:cert.guestName,buyerDealNumber:cert.buyerDealNumber,issuedAt:cert.issuedAt,validUntil:cert.validUntil,validFrom:cert.validFrom??null}).onConflictDoNothing().returning({number:certificates.number});
     if(inserted.length)await tx.execute(sql`UPDATE certificate_numbers SET state='issued' WHERE number=${number}`);
@@ -241,6 +241,11 @@ export async function importCsv(csv: string, dryRun: boolean): Promise<Certifica
   for (let i = 1; i < lines.length; i++) {
     const values = splitCsvLine(lines[i]!, delimiter);
     const raw = Object.fromEntries(headers.map((h, idx) => [h, values[idx] ?? ""]));
+    if (!raw.balance?.trim()) {
+      errors.push({ line: i + 1, message: "Укажите подтверждённый остаток. Для погашенного сертификата укажите 0." });
+      continue;
+    }
+    raw.number = canonicalNumber(raw.number ?? "");
     const parsed = certificateImportRowSchema.safeParse(raw);
     if (!parsed.success) {
       errors.push({ line: i + 1, message: parsed.error.issues[0]?.message ?? "Некорректная строка" });
@@ -253,21 +258,21 @@ export async function importCsv(csv: string, dryRun: boolean): Promise<Certifica
     seenNumbers.add(parsed.data.number);
     rows.push({ ...parsed.data, status: parsed.data.balance > 0 ? "active" : "used" });
   }
-  const existing = rows.length
-    ? await db.select({ number: certificates.number }).from(certificates)
-    : [];
-  const requested = new Set(rows.map((r) => r.number));
-  const conflicts = existing.filter((r) => requested.has(r.number)).map((r) => r.number);
+  const existing = rows.length ? await db.execute(sql`
+    SELECT number FROM certificates
+    UNION SELECT number FROM certificate_numbers WHERE state <> 'reserved' OR source_key IS NOT NULL
+  `) : [];
+  const requested = new Set(rows.map(row => row.number));
+  const conflicts = new Set(existing.map(row => String(row.number)).filter(number => requested.has(number)));
   let imported = 0;
   if (!dryRun && errors.length === 0) {
     for (const row of rows) {
-      const before = await db.select({ number: certificates.number }).from(certificates)
-        .where(eq(certificates.number, row.number)).limit(1);
-      if (before[0]) continue;
+      if (conflicts.has(row.number)) continue;
       if (await issue(row, true)) imported++;
+      else conflicts.add(row.number);
     }
   }
-  return { valid: rows.length, conflicts, errors, imported, dryRun };
+  return { valid: rows.length, conflicts: [...conflicts], errors, imported, dryRun };
 }
 
 /** Invalidates an unspent certificate only; never performs a financial refund. */

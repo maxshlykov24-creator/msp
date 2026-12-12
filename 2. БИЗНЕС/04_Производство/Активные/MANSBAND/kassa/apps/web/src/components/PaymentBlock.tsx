@@ -122,13 +122,20 @@ export function PaymentBlock({
     const timer = setTimeout(() => {
       api.get<Certificate>(`/certificates/${encodeURIComponent(number)}`)
         .then(cert => { if (current) setLookup({ number, cert }); })
-        .catch(error => {
+        .catch(async error => {
           if (!current) return;
-          setLookup({
-            number,
-            error: error instanceof ApiError && error.status === 404
-              ? "Сертификат не найден" : "Не удалось проверить сертификат",
-          });
+          let message = "Не удалось проверить сертификат";
+          if (error instanceof ApiError && error.status === 404) {
+            try {
+              const reserved = await api.get<Array<{ number: string }>>("/certificates/reserved");
+              message = reserved.some(row => row.number === number)
+                ? "Номер есть в реестре. Для оплаты нужно подтвердить остаток и срок действия в разделе «Сертификаты»."
+                : "Сертификат не найден";
+            } catch {
+              message = "Не удалось проверить реестр номеров. Повторите проверку.";
+            }
+          }
+          if (current) setLookup({ number, error: message });
         });
     }, 300);
     return () => {

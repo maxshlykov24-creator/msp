@@ -13,6 +13,22 @@ await r.initializeCertificateRegistry();await r.initializeCertificateRegistry();
 const reserved=await r.reservedNumbers();assert(reserved.some(x=>x.number==='00873'));assert.equal(r.canonicalNumber(' mb48379261 '),'MB-4837-9261');assert.equal(r.canonicalNumber('00881'),'00881');
 const base={number:'',nominal:100,balance:100,status:'active',type:'digital',issuedAt:moscowTodayYmd(),validFrom:moscowTodayYmd(),validUntil:'2099-01-01'};
 const heldSource='test:'+crypto.randomUUID();const heldNumber=await r.reserveNumber(heldSource);assert(!(await c.list()).some(x=>x.number===heldNumber));const completed=await r.ensureCertificate(heldSource,base);assert.equal(completed.number,heldNumber);
+const csvHeader = 'номер;номинал;остаток;тип;дата выдачи;действителен с;действителен до';
+const importRow = (number, balance) => [csvHeader, [number, 100, balance, 'plastic', '2026-01-01', '2026-01-01', '2099-01-01'].join(';')].join('\n');
+const importNumber = await c.generateDigitalNumber();
+const blank = await c.importCsv(importRow(importNumber, ''), false);
+assert.equal(blank.errors.length, 1);
+assert.equal(await c.getCertificate(importNumber), null);
+const zero = await c.importCsv(importRow(importNumber.replaceAll('-', '').toLowerCase(), '0'), false);
+assert.equal(zero.imported, 1);
+assert.equal((await c.getCertificate(importNumber)).status, 'used');
+const pending = await r.reserveNumber('test:' + crypto.randomUUID());
+for (const preview of [true, false]) {
+  const result = await c.importCsv(importRow(pending, 90), preview);
+  assert.deepEqual(result.conflicts, [pending]);
+  assert.equal(result.imported, 0);
+}
+assert.equal(await c.getCertificate(pending), null);
 const source='test:'+crypto.randomUUID();const issued=await Promise.all(Array.from({length:8},()=>r.ensureCertificate(source,base)));
 assert.equal(new Set(issued.map(x=>x.number)).size,1);assert.match(issued[0].number,/^MB-\d{4}-\d{4}$/);
 await assert.rejects(()=>r.ensureCertificate('test:'+crypto.randomUUID(),base,'00873'));
@@ -236,7 +252,10 @@ try {
   await app.register(certificateRoutes);
   await app.register(dealRoutes);
   await app.ready();
-  const headers = {authorization: 'Bearer ' + app.jwt.sign({sub:crypto.randomUUID(),name:'Консультант',role:'consultant'})};
+  const consultantId = crypto.randomUUID();
+  const { appSettings } = await import('../dist/db/schema.js');
+  await db.insert(appSettings).values({ key: 'day_store:' + consultantId, updatedBy: 'Тест', value: { day: moscowTodayYmd(), store: sample.store } });
+  const headers = {authorization: 'Bearer ' + app.jwt.sign({sub:consultantId,name:'Консультант',role:'consultant'})};
   const request = (method, url, payload) => app.inject({method,url,headers,payload});
   const active = await r.ensureCertificate('test:'+crypto.randomUUID(),base);
   const expired = await r.ensureCertificate('test:'+crypto.randomUUID(),{...base,validFrom:'2020-01-01',validUntil:'2021-01-01'});

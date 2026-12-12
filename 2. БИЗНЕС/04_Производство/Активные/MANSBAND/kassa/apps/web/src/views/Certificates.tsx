@@ -58,6 +58,7 @@ export function Certificates() {
   const [type, setType] = useState("all");
   const [refreshing, setRefreshing] = useState(false);
   const [reserved, setReserved] = useState<Array<{number:string;note:string}>>([]);
+  const [reservedError, setReservedError] = useState("");
   const [list, setList] = useState<Certificate[]>(certificates);
   const [importOpen, setImportOpen] = useState(false);
   const [csv, setCsv] = useState("");
@@ -93,8 +94,9 @@ export function Certificates() {
       const rows = await api.get<Certificate[]>("/certificates");
       setList(rows);
       setReserved(await api.get("/certificates/reserved"));
+      setReservedError("");
     } catch {
-      // оставляем текущий список
+      setReservedError("Не удалось обновить реестр. Повторите проверку.");
     } finally {
       setRefreshing(false);
     }
@@ -139,6 +141,9 @@ export function Certificates() {
     });
   }, [list, q, validFrom, validTo, status, type]);
 
+  const numberQuery = canonicalCertificateNumber(q).toLowerCase();
+  const matchingReserved = reserved.filter(row => row.number.toLowerCase().includes(numberQuery));
+  const foundReserved = !!numberQuery && matchingReserved.length > 0;
   const active = list.filter((c) => c.status === "active");
   const issuedSum = list.reduce((s, c) => s + c.nominal, 0);
   const liability = list.reduce((s, c) => s + c.balance, 0);
@@ -156,7 +161,22 @@ export function Certificates() {
           </Button>
         </div>
       </div>
-      {reserved.length>0 && <details className="card my-4 p-4"><summary className="cursor-pointer font-semibold">Требуют сверки · {reserved.length}</summary><p className="my-3 text-sm text-mute">Номера заняты. Номиналы, остатки и сроки не подтверждены; списание недоступно. Для подтверждения используй импорт с проверенными данными.</p><div className="flex flex-wrap gap-2">{reserved.filter(r=>!q||r.number.includes(q.trim())).map(r=><span key={r.number} className="rounded-lg border border-ink-600 px-3 py-2 font-mono">{r.number}</span>)}</div></details>}
+      {reservedError && <p role="alert" className="my-2 text-amber-300">{reservedError}</p>}
+      {matchingReserved.length > 0 && (
+        <details key={foundReserved ? "search" : "all"} open={foundReserved} className="card my-4 p-4">
+          <summary className="cursor-pointer font-semibold">Требуют сверки · {matchingReserved.length}</summary>
+          <p className="my-3 text-sm text-mute">По этим номерам оплата станет доступна после подтверждения остатка и срока действия.</p>
+          <ul className="flex flex-wrap gap-2">
+            {matchingReserved.map(row => (
+              <li key={row.number} className="rounded-lg border border-ink-600 px-3 py-2">
+                <span className="font-mono">{row.number}</span>
+                {foundReserved && row.note.includes("Сверка по источникам: ") &&
+                  <p className="mt-1 text-sm text-mute">{row.note.split("Сверка по источникам: ").at(-1)}</p>}
+              </li>
+            ))}
+          </ul>
+        </details>
+      )}
       <div className="grid sm:grid-cols-3 gap-3 mb-4 mt-4">
         <StatTile label="Активных" value={String(active.length)} tone="green" />
         <StatTile label="Продано на сумму" value={money(issuedSum)} tone="gold" />
@@ -290,7 +310,7 @@ export function Certificates() {
                   </td>
                 </tr>
               ))}
-              {filtered.length === 0 && (
+              {filtered.length === 0 && !foundReserved && (
                 <tr>
                   <td colSpan={8} className="px-4 py-10 text-center text-mute">
                     <Filter size={20} className="mx-auto mb-2 opacity-50" />
