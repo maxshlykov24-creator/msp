@@ -3,15 +3,24 @@
 from datetime import datetime, timedelta, timezone
 import time
 import json
+import uuid
+import hashlib
+import sqlite3
+from pathlib import Path
+from collections import Counter
+from contextlib import closing
 
 from db import (
+    barcode_norm,
+    connect,
+    db_path,
     find_cache_group,
     get_client_by_id,
     get_order_log,
     get_setting,
     set_setting,
     get_sku,
-    get_sku_by_barcode,
+    record_sync,
     init_db,
     list_cabinets,
     lock_name,
@@ -73,20 +82,24 @@ def resolve_product(client_id, cabinet_id, ext_key=None, barcode=None, article=N
         sku = get_sku(cabinet_id, ext_key)
         if sku and sku["ms_product_id"]:
             return sku["ms_product_id"]
+    if not barcode and not article:
+        return None
+    candidates = set()
     if barcode:
-        sku = get_sku_by_barcode(client_id, barcode)
+        with closing(connect()) as db:
+            candidates.update(r[0] for r in db.execute(
+                "SELECT DISTINCT ms_product_id FROM sku_map WHERE client_id=? AND ext_barcode IN (?,?) "
+                "AND coalesce(ms_product_id,'')!=''", (client_id, barcode, barcode_norm(barcode))))
+    for hit in find_cache_group(client_id, barcode=barcode, article=None if barcode else article):
+        # Across cabinets an article alone cannot establish a variant's identity.
+        if not barcode and (hit["cabinet_id"] != cabinet_id or hit["ext_article"] != article):
+            continue
+        sku = get_sku(hit["cabinet_id"], hit["ext_key"])
         if sku and sku["ms_product_id"]:
-            return sku["ms_product_id"]
-        for hit in find_cache_group(client_id, barcode=barcode):
-            sku = get_sku(hit["cabinet_id"], hit["ext_key"])
-            if sku and sku["ms_product_id"]:
-                return sku["ms_product_id"]
-    if article:
-        for hit in find_cache_group(client_id, article=article):
-            sku = get_sku(hit["cabinet_id"], hit["ext_key"])
-            if sku and sku["ms_product_id"]:
-                return sku["ms_product_id"]
-    return None
+            candidates.add(sku["ms_product_id"])
+        elif not barcode:
+            return None
+    return candidates.pop() if len(candidates) == 1 else None
 
 
 def already_ok(cabinet_id, ext_id):
@@ -99,26 +112,68 @@ def find_ms_order(ext_code):
         "GET",
         MS_BASE + "/entity/customerorder",
         headers=ms_headers(),
-        params={"filter": "externalCode=%s" % ext_code, "limit": 1},
+        params={"filter": "externalCode=%s" % ext_code, "limit": 2},
     )
     if r.status_code != 200:
         raise RuntimeError('МойСклад не подтвердил поиск существующего заказа. Создание остановлено.')
-    rows = r.json().get("rows") or []
+    data = r.json()
+    rows = data.get("rows")
+    size = (data.get("meta") or {}).get("size")
+    if not isinstance(rows, list) or type(size) is not int or size != len(rows) or size > 1:
+        raise RuntimeError("МойСклад: неоднозначный или неполный ответ по внешнему номеру")
+    if rows and (rows[0].get("externalCode") != ext_code or not rows[0].get("id")):
+        raise RuntimeError("МойСклад вернул другой заказ")
     return rows[0]["id"] if rows else None
+
+
+def verify_ms_order(order_id, payload):
+    url = MS_BASE + "/entity/customerorder/" + str(uuid.UUID(order_id))
+    r = req("GET", url, headers=ms_headers())
+    if r.status_code != 200:
+        raise RuntimeError("МойСклад не подтвердил чтение созданного заказа")
+    doc = r.json()
+    if doc.get("id") != order_id or doc.get("externalCode") != payload["externalCode"]:
+        raise RuntimeError("МойСклад: идентификаторы заказа расходятся")
+    for name in ("organization", "agent", "store", "project"):
+        if name in payload and ((doc.get(name) or {}).get("meta") or {}).get("href") != payload[name]["meta"]["href"]:
+            raise RuntimeError("МойСклад: в заказе расходится " + name)
+    expected = Counter()
+    for pos in payload["positions"]:
+        expected[pos["assortment"]["meta"]["href"]] += pos["quantity"]
+    observed, seen = Counter(), set()
+    size = None
+    while True:
+        r = req("GET", url + "/positions", headers=ms_headers(), params={"limit": 100, "offset": len(seen)})
+        if r.status_code != 200:
+            raise RuntimeError("МойСклад не отдал позиции заказа")
+        data = r.json()
+        rows = data.get("rows")
+        total = (data.get("meta") or {}).get("size")
+        if not isinstance(rows, list) or type(total) is not int or (size is not None and total != size):
+            raise RuntimeError("МойСклад не подтвердил полный состав заказа")
+        size = total
+        for pos in rows:
+            if not pos.get("id") or pos["id"] in seen or pos.get("quantity", 0) <= 0:
+                raise RuntimeError("МойСклад: неоднозначная позиция заказа")
+            seen.add(pos["id"])
+            observed[pos["assortment"]["meta"]["href"]] += pos["quantity"]
+        if len(seen) == total:
+            break
+        if not rows or len(seen) > total:
+            raise RuntimeError("МойСклад: позиции заказа изменились во время сверки")
+    if expected != observed:
+        raise RuntimeError("МойСклад: состав или количество не совпали с заказом площадки")
 
 
 def create_order(client, cab, kind, ext_id, positions, posting, ship_date, status, moment):
     ext_code = "%s-%s" % (cab["id"], ext_id)
-    existing = find_ms_order(ext_code)
-    if existing:
-        upsert_order_log(cab["id"], ext_id, existing, "ok", "", now_iso())
-        return existing, "уже есть"
     pid = project_id(cab["marketplace"], kind)
     payload = {
         "organization": ms_meta("organization", client["ms_org_id"] or org_id()),
         "agent": ms_meta("counterparty", client["ms_counterparty_id"]),
         "store": ms_meta("store", client["ms_store_id"] or store_id()),
         "externalCode": ext_code,
+        "syncId": str(uuid.uuid5(uuid.NAMESPACE_URL, "ff-sync:customerorder:" + ext_code)),
         "vatEnabled": False,
         "positions": [
             {
@@ -136,12 +191,24 @@ def create_order(client, cab, kind, ext_id, positions, posting, ship_date, statu
     attrs = order_attrs(posting, ship_date, cab["name"] or cab["marketplace"], status)
     if attrs:
         payload["attributes"] = attrs
-    r = req("POST", MS_BASE + "/entity/customerorder", headers=ms_headers(), json=payload, retry_safe=False)
-    if r.status_code not in (200, 201):
-        return None, "%s %s" % (r.status_code, (r.text or "")[:180])
-    oid = r.json().get("id")
-    upsert_order_log(cab["id"], ext_id, oid, "ok", "", now_iso())
-    return oid, "создан"
+    with run_lock(name="ms-order-" + payload["syncId"]):
+        try:
+            oid = find_ms_order(ext_code)
+            existing = bool(oid)
+            if not oid:
+                upsert_order_log(cab["id"], ext_id, None, "передача", "", now_iso())
+                r = req("POST", MS_BASE + "/entity/customerorder", headers=ms_headers(), json=payload, retry_safe=False)
+                if r.status_code not in (200, 201):
+                    raise RuntimeError("МойСклад: создание заказа, HTTP %s" % r.status_code)
+                oid = r.json().get("id")
+                if not oid:
+                    raise RuntimeError("МойСклад не подтвердил номер созданного заказа")
+            verify_ms_order(oid, payload)
+        except Exception as exc:
+            upsert_order_log(cab["id"], ext_id, None, "требует сверки", str(exc)[:220], now_iso())
+            raise
+        upsert_order_log(cab["id"], ext_id, oid, "ok", "", now_iso())
+        return oid, "уже есть" if existing else "создан"
 
 
 def since_days(days=3):
@@ -228,29 +295,66 @@ def pull_wb_fbs(token, date_from, strict=False, on_new=None):
 
 
 def pull_wb_fbo(token, date_from, strict=False):
-    r = req(
-        "GET",
-        WB_STATS + "/api/v1/supplier/orders",
-        headers=wb_headers(token),
-        params={"dateFrom": date_from.strftime("%Y-%m-%d"), "flag": 0},
-    )
-    if r.status_code != 200:
-        if strict:
+    """Одна страница за попытку. Потребители делят лимит статистики и полный снимок."""
+    key = hashlib.sha256(token.encode()).hexdigest()[:24]
+    start = date_from.strftime("%Y-%m-%d")
+    folder = Path(db_path()).parent / "wb-stat-pages"
+    folder.mkdir(exist_ok=True, mode=0o700)
+    with run_lock(name="wb-stats-" + key), closing(sqlite3.connect(folder / (key + ".db"))) as pages:
+        pages.execute("CREATE TABLE IF NOT EXISTS progress (id INTEGER PRIMARY KEY, start TEXT, cursor TEXT, "
+                      "next_at REAL, completed REAL)")
+        pages.execute("CREATE TABLE IF NOT EXISTS orders (id TEXT PRIMARY KEY, changed TEXT, body TEXT)")
+        stamp = time.time()
+        state = pages.execute("SELECT start,cursor,next_at,completed FROM progress WHERE id=1").fetchone()
+        if state and state[0] <= start and state[3] and stamp - state[3] < 300:
+            return _wb_fbo_rows(pages, start, strict)
+        if state and stamp < state[2]:
+            raise RuntimeError("WB FBO: ожидание следующей страницы до %s" %
+                               datetime.fromtimestamp(state[2], MSK).strftime("%H:%M:%S"))
+        if not state or state[0] > start or state[3]:
+            pages.execute("DELETE FROM orders")
+            pages.execute("INSERT OR REPLACE INTO progress VALUES (1,?,?,0,0)", (start, start))
+            cursor = start
+        else:
+            cursor = state[1]
+        pages.execute("UPDATE progress SET next_at=? WHERE id=1", (stamp + 61,))
+        pages.commit()
+        r = req("GET", WB_STATS + "/api/v1/supplier/orders", headers=wb_headers(token),
+                params={"dateFrom": cursor, "flag": 0})
+        if r.status_code != 200:
+            if r.status_code == 429:
+                delay = r.headers.get("X-Ratelimit-Retry") or r.headers.get("Retry-After") or "61"
+                if str(delay).isdigit():
+                    pages.execute("UPDATE progress SET next_at=? WHERE id=1", (time.time() + max(61, int(delay)),))
+                    pages.commit()
             raise RuntimeError("WB FBO: HTTP %s%s" % (r.status_code, " — нет доступа к статистике" if r.status_code == 403 else ""))
-        print("WB FBO %s %s" % (r.status_code, (r.text or "")[:180]))
-        return []
-    rows = r.json() if isinstance(r.json(), list) else []
-    fbo = []
-    for row in rows:
-        wtype = str(row.get("warehouseType") or "")
-        if wtype and wtype != "Склад WB":
-            continue
-        if not wtype:
-            continue
-        if row.get("isCancel") and not strict:
-            continue
-        fbo.append(row)
-    return fbo
+        rows = r.json()
+        if not isinstance(rows, list):
+            raise RuntimeError("WB FBO: вместо страницы статистики получен неполный ответ")
+        if not rows:
+            pages.execute("UPDATE progress SET completed=? WHERE id=1", (time.time(),))
+            pages.commit()
+            return _wb_fbo_rows(pages, start, strict)
+        last = cursor
+        for order in rows:
+            if not isinstance(order, dict) or not order.get("srid") or not order.get("warehouseType"):
+                raise RuntimeError("WB FBO: строка без идентификатора или типа склада")
+            changed = order.get("lastChangeDate")
+            if not isinstance(changed, str) or len(changed) < 19 or changed < last:
+                raise RuntimeError("WB FBO: некорректная последовательность lastChangeDate")
+            last = changed
+            pages.execute("INSERT OR REPLACE INTO orders VALUES (?,?,?)",
+                          (str(order["srid"]), changed, json.dumps(order, ensure_ascii=False)))
+        if last == cursor:
+            raise RuntimeError("WB FBO: повторилась граница lastChangeDate, полнота не подтверждена")
+        pages.execute("UPDATE progress SET cursor=? WHERE id=1", (last,))
+        pages.commit()
+        raise RuntimeError("WB FBO: страница сохранена, продолжение с " + last)
+
+
+def _wb_fbo_rows(pages, start, strict):
+    rows = (json.loads(body) for body, in pages.execute("SELECT body FROM orders WHERE changed>=?", (start,)))
+    return [r for r in rows if r["warehouseType"] == "Склад WB" and (strict or not r.get("isCancel"))]
 
 
 def ozon_since(cabinet_id, kind, days=3, orders=False):
@@ -365,6 +469,8 @@ def handle_wb_fbo(client, cab, orders):
     n = 0
     for order in orders:
         ext_id = str(order.get("srid") or "")
+        if order.get("isCancel"):
+            continue
         if not ext_id or already_ok(cab["id"], ext_id):
             continue
         pid = resolve_product(

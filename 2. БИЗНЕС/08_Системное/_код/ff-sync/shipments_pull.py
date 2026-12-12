@@ -316,6 +316,34 @@ def pull_ozon_get(headers, kind, posting_number, strict=False):
     return None
 
 
+def ozon_exemplar_marks(detail, items):
+    """Из posting/get берём КиЗ только у соответствующего SKU."""
+    by_sku = {str(i["product_id"]): i["article"] for i in items}
+    block = detail.get("product_exemplars")
+    if block is not None and not isinstance(block, dict):
+        raise ValueError("Ozon: неверный формат экземпляров")
+    products = (block or {}).get("products", [])
+    if not isinstance(products, list):
+        raise ValueError("Ozon: неверный список экземпляров")
+    rows = {}
+    for prod in list(detail.get("products") or []) + products:
+        sku = str(prod.get("sku") or prod.get("product_id") or "")
+        examples = prod.get("exemplars") or prod.get("exemplar_info") or []
+        if examples and sku not in by_sku:
+            raise ValueError("Ozon: экземпляры относятся к неизвестному SKU")
+        for ex in examples:
+            values = []
+            add_mark(ex.get("mandatory_mark"), values)
+            for m in ex.get("marks") or []:
+                if m.get("mark_type") == "mandatory_mark":
+                    add_mark(m.get("mark"), values)
+            for code in uniq_marks(values):
+                if code in rows and rows[code]["article"] != by_sku[sku]:
+                    raise ValueError("Ozon: один КиЗ назначен разным товарам")
+                rows[code] = {"code": code, "gtin": gtin_of(code), "article": by_sku[sku]}
+    return list(rows.values())
+
+
 def ozon_marks(detail):
     bag = []
     collect_marks(detail, bag)
@@ -584,7 +612,11 @@ def handle_ozon(client, cab, kind, postings, headers, status_cache=None):
         # FBO list уже содержит состав. GET по каждому отправлению на больших кабинетах занимает минуты.
         detail = post
         fetched = False
+        marks_before = None
         if kind == "fbs" and need_detail(row, post):
+            if row is not None:
+                from db import list_shipment_marks
+                marks_before = {m["code"] for m in list_shipment_marks([row["id"]])}
             got = pull_ozon_get(headers, kind, ext_id, strict=True)
             if got:
                 detail = as_dict(got)
@@ -652,20 +684,21 @@ def handle_ozon(client, cab, kind, postings, headers, status_cache=None):
         # Чтение отправления не всегда содержит экземпляры. Пустой/неполный
         # ответ не стирает сканы; полученные коды сохраняются за своим SKU.
         if fetched or kind == 'fbo':
-            by_pid = {str(i['product_id']): i for i in items}
-            mark_rows = []
-            for prod in detail.get('products') or []:
-                item = by_pid.get(str(prod.get('sku') or prod.get('product_id')))
-                bag = []
-                collect_marks(prod, bag)
-                if item:
-                    mark_rows.extend({'code': code, 'gtin': gtin_of(code), 'article': item['article']} for code in uniq_marks(bag))
+            mark_rows = ozon_exemplar_marks(detail, items)
             if mark_rows:
-                saved = get_shipments_by_ext(cab['id'], kind, [ext_id])[0]
+                import wb_kiz_control
                 from db import list_shipment_marks
-                previous = {m['code']: {'code': m['code'], 'gtin': m['gtin'], 'article': m['article']} for m in list_shipment_marks([saved['id']])}
-                previous.update({m['code']: m for m in mark_rows})
-                replace_shipment_marks(saved['id'], list(previous.values()))
+                saved = get_shipments_by_ext(cab["id"], kind, [ext_id])[0]
+                with run_lock(name="kiz-%s" % saved["id"]):
+                    if wb_kiz_control.reservation(saved) or wb_kiz_control.confirmed_ozon(saved):
+                        continue
+                    previous = {m["code"]: dict(m) for m in list_shipment_marks([saved["id"]])}
+                    if set(previous) != (marks_before or set()):
+                        continue
+                    previous.update({m["code"]: m for m in mark_rows})
+                    replace_shipment_marks(saved["id"], list(previous.values()))
+
+
     return n
 
 

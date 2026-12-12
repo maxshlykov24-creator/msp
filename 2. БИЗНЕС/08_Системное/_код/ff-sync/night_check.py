@@ -97,11 +97,12 @@ def check_ozon_live(cab, status_cache=None):
 
     rows = list_open_shipments(cab["id"], kind="fbs", groups=("new", "assembling", "ready"))
     cursor_key = "ozon-live:cursor:%s" % cab["id"]
-    if len(rows) > 15:
+    rotate = len(rows) > 15
+    if rotate:
+        rows = sorted(rows, key=lambda r: r["id"])
         cursor = int(get_setting(cursor_key) or 0)
         rows = ([r for r in rows if r["id"] > cursor] +
                 [r for r in rows if r["id"] <= cursor])[:15]
-        set_setting(cursor_key, str(rows[-1]["id"]))
     if not rows:
         return 0, 0
     headers = ozon_headers(cab["client_id_ext"], cab["token"])
@@ -123,6 +124,8 @@ def check_ozon_live(cab, status_cache=None):
                 incomplete.append("HTTP %s" % r.status_code)
                 continue
             result = (r.json() or {}).get("result") or {}
+        if rotate:
+            set_setting(cursor_key, str(row["id"]))
         raw = result.get("status") or ""
         if result.get("posting_number") != row["ext_id"] or raw not in statuses_mod.OZON:
             incomplete.append("номер или статус не подтверждён")

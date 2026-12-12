@@ -226,6 +226,23 @@ PNG = base64.b64decode(
 )
 
 
+OZON_WRITTEN = {}
+
+
+def editable(data):
+    import copy
+    # Каждый сценарий начинает с заданного ответа кабинета и видит свои записи.
+    OZON_WRITTEN.clear()
+    def get(cab, posting):
+        result = copy.deepcopy(data)
+        for prod in result["products"]:
+            observed = OZON_WRITTEN.get((posting, prod["product_id"]))
+            if observed is not None:
+                prod["exemplars"] = copy.deepcopy(observed)
+        return result
+    return get
+
+
 def fake_req(method, url, headers=None, **kw):
     CALLS.append((method, url, kw.get("json"), kw.get("params")))
     if url.endswith("/api/v3/supplies") and method == "POST":
@@ -275,7 +292,7 @@ def fake_req(method, url, headers=None, **kw):
             "product_id": 55, "quantity": 2,
             "is_mandatory_mark_needed": True, "is_mandatory_mark_possible": True,
             "is_gtd_needed": False, "is_rnpt_needed": False, "is_jw_uin_needed": False, "has_imei": False,
-            "exemplars": [{"exemplar_id": 91, "marks": []}, {"exemplar_id": 92, "marks": []}],
+            "exemplars": OZON_WRITTEN.get((posting, 55), [{"exemplar_id": 91, "marks": []}, {"exemplar_id": 92, "marks": []}]),
         }]})
     if url.endswith("/v5/fbs/posting/product/exemplar/validate"):
         prods = (kw.get("json") or {}).get("products") or []
@@ -285,6 +302,8 @@ def fake_req(method, url, headers=None, **kw):
              "valid": not ((m or {}).get("mark") or "").endswith("XX"), "errors": []}
             for m in (ex.get("marks") or [])]} for ex in (p.get("exemplars") or [])]} for p in prods]})
     if url.endswith("/v6/fbs/posting/product/exemplar/set"):
+        for prod in kw["json"]["products"]:
+            OZON_WRITTEN[(kw["json"]["posting_number"], prod["product_id"])] = prod["exemplars"]
         return Fake(200, {})
     if url.endswith("/v5/fbs/posting/product/exemplar/status"):
         return Fake(200, {"posting_number": (kw.get("json") or {}).get("posting_number"), "status": "ship_available"})
@@ -1334,7 +1353,7 @@ exemplars={'products':[{'product_id':p['sku'],'quantity':2,'is_mandatory_mark_ne
     'exemplars':[{'exemplar_id':p['sku']*10+j,'marks':[]} for j in range(2)]} for p in multi['products']]}
 multi_codes=['010463056831742321MULTIXL1','010463056831742321MULTIL1','010463056831742321MULTIXL2','010463056831742321MULTIL2']
 assignments=[{'code':c,'product_id':multi['products'][1 if 'XL' in c else 0]['sku']} for c in multi_codes]
-with patch.object(kiz,'_ozon_create',return_value=exemplars):
+with patch.object(kiz,'_ozon_create',side_effect=editable(exemplars)):
     assert kiz.plan(mid)['need'] == 4
     CALLS.clear()
     try:
@@ -1433,7 +1452,7 @@ for response, expected in (
 scan_codes=['010463056831742321' + ('SERIAL%07d' % i) + '91ABCD92' + 'x'*44 for i in range(4)]
 scan_raw=[']d2'+code for code in scan_codes]
 scan_assign=[{'code':code,'product_id':multi['products'][i%2]['sku']} for i,code in enumerate(scan_raw)]
-with patch.object(kiz,'_ozon_create',return_value=exemplars):
+with patch.object(kiz,'_ozon_create',side_effect=editable(exemplars)):
     CALLS.clear()
     result=kiz.submit(mid,scan_raw,scan_assign)
     assert result['sent']==4
@@ -1488,7 +1507,7 @@ optional_data = copy.deepcopy(exemplars)
 for p in optional_data['products']:
     p['is_mandatory_mark_needed'] = False
     p['is_mandatory_mark_possible'] = True
-with patch.object(kiz, '_ozon_create', return_value=optional_data):
+with patch.object(kiz, '_ozon_create', side_effect=editable(optional_data)):
     assert kiz.plan(mid)['need'] == 0
     assert kiz.plan(mid)['can_submit'] is True
     assert kiz.plan(mid)['skip_scan'] is True

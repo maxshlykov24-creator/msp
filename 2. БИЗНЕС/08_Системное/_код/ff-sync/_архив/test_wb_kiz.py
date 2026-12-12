@@ -307,12 +307,14 @@ class Warehouse(unittest.TestCase):
         kiz.wb_marks.reserve(row, [self.a], set())
         with patch.object(kiz, "_ozon_edit_note", return_value=""), \
                 patch.object(kiz, "_ozon_create", return_value={"products": []}), \
-                patch.object(kiz, "_ozon_product_info", return_value=[]):
+                patch.object(kiz, "_ozon_product_info", return_value=[]), patch.object(kiz, "_ozon_state", return_value="validation_in_process"):
             with self.assertRaisesRegex(kiz.KizError, "не подтвердил"):
                 kiz.clear_ozon_marks(9)
         for observed in (self.b, self.a):
             remote = {"products": [], "_remote_marks": [{"code": observed, "gtin": self.gtin, "article": "326"}]}
-            with patch.object(kiz, "_ozon_plan", return_value=remote):
+            remote["_remote_products"] = [{"product_id": 1, "exemplars": [{"exemplar_id": 7,
+                "marks": [{"mark_type": "mandatory_mark", "mark": observed}]}]}]
+            with patch.object(kiz, "_ozon_plan", return_value=remote), patch.object(kiz, "_ozon_state", return_value="ship_available"):
                 kiz.plan(9)
             self.assertEqual(bool(kiz.wb_marks.outstanding(row)), observed != self.a)
         self.assertEqual([r["code"] for r in db.list_shipment_marks([9])], [self.a])

@@ -144,6 +144,7 @@ def test_submit_stops_before_ozon():
     clash = ship(vol_id, vol_cab, "CLASH-1", WHITE_L, "04681117139999")
     foreign = ship(other_id, other_cab, "FOREIGN-1", WHITE_L, "")
     calls = []
+    observed = {}
 
     def fake_req(method, url, **kwargs):
         calls.append(url)
@@ -154,6 +155,7 @@ def test_submit_stops_before_ozon():
                 "exemplars": [{"marks": [{"mark": m["mark"], "valid": True} for m in ex["marks"]]} for ex in p["exemplars"]],
             } for p in products]})
         if url == kiz.OZON_SET:
+            observed.update({p["product_id"]: p["exemplars"] for p in kwargs["json"]["products"]})
             return Fake(200, {})
         if url == kiz.OZON_STATUS:
             return Fake(200, {"status": "ship_available"})
@@ -161,7 +163,10 @@ def test_submit_stops_before_ozon():
 
     def run(ship_id, raw, data):
         calls.clear()
-        with patch.object(kiz, "_ozon_edit_note", return_value=""), patch.object(kiz, "_ozon_create", return_value=data), patch.object(kiz, "req", side_effect=fake_req):
+        observed.clear()
+        def current(cab, posting):
+            return {"products": [dict(p, exemplars=observed.get(p["product_id"], p["exemplars"])) for p in data["products"]]}
+        with patch.object(kiz, "_ozon_edit_note", return_value=""), patch.object(kiz, "_ozon_create", side_effect=current), patch.object(kiz, "req", side_effect=fake_req):
             return kiz.submit(ship_id, [raw])
 
     run(good, code_of(WHITE_L_GTIN), exemplars(100, WHITE_L))
@@ -187,7 +192,7 @@ def test_submit_stops_before_ozon():
 
     calls.clear()
     try:
-        run(clash, code_of(WHITE_L_GTIN), exemplars(100, WHITE_L))
+        run(clash, code_of(WHITE_L_GTIN).replace("21", "21B", 1), exemplars(100, WHITE_L))
         raise AssertionError("спор номера ушёл в Ozon")
     except kiz.KizError as exc:
         assert "04681117139999" in str(exc) and WHITE_L_GTIN in str(exc)
@@ -217,7 +222,7 @@ def test_submit_stops_before_ozon():
         ]
     }
     calls.clear()
-    raw = code_of(WHITE_L_GTIN)
+    raw = code_of(WHITE_L_GTIN).replace("21", "21C", 1)
     try:
         with patch.object(kiz, "_ozon_edit_note", return_value=""), patch.object(kiz, "_ozon_create", return_value=both), patch.object(kiz, "req", side_effect=fake_req):
             kiz.submit(elastic, [raw], [{"code": raw, "product_id": 200}])

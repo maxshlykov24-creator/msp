@@ -155,6 +155,17 @@ def reserve(row, codes, previous, products=None):
     })
 
 
+def confirmed_ozon(row, products=None):
+    path = private_dir("ozon-confirmed") / pending_path(row).name
+    if products is not None:
+        write_state(path, products)
+        return products
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return None
+
+
 def release(row):
     path = pending_path(row)
     if path.exists():
@@ -181,15 +192,18 @@ def other_assignments(row, codes, normalize):
     holes = ",".join("?" for _ in prefixes)
     with closing(connect()) as db:
         rows = db.execute(
-            "SELECT s.ext_id,s.marketplace,m.code FROM shipment_marks m "
+            "SELECT s.ext_id,s.marketplace,m.code,s.cabinet_id FROM shipment_marks m "
             "JOIN shipments s ON s.id=m.shipment_id WHERE s.id!=? "
             "AND coalesce(s.work_state,'')!='replaced' "
             "AND coalesce(s.status_group,'')!='cancelled' AND "
             "(substr(m.code,1,16) IN (" + holes + ") OR substr(m.code,1,3)=']d2')",
             [row["id"], *prefixes])
-        for ext, market, code in rows:
+        for ext, market, code, cab_id in rows:
+            # Same-cabinet WB ownership is checked against live meta in Checks.
+            if row["marketplace"] == "wb" and cab_id == row["cabinet_id"]:
+                continue
             if identity(normalize(code)) in units:
-                conflicts.add((market, str(ext)))
+                conflicts.add((market, str(ext), cab_id))
     for path in private_dir("unconfirmed").glob("*.json"):
         parts = path.stem.split("-")
         ozon = parts[0] == "ozon"
@@ -203,10 +217,11 @@ def other_assignments(row, codes, normalize):
         held = state["held"] if isinstance(state, dict) else state
         if units.intersection(held):
             owner = state["order"] if isinstance(state, dict) else parts[-1]
-            conflicts.add(("ozon" if ozon else "wb", str(owner)))
+            conflicts.add(("ozon" if ozon else "wb", str(owner), int(source)))
     if conflicts:
-        labels = ", ".join(("%s %s" % (mp.upper(), ext)) for mp, ext in sorted(conflicts))
-        return "Тот же КиЗ есть в другом заказе: %s. Сверь упаковку и документы возврата." % labels
+        labels = ", ".join("%s %s" % (mp.upper(), ext) for mp, ext, _ in sorted(conflicts))
+        where = "другом кабинете" if all(c != row["cabinet_id"] for _, _, c in conflicts) else "другом заказе"
+        return "Тот же КиЗ есть в %s: %s. Сверь упаковку и документы возврата." % (where, labels)
     return ""
 
 

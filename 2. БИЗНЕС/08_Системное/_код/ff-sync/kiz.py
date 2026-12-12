@@ -190,6 +190,8 @@ def _ozon_product_info(row, data):
     products = data.get('products') or []
     if len(products) != len(items) or len({str(p.get('product_id')) for p in products if isinstance(p, dict)}) != len(products):
         raise KizError('Ozon не отдал полный состав экземпляров. Обнови отправления и попробуй снова.')
+    if data.get("posting_number") not in (None, row["ext_id"]):
+        raise KizError("Ozon вернул экземпляры другого отправления")
     out = []
     for prod in products:
         if not isinstance(prod, dict) or not prod.get('product_id'):
@@ -199,8 +201,14 @@ def _ozon_product_info(row, data):
             item = items[0]
         if item is None:
             raise KizError('Состав отправления изменился. Обнови отправления и открой КиЗ заново.')
-        if int(prod.get('quantity') or 0) != int(item.get('qty') or 0):
+        if prod.get('quantity') != int(item.get('qty') or 0):
             raise KizError('Количество товара изменилось. Обнови отправления и открой КиЗ заново.')
+        examples = prod.get("exemplars")
+        if not isinstance(examples, list) or len(examples) != int(prod["quantity"]):
+            raise KizError("Ozon вернул неполный список экземпляров товара")
+        ids = {str(ex.get("exemplar_id") or "") for ex in examples if isinstance(ex, dict)}
+        if "" in ids or len(ids) != len(examples):
+            raise KizError("Ozon не подтвердил номера экземпляров товара")
         out.append((prod, item))
     return out
 
@@ -276,6 +284,57 @@ def _ozon_edit_note(row, cab):
     return ""
 
 
+def _ozon_exemplar(ex):
+    """Представление экземпляра для set и для сравнения повторного чтения."""
+    body = {k: ex[k] for k in ("exemplar_id", "weight", "gtd", "rnpt", "is_gtd_absent", "is_rnpt_absent")
+            if ex.get(k) is not None}
+    marks = []
+    for m in ex.get("marks") or []:
+        if not isinstance(m, dict) or not m.get("mark_type") or not isinstance(m.get("mark"), str) or not m["mark"]:
+            raise KizError("Ozon вернул неполные реквизиты экземпляра")
+        marks.append((m["mark_type"], m["mark"]))
+    for key in ("imei", "jw_uin", "seal_number", "mandatory_mark"):
+        raw = ex.get(key)
+        if raw:
+            values = raw if isinstance(raw, list) else [raw]
+            for value in values:
+                if not isinstance(value, str):
+                    raise KizError("Ozon вернул неизвестный формат реквизита " + key)
+                if (key, value) not in marks:
+                    marks.append((key, value))
+    body["marks"] = [{"mark_type": k, "mark": v} for k, v in sorted(marks)]
+    return body
+
+
+def _ozon_state(row, cab):
+    r = req("POST", OZON_STATUS, headers=ozon_headers(cab["client_id_ext"], cab["token"]),
+            json={"posting_number": row["ext_id"]})
+    if r.status_code != 200:
+        _fail(r, "Ozon не подтвердил результат проверки экземпляров")
+    data = r.json() or {}
+    if data.get("posting_number") not in (None, row["ext_id"]):
+        raise KizError("Ozon вернул статус другого отправления")
+    return str(data.get("status") or "")
+
+
+def _ozon_snapshot(products):
+    return {(str(p["product_id"]), str(ex["exemplar_id"])): _ozon_exemplar(ex)
+            for p in products for ex in p["exemplars"]}
+
+
+def _ozon_reconcile(row, cab, reserved, products):
+    state = _ozon_state(row, cab)
+    if state != "ship_available" and not (state == "ship_not_available" and reserved.get("products") and not reserved["expected"]):
+        return False
+    expected = reserved.get("products")
+    if not expected:
+        # Старые резервы не хранят назначение. Однозначно только задание в одну штуку.
+        codes = [m["mark"] for p in products for ex in p["exemplars"]
+                 for m in _ozon_exemplar(ex)["marks"] if m["mark_type"] == "mandatory_mark"]
+        return sum(len(p["exemplars"]) for p in products) == 1 and wb_marks.matches(reserved, codes)
+    return _ozon_snapshot(expected) == _ozon_snapshot(products)
+
+
 def _ozon_plan(row, cab):
     state_note = _ozon_edit_note(row, cab)
     if state_note:
@@ -293,7 +352,8 @@ def _ozon_plan(row, cab):
         required = bool(prod.get('is_mandatory_mark_needed'))
         marked = _ozon_mark_available(prod)
         filled = 0
-        for ex in prod.get("exemplars") or []:
+        for raw in prod["exemplars"]:
+            ex = _ozon_exemplar(raw)
             if any((m or {}).get("mark") and m.get("mark_type") == "mandatory_mark" for m in (ex.get("marks") or [])):
                 filled += 1
             for mark in ex.get('marks') or []:
@@ -323,7 +383,7 @@ def _ozon_plan(row, cab):
         note = "Ozon разрешает КиЗ, но не требует его. Можно отсканировать код вручную."
     if blocked and available:
         note += " Без КиЗ: " + "; ".join(blocked) + "."
-    return {"need": need, "have": have, "products": products, "note": note, "can_submit": available, "skip_scan": not need, '_remote_marks': remote_marks}
+    return {"need": need, "have": have, "products": products, "note": note, "can_submit": available, "skip_scan": not need, '_remote_marks': remote_marks, '_remote_products': data['products']}
 
 
 def _check_ozon_validation(checked, codes, articles):
@@ -358,7 +418,6 @@ def _ozon_submit(row, cab, codes, assignments=None):
         raise KizError(state_note)
     heads = ozon_headers(cab["client_id_ext"], cab["token"])
     data = _ozon_create(cab, row["ext_id"])
-    notes = []
     info = _ozon_product_info(row, data)
     pools, articles, gtins, required = {}, {}, {}, {}
     pair_code, pair_ext = _pair_who(row, cab)
@@ -437,52 +496,45 @@ def _ozon_submit(row, cab, codes, assignments=None):
     else:
         _fail(r, 'Ozon не проверил коды, передача остановлена')
 
-    products = {}
-    for (pid, ex), code in zip(slots, codes):
-        item = products.setdefault(pid, {"product_id": pid, "exemplars": []})
-        body = {
-            "exemplar_id": ex.get("exemplar_id"),
-            "marks": [{"mark": code, "mark_type": "mandatory_mark"}],
-            "is_gtd_absent": True if ex.get("gtd") in (None, "") else bool(ex.get("is_gtd_absent")),
-            "is_rnpt_absent": True if ex.get("rnpt") in (None, "") else bool(ex.get("is_rnpt_absent")),
-        }
-        if ex.get("gtd"):
-            body["gtd"] = ex["gtd"]
-        if ex.get("rnpt"):
-            body["rnpt"] = ex["rnpt"]
-        item["exemplars"].append(body)
+    assigned = {(pid, str(ex["exemplar_id"])): code for (pid, ex), code in zip(slots, codes)}
+    products = []
+    previous = set()
+    for prod, item in info:
+        examples = []
+        for ex in prod["exemplars"]:
+            body = _ozon_exemplar(ex)
+            for mark in body["marks"]:
+                if mark["mark_type"] == "mandatory_mark":
+                    previous.add(wb_marks.identity(mark["mark"]))
+            code = assigned.get((int(prod["product_id"]), str(ex["exemplar_id"])))
+            if code:
+                body["marks"] = [m for m in body["marks"] if m["mark_type"] != "mandatory_mark"]
+                body["marks"].append({"mark_type": "mandatory_mark", "mark": code})
+            examples.append(body)
+        products.append({"product_id": prod["product_id"], "exemplars": examples})
 
-    wb_marks.reserve(row, codes, wb_marks.outstanding(row))
-    r = req(
-        "POST",
-        OZON_SET,
-        headers=heads,
-        json={"posting_number": row["ext_id"], "products": list(products.values())},
-        retry_safe=False,
-    )
+    prior = wb_marks.reservation(row)
+    previous.update((prior or {}).get("held") or [])
+    wb_marks.reserve(row, codes, previous, products)
+    r = req("POST", OZON_SET, headers=heads,
+            json={"posting_number": row["ext_id"], "products": products}, retry_safe=False)
     if r.status_code != 200:
-        if 400 <= r.status_code < 500 and r.status_code != 408:
+        if 400 <= r.status_code < 500 and r.status_code not in (408, 409, 429) and not prior:
             wb_marks.release(row)
         _fail(r, "Ozon не принял коды маркировки")
-
-    # set асинхронный: 200 значит «задачу приняли», результат смотрим в status
-    state = ""
-    r = req("POST", OZON_STATUS, headers=heads, json={"posting_number": row["ext_id"]})
-    if r.status_code == 200:
-        try:
-            state = str((r.json() or {}).get("status") or "")
-        except ValueError:
-            state = ""
-    if state == "validation_in_process":
-        notes.append("Ozon ещё проверяет коды. Жми «Собрано», когда проверка пройдёт.")
-    elif state == "ship_not_available":
-        wb_marks.release(row)
-        raise KizError('Ozon отклонил маркировку: сборка недоступна. Проверь коды в кабинете.')
-    elif state == "ship_available":
-        notes.append("Ozon проверил коды: сборка доступна.")
-    else:
-        raise KizError('Коды отправлены, но Ozon ещё не подтвердил результат. Проверь отправление перед повтором.')
-    return {"sent": len(codes), "state": state, "notes": notes, '_saved': saved}
+    state = _ozon_state(row, cab)
+    if state == "ship_not_available":
+        raise KizError("Ozon отклонил маркировку. Сверь экземпляры перед исправлением.")
+    if state == "ship_available":
+        fresh = _ozon_create(cab, row["ext_id"])
+        fresh_info = _ozon_product_info(row, fresh)
+        if _ozon_snapshot(products) == _ozon_snapshot(fresh["products"]):
+            saved = [{"code": m["mark"], "gtin": gtin_of(m["mark"]), "article": item.get("article") or ""}
+                     for prod, item in fresh_info for ex in prod["exemplars"]
+                     for m in _ozon_exemplar(ex)["marks"] if m["mark_type"] == "mandatory_mark"]
+            return {"sent": len(codes), "state": state, "notes": ["Ozon подтвердил коды по экземплярам."], "_saved": saved, "_verified": products}
+    return {"sent": 0, "state": "validation_in_process",
+            "notes": ["Коды отправлены. Ожидаем подтверждения экземпляров от Ozon. Обнови КиЗ перед сборкой."]}
 
 
 # --- Wildberries --------------------------------------------------------
@@ -579,6 +631,19 @@ def wb_dispatch_gap(rows, stage="preflight", attempt=None):
             if ext not in orders:
                 problems.append("%s: WB не отдал данные по заданию." % who)
                 continue
+            details = orders[ext].get("metaDetails")
+            if not isinstance(details, list):
+                problems.append("%s: WB не подтвердил список реквизитов задания." % who)
+                continue
+            for field in details:
+                if field.get("key") == "sgtin":
+                    continue
+                decision = field.get("decision")
+                if decision not in ("optional", "filled") and not (
+                    field.get("key") == "uin" and decision in ("uinValid",)
+                ):
+                    problems.append("%s: проверь реквизит %s в кабинете WB (%s)." %
+                                    (who, field.get("key") or "без названия", decision or "нет статуса"))
             item = _wb_sgtin(orders[ext]) or {}
             decision = str(item.get("decision") or "")
             marks = [normalize_wb_code(v) for v in observed[ext]]
@@ -662,8 +727,14 @@ def missing_mark_note(rows, moved=None):
             codes = [m["code"] for m in remote.get("_remote_marks", [])]
             issue = wb_marks.other_assignments(row, codes, normalize_wb_code)
             reserved = wb_marks.reservation(row)
-            if reserved and not wb_marks.matches(reserved, codes):
-                issue = issue or "Обнови КиЗ и сверь отправленные коды Ozon."
+            observed = remote.get("_remote_products") or []
+            if reserved:
+                if not observed or not _ozon_reconcile(row, cab, reserved, observed):
+                    issue = issue or "Обнови КиЗ и сверь отправленные коды Ozon."
+            else:
+                confirmed = wb_marks.confirmed_ozon(row)
+                if confirmed and _ozon_snapshot(confirmed) != _ozon_snapshot(observed):
+                    issue = issue or "Реквизиты экземпляров изменились после передачи. Сверь КиЗ в Ozon."
             if issue:
                 wrong.append("%s: %s" % (row["ext_id"], issue))
             for product in remote['products']:
@@ -855,16 +926,23 @@ def _plan_locked(ship_id):
     else:
         raise KizError("неизвестная площадка %s" % row["marketplace"])
     remote_marks = out.pop('_remote_marks', [])
-    # Непустой ответ Ozon заменяет журнал. Склейка оставляла коды, которых на
-    # площадке уже нет. Пустой ответ не трогаем: он не должен стереть только
-    # что принятый код. Ночная выгрузка эти снятые коды не вернёт, их нет в заказе.
-    if remote_marks:
-        replace_shipment_marks(row['id'], [
-            {'code': r.get('code') or '', 'gtin': r.get('gtin') or '', 'article': r.get('article') or ''}
-            for r in remote_marks
-        ])
-    if row["marketplace"] == "ozon" and wb_marks.matches(wb_marks.reservation(row), [r["code"] for r in remote_marks]):
-        wb_marks.release(row)
+    products = out.pop("_remote_products", [])
+    reserved = wb_marks.reservation(row) if row["marketplace"] == "ozon" else None
+    if reserved:
+        if products and _ozon_reconcile(row, cab, reserved, products):
+            replace_shipment_marks(row["id"], remote_marks)
+            wb_marks.confirmed_ozon(row, products)
+            wb_marks.release(row)
+        else:
+            out["note"] = "Есть неподтверждённое изменение. Сверь экземпляры в Ozon и обнови КиЗ."
+    elif remote_marks:
+        confirmed = wb_marks.confirmed_ozon(row) if row["marketplace"] == "ozon" else None
+        if confirmed and _ozon_snapshot(confirmed) != _ozon_snapshot(products):
+            out["note"] = "Ozon вернул изменённые реквизиты экземпляров. Сверь назначение кодов."
+        else:
+            replace_shipment_marks(row["id"], remote_marks)
+
+
     saved = [r["code"] for r in list_shipment_marks([row["id"]])]
     if "wb_codes" in out:
         remote_codes = out.pop("wb_codes")
@@ -906,29 +984,38 @@ def clear_ozon_marks(ship_id):
                 raise KizError(note)
             data = _ozon_create(cab, row['ext_id'])
             products = []
+            previous = set()
             for prod, item in _ozon_product_info(row, data):
                 examples = []
-                for ex in prod.get('exemplars') or []:
-                    if not any(m.get('mark_type') == 'mandatory_mark' for m in ex.get('marks') or []):
-                        continue
-                    body = {k: ex[k] for k in ('exemplar_id', 'gtd', 'rnpt', 'weight', 'is_gtd_absent', 'is_rnpt_absent') if ex.get(k) is not None}
-                    body['marks'] = [m for m in ex.get('marks') or [] if m.get('mark_type') != 'mandatory_mark']
+                for ex in prod["exemplars"]:
+                    body = _ozon_exemplar(ex)
+                    previous.update(wb_marks.identity(m["mark"]) for m in body["marks"]
+                                    if m["mark_type"] == "mandatory_mark")
+                    body["marks"] = [m for m in body["marks"] if m["mark_type"] != "mandatory_mark"]
                     examples.append(body)
-                if examples:
-                    products.append({'product_id': prod['product_id'], 'exemplars': examples})
-            if wb_marks.outstanding(row) and not products:
-                raise KizError('Ozon ещё не подтвердил отправленные КиЗ. Обнови статус перед удалением.')
-            if products:
-                r = req('POST', OZON_SET, headers=ozon_headers(cab['client_id_ext'], cab['token']),
-                        json={'posting_number': row['ext_id'], 'products': products}, retry_safe=False)
+                products.append({"product_id": prod["product_id"], "exemplars": examples})
+            prior = wb_marks.reservation(row)
+            if prior:
+                if _ozon_reconcile(row, cab, prior, data["products"]):
+                    wb_marks.release(row)
+                elif _ozon_state(row, cab) != "ship_not_available":
+                    raise KizError("Ozon ещё не подтвердил отправленные КиЗ. Обнови статус перед удалением.")
+                elif not previous:
+                    raise KizError("Сверь отклонённые экземпляры в Ozon перед новой передачей.")
+            if previous:
+                wb_marks.reserve(row, [], previous.union((prior or {}).get("held", [])), products)
+                r = req("POST", OZON_SET, headers=ozon_headers(cab["client_id_ext"], cab["token"]),
+                        json={"posting_number": row["ext_id"], "products": products}, retry_safe=False)
                 if r.status_code != 200:
-                    _fail(r, 'Ozon не подтвердил удаление КиЗ')
-                fresh = _ozon_create(cab, row['ext_id'])
-                if any(m.get('mark') and m.get('mark_type') == 'mandatory_mark'
-                       for p in fresh.get('products') or [] for e in p.get('exemplars') or [] for m in e.get('marks') or []):
-                    raise KizError('Ozon ещё не подтвердил удаление. Обнови проверку КиЗ; локальные коды пока сохранены.')
+                    _fail(r, "Ozon не подтвердил удаление КиЗ")
+                fresh = _ozon_create(cab, row["ext_id"])
                 _ozon_product_info(row, fresh)
+                if not _ozon_reconcile(row, cab, wb_marks.reservation(row), fresh["products"]):
+                    raise KizError("Ozon ещё не подтвердил удаление. Обнови проверку КиЗ.")
+
+
             replace_shipment_marks(row['id'], [])
+            wb_marks.confirmed_ozon(row, products)
             wb_marks.release(row)
             return {'removed': True}
     except BlockingIOError:
@@ -979,9 +1066,11 @@ def _submit(ship_id, raw_codes, assignments=None, gtin_checked=False):
                 return result
         if row["marketplace"] != "ozon":
             raise KizError("неизвестная площадка %s" % row["marketplace"])
-        if wb_marks.outstanding(row):
+        if wb_marks.reservation(row) and _ozon_state(row, cab) != "ship_not_available":
             raise KizError("Есть неподтверждённая передача в Ozon. Открой КиЗ и сверь результат перед повтором.")
         result = _ozon_submit(row, cab, codes, assignments)
-        replace_shipment_marks(row["id"],result.pop("_saved"))
-        wb_marks.release(row)
+        if "_saved" in result:
+            replace_shipment_marks(row["id"], result.pop("_saved"))
+            wb_marks.confirmed_ozon(row, result.pop("_verified"))
+            wb_marks.release(row)
         return result

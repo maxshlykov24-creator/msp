@@ -3,8 +3,9 @@
 import argparse
 import csv
 import os
+import tempfile
 
-from db import cache_count, get_cabinet, init_db, replace_cache
+from db import cache_count, get_cabinet, init_db, replace_cache, run_lock
 from ms import kind_from_subject
 from net import OZON_BASE, YANDEX_BASE, req, ozon_headers, wb_headers, yandex_headers
 from products_push import gtin14
@@ -96,7 +97,7 @@ def pull_wb(token):
             raise RuntimeError("WB cards %s %s" % (r.status_code, (r.text or "")[:300]))
         data = r.json()
         batch = data.get("cards") if isinstance(data, dict) else None
-        cur = data.get("cursor") or {} if isinstance(data, dict) else {}
+        cur = data.get("cursor") if isinstance(data, dict) else None
         if not isinstance(batch, list) or not isinstance(cur, dict) or cur.get("total") != len(batch):
             raise RuntimeError("WB: неполная страница каталога")
         for card in batch:
@@ -268,6 +269,8 @@ def ozon_attrs(client_id, api_key, offer_ids):
         rows = r.json().get("result")
         if not isinstance(rows, list):
             raise RuntimeError("Ozon: не подтверждён список атрибутов")
+        if len(rows) != len(chunk) or {item.get("offer_id") for item in rows} != set(chunk):
+            raise RuntimeError("Ozon: атрибуты получены не для всех товаров")
         for item in rows:
             got = {}
             for attr in item.get("attributes") or []:
@@ -428,32 +431,37 @@ def reindex_csvs():
 
 
 def pull_one(cab):
-    raw = None
+    with run_lock(name="catalog-%s" % cab["id"]):
+        return _pull_one(cab)
+
+
+def _pull_one(cab):
     if cab["marketplace"] == "wb":
         cards = pull_wb(cab["token"])
-        if cards:
-            raw = cards[0]
         rows = rows_wb(cab["id"], cards)
     elif cab["marketplace"] == "ozon":
         items = pull_ozon(cab["client_id_ext"], cab["token"])
-        if items:
-            raw = items[0]
         offers = [it.get("offer_id") for it in items if it.get("offer_id")]
         info = ozon_info(cab["client_id_ext"], cab["token"], offers)
         attrs = ozon_attrs(cab["client_id_ext"], cab["token"], offers)
         rows = rows_ozon(cab["id"], items, info, attrs)
     elif cab["marketplace"] == "yandex":
         offers = pull_yandex(cab["token"], cab["client_id_ext"])
-        if offers:
-            raw = offers[0]
         rows = rows_yandex(cab["id"], offers)
     else:
         return 0, "неизвестный marketplace %s" % cab["marketplace"]
     if not rows and cache_count(cabinet_id=cab["id"]):
         return 0, "площадка вернула пустой каталог, прежние карточки сохранены"
     path = os.path.join(out_dir(), "catalog_%s_%s.csv" % (cab["marketplace"], cab["id"]))
-    write_csv(path, rows)
-    replace_cache(cab["client_id"], cab["id"], rows)
+    with tempfile.NamedTemporaryFile(dir=out_dir(), suffix=".tmp", delete=False) as tmp:
+        staging = tmp.name
+    try:
+        write_csv(staging, rows)
+        replace_cache(cab["client_id"], cab["id"], rows)
+        os.replace(staging, path)
+    finally:
+        if os.path.exists(staging):
+            os.unlink(staging)
     print("строк в CSV: %s, в кэше кабинета %s" % (len(rows), cab["id"]))
     return len(rows), ""
 
