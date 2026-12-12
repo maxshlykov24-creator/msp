@@ -288,6 +288,8 @@ function calculate(lead) {
   if(lead.status_id===143 && SLA_PIPELINES.includes(lead.pipeline_id) && ["Не было размера","Нет в ассортименте","Много перешивать","Не устроило качество","Не нравится крой","Другое"].includes(field(lead,3134051)))policy.tasks=[{kind:"failure",due:entry.at+day,start:entry.at}];
   for(const a of policy.tasks){
     const k=a.kind;
+    if (k === "courier" && lead.pipeline_id === 9601214 &&
+        [true, 1, "true", "1"].includes(field(lead, 3828225))) continue;
     if (k === "visit_followup") {
       // Digital Pipeline owns this timer in Sales. A second writer can race
       // amoCRM and can replay old meetings after a stage re-entry.
@@ -386,7 +388,7 @@ function signature(ts) {
   return hash(ts.map(t=>[t.id,t.updated_at,t.created_at,t.complete_till,t.is_completed,t.responsible_user_id,t.task_type_id,hash(t.text)].join(":")).sort().join("|"));
 }
 function fingerprint(l) {
-  const relevant=[TECH_DUE,3169911,3815335,3810739,3810737,3382311,3185681,3322895,3135463];
+  const relevant=[TECH_DUE,3169911,3815335,3810739,3810737,3382311,3185681,3322895,3135463,3828225];
   return hash(JSON.stringify([l.pipeline_id,l.status_id,l.responsible_user_id,l.updated_at,relevant.map(id=>field(l,id))]));
 }
 function evidenceStamp(id){
