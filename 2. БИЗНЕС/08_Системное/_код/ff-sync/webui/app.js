@@ -2624,7 +2624,7 @@ async function loadKizStep() {
     kizState.manualGtin = res.manual_gtin_check === true;
     kizState.article = res.article || res.name || res.ext_id;
     kizState.canSubmit = res.can_submit !== false;
-    $("kizRefresh").hidden = res.marketplace !== "wb" || kizState.canSubmit;
+    $("kizRefresh").hidden = !res.pending && (res.marketplace !== "wb" || kizState.canSubmit);
     $("kizRemoveRemote").hidden = res.marketplace !== "ozon" || !res.have || !res.can_submit;
     kizState.need = res.need || 0;
     const allowedIds = new Set((res.products || []).filter((p) => p.required || (kizState.manual && p.marked)).map((p) => String(p.product_id)));

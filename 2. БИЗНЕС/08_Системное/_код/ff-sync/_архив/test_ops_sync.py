@@ -82,4 +82,73 @@ class Sync(unittest.TestCase):
   with patch.object(wb_supply,'list_supplies',return_value=[]),patch.object(wb_supply,'info',side_effect=wb_supply.SupplyNotFound('missing')),patch.object(supply_flow.time,'sleep'):
    _,notes=supply_flow._sync_supply_cabinet(self.cab,'test')
   self.assertFalse(notes)
+
+class ExchangeRecovery(unittest.TestCase):
+    def test_wb_fbo_resumes_page_after_429_and_malformed_200(self):
+        from datetime import datetime
+        from uuid import uuid4
+        start = datetime(2026, 12, 1)
+        token = uuid4().hex
+        first = dict(srid="one", lastChangeDate="2026-12-01T10:11:12.345",
+                     warehouseType="Склад WB", isCancel=False)
+        revised = dict(first, lastChangeDate="2026-12-01T10:11:12.379", isCancel=True)
+        replies = [Response(data=[first]), Response(429, headers={"Retry-After": "90"}),
+                   Response(data={}), Response(data=[first, revised]), Response(data=[])]
+        with patch.object(orders, "req", side_effect=replies) as call:
+            for stamp in (1000, 1100, 1200, 1300):
+                with patch.object(orders.time, "time", return_value=stamp), self.assertRaises(RuntimeError):
+                    orders.pull_wb_fbo(token, start, strict=True)
+            with patch.object(orders.time, "time", return_value=1400):
+                self.assertEqual(orders.pull_wb_fbo(token, start, strict=True), [revised])
+                self.assertEqual(orders.pull_wb_fbo(token, start), [])
+        self.assertEqual([c.kwargs["params"]["dateFrom"] for c in call.call_args_list],
+                         ["2026-12-01", *[first["lastChangeDate"]] * 3, revised["lastChangeDate"]])
+
+    def test_catalog_stays_intact_after_bad_second_page(self):
+        import catalog_pull as catalog
+        db.init_db()
+        with db.connect() as conn:
+            conn.execute("insert into clients(id,code,name) values (2,'C','Catalog')")
+            conn.execute("insert into cabinets(id,client_id,marketplace,active) values (2,2,'wb',1)")
+        db.replace_cache(2, 2, [{"marketplace":"wb", "ext_key":"old", "ext_article":"Старый"}])
+        cards = [dict(nmID=i, vendorCode=str(i), sizes=[dict(chrtID=i, skus=["x"])]) for i in range(1, 101)]
+        pages = [Response(data={"cards":cards, "cursor":{"total":100, "updatedAt":"stamp","nmID":100}}),
+                 Response(data={"unexpected":[]})]
+        with patch.object(catalog,"req",side_effect=pages), self.assertRaises(RuntimeError):
+            catalog.pull_one(dict(id=2, client_id=2, marketplace="wb", token="test"))
+        self.assertEqual([r["ext_key"] for r in db.list_cache(2) if r["cabinet_id"]==2], ["old"])
+
+    def test_passive_exemplars_map_only_mandatory_marks_by_sku(self):
+        items = [{"product_id":99, "article":"XL"},{"product_id":77, "article":"L"}]
+        code = "010123456789012321SERIAL"
+        row = {"product_exemplars":{"products":[{"sku":77,"exemplars":[
+            {"mandatory_mark":code,"seal_number":"x"*22,"imei":"y"*22}]}]}}
+        self.assertEqual(ships.ozon_exemplar_marks(row, items), [
+            {"code":code,"gtin":ships.gtin_of(code),"article":"L"}])
+        row["product_exemplars"]["products"][0]["sku"] = 33
+        with self.assertRaises(ValueError):
+            ships.ozon_exemplar_marks(row, items)
+
+    def test_ms_search_rejects_ambiguous_or_incomplete_match(self):
+        for payload in ({}, {"rows":[],"meta":{"size":1}}, {"rows":[{},{}],"meta":{"size":2}},
+                        {"rows":[{"id":"other","externalCode":"wrong"}],"meta":{"size":1}}):
+            with patch.object(orders,"ms_headers",return_value={}), patch.object(orders,"req",return_value=Response(data=payload)):
+                with self.assertRaises(RuntimeError):
+                    orders.find_ms_order("1-order")
+
+    def test_ms_readback_compares_positions_after_lookup(self):
+        from uuid import uuid4
+        oid = str(uuid4())
+        body = {"externalCode":"1-order", "positions":[{"assortment":{"meta":{"href":"product-1"}},"quantity":2}]}
+        doc = Response(data={"id":oid,"externalCode":"1-order"})
+        pos = {"id":"row","assortment":{"meta":{"href":"product-1"}},"quantity":1}
+        with patch.object(orders,"ms_headers",return_value={}):
+            with patch.object(orders,"req",side_effect=[doc,Response(data={"meta":{"size":1},"rows":[pos]})]):
+                with self.assertRaisesRegex(RuntimeError, "количество"):
+                    orders.verify_ms_order(oid,body)
+            pos["quantity"] = 2
+            with patch.object(orders,"req",side_effect=[doc,Response(data={"meta":{"size":1},"rows":[pos]})]):
+                orders.verify_ms_order(oid,body)
+
+
 unittest.main()

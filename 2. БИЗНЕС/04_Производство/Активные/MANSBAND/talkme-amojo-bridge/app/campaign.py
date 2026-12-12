@@ -93,7 +93,8 @@ def outbound_account(db, stamp):
     channel = ((routing.data.get('channels') or {}).get('max') or {}) if routing else {}
     account = channel.get('channel')
     configured = ReminderSettings().max_channel
-    if not account or not (routing.data.get('enabled') or routing.data.get('test_lead_id')) or not channel.get('source') or not channel.get('bot') or (configured and configured != account):
+    if (not account or not (routing.data.get('enabled') or routing.data.get('test_lead_id'))
+            or not channel.get('source') or not channel.get('bot') or (configured and configured != account)):
         return ''
     return account
 
@@ -110,7 +111,12 @@ def outbound_routes(j, account):
                and route.get('channelId') == account and route.get('recipient')]
     if matches:
         # One account, one destination, one attempt. Never try a second MAX identity.
-        return matches if len(matches) == 1 and matches[0][0] >= start else []
+        if len(matches) != 1 or matches[0][0] < start:
+            return []
+        address = matches[0][1]['recipient']
+        if not (address.get('chatId') or (address.get('phone') and key(address['phone']) == j.person)):
+            return []
+        return matches
     number = phone(j.snapshot.get('phone', ''))
     if number and 10 <= len(number) <= 15 and key(number) == j.person:
         return [(len(routes), {'transport':'max', 'channelId':account, 'recipient':{'phone':number}})]
@@ -255,8 +261,11 @@ def record_messages(db,body):
         try:stamp=datetime.fromisoformat(str(msg['dateTime']).replace('Z','+00:00'))
         except (KeyError,ValueError):continue
         if stamp.tzinfo is None:continue
-        if not db.get(ChannelUsage,mid):
-            db.add(ChannelUsage(id=mid,channel=str(msg.get('channelId','')),transport=str(msg.get('chatType','')),at=stamp));db.commit()
+        from sqlalchemy.dialects.postgresql import insert
+        usage = insert(ChannelUsage).values(id=mid,channel=str(msg.get('channelId','')),
+                                            transport=str(msg.get('chatType','')),at=stamp)
+        db.execute(usage.on_conflict_do_nothing(index_elements=['id']))
+        db.commit()
     for m in body.get('messages') or []:
         if m.get('isEcho') is True and m.get('messageId') and m.get('chatId'):
             p=db.scalar(select(Part).where(Part.message_id==str(m['messageId'])))
@@ -272,6 +281,7 @@ def record_messages(db,body):
                 route = snapshot['routes'][p.position]
                 if (route['channelId'] != m.get('channelId') or route['transport'] != m.get('chatType')
                         or (route.get('resolved_chat_id') and route['resolved_chat_id'] != str(m['chatId']))):
+                    db.rollback()
                     continue
                 snapshot['routes'][p.position]['resolved_chat_id']=str(m['chatId'])
                 j.snapshot=snapshot
@@ -526,7 +536,9 @@ def reconcile(db, c=None):
                 j.sent_at=j.sent_at or p.at
                 if not db.get(Control,'confirmed-'+p.crm_id):
                     db.add(Control(id='confirmed-'+p.crm_id,data={'at':now().isoformat()}))
-                if j.state == 'attention' and j.reason == 'provider_confirmation_missing':
+                if j.replied_at or db.get(Control,'unsubscribe-'+j.person):
+                    j.state = 'reply_handoff'
+                elif j.state == 'attention' and j.reason == 'provider_confirmation_missing':
                     # The queue has been released. Record the receipt without reopening this bundle.
                     j.reason = 'late_text_confirmation'
                 else:
@@ -668,7 +680,10 @@ def send_part(db,j,c,position,kind,asset):
     account = outbound_account(db, now()) if j.campaign == CAMPAIGN else None
     if account is not None:
         routes = j.snapshot.get('routes') or []
-        if not 0 <= position < len(routes) or not account or routes[position].get('transport') != 'max' or routes[position].get('channelId') != account:
+        if (not 0 <= position < len(routes) or not account or routes[position].get('transport') != 'max'
+                or routes[position].get('channelId') != account):
+            return 'halt'
+        if kind=='text' and not any(i==position for i,_ in outbound_routes(j,account)):
             return 'halt'
     if j.replied_at or j.classification in ('refusal','unsubscribe') or db.get(Control,'unsubscribe-'+j.person):
         j.state='reply_handoff';db.commit();return 'halt'
@@ -778,6 +793,11 @@ def send_part(db,j,c,position,kind,asset):
             or j.state not in ('prepared','photo_ready') or db.scalar(pending_account_restrictions(db).limit(1))):
         db.rollback()
         return 'halt'
+    if account is not None:
+        cap = 50 if j.test else day_budget(db,j.segment,now())
+        if not in_campaign_window(now(),cap,starting=kind=='text'):
+            db.rollback()
+            return 'halt'
     p=Part(recipient_id=j.id,position=position,kind=kind,state='inflight',reason=NATIVE_TEXT if bot else '',
            crm_id=f'{CAMPAIGN}-{j.id}-{position}-{kind}')
     db.add(p);j.state='inflight';db.commit()
@@ -1075,6 +1095,15 @@ def tick(asset):
                             f"Диалоги: новых {total['chat_history']['new']}, существующих {total['chat_history']['existing']}, не проверено {total['chat_history']['unverified']}.\n"
                             f"{purchase_line}\nНет адресата: {total['unreachable']}; исключено: {total['excluded']}; проблемы: {total['attention']}. Тесты: {tests['complete']}/{tests['recipients']} комплектов.\n"
                             f'Режим: {mode(db)}. Следующий сегмент: {active_segment(db)}. Завтра максимум {day_budget(db,active_segment(db),now()+timedelta(days=1)) if active_segment(db) else 0} человек; фактический объём зависит от каналов и проверок.' )
+                    if offer_closed(local) and not db.get(Notification,'collection-offer-closed'):
+                        final = detailed_report(db)
+                        outcomes = final['outcomes']
+                        notice(db,'collection-offer-closed',
+                            f"Новая коллекция · срок предложения завершён. Всего {final['recipients']}. "
+                            f"Доставка текста подтверждена у {final['text_delivered_or_read']}. "
+                            f"Обе части доставлены у {outcomes.get('bundle_delivered',0)}. "
+                            f"Без попытки до конца срока {outcomes.get('offer_ended_untouched',0)}. "
+                            "Поздние квитанции учитываются в текущем отчёте.")
                     heartbeat=db.get(Control,'heartbeat')
                     if not heartbeat:heartbeat=Control(id='heartbeat',data={});db.add(heartbeat)
                     heartbeat.data={'at':now().isoformat()};db.commit()
@@ -1481,6 +1510,11 @@ def production_tick(db,c,asset):
         j.state = 'reply_handoff'
         db.commit()
         return
+    if account is not None:
+        position, route = outbound_routes(j,account)[0]
+        if position == len(j.snapshot.get('routes') or []):
+            j.snapshot = {**j.snapshot, 'routes':[*j.snapshot.get('routes', []), route]}
+            db.commit()
     if j.reason == 'channel_budget_wait' and j.lead_id:
         j.state,j.reason='prepared',''
         db.commit()
@@ -1632,7 +1666,9 @@ def queue_status(state: str='', page: int=1, segment: int=0, search: str=''):
         total=db.scalar(select(func.count()).select_from(query.subquery()))
         jobs=list(db.scalars(query.order_by(Recipient.segment,Recipient.id).offset((page-1)*50).limit(50)))
         ids=[j.id for j in jobs]
-        attempted=set(db.scalars(select(Part.recipient_id).where(Part.recipient_id.in_(ids)))) if ids else set()
+        parts=list(db.scalars(select(Part).where(Part.recipient_id.in_(ids)))) if ids else []
+        attempted={p.recipient_id for p in parts}
+        outcomes, receipts=delivery_results(db,jobs,parts,now())
         purchases=list(db.scalars(select(Purchase).where(Purchase.recipient_id.in_(ids)))) if ids else []
         by_recipient={}
         for p in purchases:
@@ -1673,7 +1709,7 @@ def queue_status(state: str='', page: int=1, segment: int=0, search: str=''):
             'halt_reason':halt_reason,'segments':segments,'total':total,'page_size':50,
             'channel_usage':channels,'channel_budgets':channel_budgets(db,local),'purchase_sync_fresh':purchase_sync_fresh(db),
             'purchase_coverage':'Касса: оплаченные проведённые документы МойСклад. Продажи вне кассы требуют сверки.',
-            'items':[{'id':j.id,'route_preview':route_preview(j,account,j.id in attempted,
+            'items':[{'id':j.id,'outcome':outcomes[j.id],'text_delivered_or_read':j.id in receipts,'route_preview':route_preview(j,account,j.id in attempted,
                           halt_reason or ('paused' if queue_mode=='paused' else None),local,unsubscribed),'name':j.snapshot.get('name') or '',
                 'phone_tail':str(j.snapshot.get('phone') or '')[-4:],
                 'segment':j.segment,'state':j.state,'reason':j.reason,'lead_id':j.lead_id,'contact_id':j.contact_id,'matched_contact_ids':j.snapshot.get('matched_contact_ids',[]),

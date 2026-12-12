@@ -377,7 +377,14 @@ def ship_ozon(ship_ids, split=True):
             notes.append("%s: у кабинета нет токена." % row["ext_id"])
             continue
         try:
-            numbers, more = pack.ship_ozon(cab, row["ext_id"], split=split)
+            # Сканер использует тот же замок. Проверка и вызов ship относятся к одной версии КиЗ.
+            import kiz
+            with run_lock(name="kiz-%s" % row["id"]):
+                current = get_shipments_by_ids([row["id"]])[0]
+                note = kiz.missing_mark_note([current])
+                if note:
+                    raise ValueError(note)
+                numbers, more = pack.ship_ozon(cab, row["ext_id"], split=split)
         except Exception as exc:
             notes.append("%s: %s" % (row["ext_id"], exc))
             continue

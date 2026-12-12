@@ -319,6 +319,44 @@ class Warehouse(unittest.TestCase):
             self.assertEqual(bool(kiz.wb_marks.outstanding(row)), observed != self.a)
         self.assertEqual([r["code"] for r in db.list_shipment_marks([9])], [self.a])
 
+    def test_ozon_waits_for_final_status_and_exact_exemplars(self):
+        row = self.foreign_order("ozon", "oz-wait")
+        import copy
+        expected = [{"product_id":8, "exemplars":[
+            {"exemplar_id":41, "weight":128, "rnpt":"rn", "marks":[{"mark_type":"mandatory_mark","mark":self.a}]},
+            {"exemplar_id":42, "marks":[{"mark_type":"mandatory_mark","mark":self.b},
+                                         {"mark_type":"seal_number","mark":"seal"}]}]}]
+        kiz.wb_marks.reserve(row,[self.a,self.b],set(),expected)
+        def poll(state, products):
+            remote = {"products":[], "_remote_products":products, "_remote_marks":[
+                {"code":m["mark"], "article":"326", "gtin":self.gtin}
+                for p in products for e in p["exemplars"] for m in e["marks"] if m["mark_type"]=="mandatory_mark"]}
+            with patch.object(kiz,"_ozon_plan",return_value=remote), patch.object(kiz,"_ozon_state",return_value=state):
+                kiz.plan(row["id"])
+        poll("validation_in_process",expected)
+        self.assertTrue(kiz.wb_marks.outstanding(row))
+        changed = copy.deepcopy(expected)
+        first, second = changed[0]["exemplars"]
+        first["marks"][0], second["marks"][0] = second["marks"][0], first["marks"][0]
+        poll("ship_available",changed)
+        self.assertTrue(kiz.wb_marks.outstanding(row))
+        self.assertEqual(db.list_shipment_marks([row["id"]]), [])
+        poll("ship_available",expected)
+        self.assertFalse(kiz.wb_marks.outstanding(row))
+        self.assertEqual(kiz.wb_marks.confirmed_ozon(row), expected)
+        self.assertEqual({m["code"] for m in db.list_shipment_marks([row["id"]])}, {self.a,self.b})
+
+    def test_ozon_converts_read_fields_and_preserves_other_marks(self):
+        ex = {"exemplar_id":41, "imei":"123", "jw_uin":"jw", "seal_number":"s",
+              "gtd":"A", "rnpt":"B", "is_rnpt_absent":False, "weight":180,
+              "marks":[{"mark_type":"mandatory_mark","mark":"full-code"}]}
+        body = kiz._ozon_exemplar(ex)
+        self.assertNotIn("is_gtd_absent",body)
+        self.assertEqual(body["weight"],180)
+        self.assertFalse(body["is_rnpt_absent"])
+        self.assertEqual({m["mark_type"] for m in body["marks"]}, {"mandatory_mark","seal_number","imei","jw_uin"})
+        self.assertEqual(kiz._ozon_exemplar(body),body)
+
     def test_server_error_keeps_http_status_without_retry(self):
         response = requests.Response()
         response.status_code = 503

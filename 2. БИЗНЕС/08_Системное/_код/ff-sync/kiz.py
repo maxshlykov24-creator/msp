@@ -342,8 +342,9 @@ def _ozon_snapshot(products):
             for p in products for ex in p["exemplars"]}
 
 
-def _ozon_reconcile(row, cab, reserved, products):
-    state = _ozon_state(row, cab)
+def _ozon_reconcile(row, cab, reserved, products, state=None):
+    if state is None:
+        state = _ozon_state(row, cab)
     if state != "ship_available" and not (state == "ship_not_available" and reserved.get("products") and not reserved["expected"]):
         return False
     expected = reserved.get("products")
@@ -962,11 +963,15 @@ def _plan_locked(ship_id):
     products = out.pop("_remote_products", [])
     reserved = wb_marks.reservation(row) if row["marketplace"] == "ozon" else None
     if reserved:
-        if products and _ozon_reconcile(row, cab, reserved, products):
+        state = _ozon_state(row, cab) if products else ""
+        if products and _ozon_reconcile(row, cab, reserved, products, state):
             replace_shipment_marks(row["id"], remote_marks)
             wb_marks.confirmed_ozon(row, products)
             wb_marks.release(row)
         else:
+            out["pending"] = state != "ship_not_available"
+            if out["pending"]:
+                out["can_submit"] = False
             out["note"] = "Есть неподтверждённое изменение. Сверь экземпляры в Ozon и обнови КиЗ."
     elif remote_marks:
         confirmed = wb_marks.confirmed_ozon(row) if row["marketplace"] == "ozon" else None
