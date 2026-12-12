@@ -9,11 +9,29 @@ p.add_argument('database')
 a = p.parse_args()
 if not re.fullmatch(r'kroy_restore_[a-z0-9_]+', a.database):
     p.error('Use a distinct kroy_restore_* database name')
-base = ['docker', 'exec', '-i', 'kroy-app-stage-db']
-subprocess.run(base + ['createdb', '-U', 'kroy', a.database], check=True)
-raw = Path(a.dump).read_bytes()
-listing = subprocess.run(base + ['pg_restore', '-l'], input=raw, capture_output=True, check=True).stdout.decode()
-listing = '\n'.join(line for line in listing.splitlines() if ' SCHEMA - public ' not in line)+'\n'
-subprocess.run(base + ['sh', '-c', 'cat > /tmp/kroy-restore-list'], input=listing.encode(), check=True)
-subprocess.run(base + ['pg_restore', '-U', 'kroy', '-d', a.database, '-L', '/tmp/kroy-restore-list', '--exit-on-error'], input=raw, check=True)
-print('Restored into new database; existing databases untouched')
+from tempfile import TemporaryDirectory
+from uuid import uuid4
+import hashlib
+
+container = 'kroy-app-stage-db'
+base = ['docker','exec',container]
+remote='/tmp/kroy-restore-'+uuid4().hex
+dump=Path(a.dump)
+with TemporaryDirectory() as directory:
+    listing=Path(directory)/'contents'
+    try:
+        subprocess.run(['docker','cp',str(dump),container+':'+remote],check=True)
+        with dump.open('rb') as f:
+            expected=hashlib.file_digest(f,'sha256').hexdigest()
+        actual=subprocess.check_output(base+['sha256sum',remote],text=True).split()[0]
+        if actual!=expected:raise SystemExit('Incomplete backup transfer')
+        subprocess.run(base+['pg_restore','-f','/dev/null',remote],check=True)
+        toc=subprocess.check_output(base+['pg_restore','-l',remote],text=True)
+        listing.write_text(''.join(line for line in toc.splitlines(keepends=True) if ' SCHEMA - public ' not in line))
+        subprocess.run(['docker','cp',str(listing),container+':'+remote+'.list'],check=True)
+        subprocess.run(base+['createdb','-U','kroy',a.database],check=True)
+        subprocess.run(base+['pg_restore','--single-transaction','--exit-on-error','-U','kroy','-d',a.database,'-L',remote+'.list',remote],check=True)
+    finally:
+        for file in (remote,remote+'.list'):
+            subprocess.run(base+['unlink',file],check=False)
+print('Restored verified archive into new database')

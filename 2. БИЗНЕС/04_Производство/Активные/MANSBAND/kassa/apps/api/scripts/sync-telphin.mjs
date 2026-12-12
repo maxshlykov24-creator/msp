@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { providerCall, crmNote, relateCalls, makeProviderSnapshot } from "./crm-analytics-calls.mjs";
@@ -130,19 +131,32 @@ export async function sync() {
     console.warn("Привязки CRM остались на предыдущем срезе");
   }
   const tests=read("analytics-test-exclusions.json",{amoLeadIds:[]});
-  const associated=relateCalls(calls,enrichment.notes,new Set(tests.amoLeadIds ?? []));
+  const reconciliation=[];
+  const associated=relateCalls(calls,enrichment.notes.filter(n=>n.at<to),new Set(tests.amoLeadIds ?? []),reconciliation);
   const {snapshot,audit,facts}=makeProviderSnapshot(calls,associated,start,to-1);
   snapshot.crmThrough=enrichment.notesAt;
   const decision={};
   for(const r of audit) if(r.at>=start) decision[r.decision]=(decision[r.decision] || 0)+1;
   if(snapshot.inbound+snapshot.outgoing!== (decision.included || 0)) throw Error("Нарушен баланс отчёта");
   write("telphin-cache.json",{account:api.account,calls,...enrichment,to,fullAt:full?to:cache.fullAt});
-  write("telphin-audit.json",{from:start,through:to-1,decision,rows:audit});
+  write("telphin-audit.json",{from:start,through:to-1,decision,rows:audit,reconciliation});
   write("telphin-touch.json",{from:start-2*day,through:to-1,facts});
   write("telphin-calls.json",snapshot);
   console.log(JSON.stringify({through:new Date(to-1).toISOString(),inbound:snapshot.inbound,outgoing:snapshot.outgoing,
     missed:snapshot.rows.length,decision,crmUpdated:enrichment.notesAt===to}));
 }
-if(process.argv[1] && path.resolve(process.argv[1])===fileURLToPath(import.meta.url)) sync().catch(e=>{
-  console.error("Телфин: "+e.message);process.exitCode=1;
+export async function runWorker(args = []) {
+  if (process.platform === "linux" && !args.includes("--locked")) {
+    const child=spawnSync("flock",["-n","-E","75",path.join(root,"telphin-sync.lock"),
+      process.execPath,fileURLToPath(import.meta.url),"--locked",...args],{stdio:"inherit"});
+    if (child.error) throw Error("Не удалось получить блокировку синхронизации");
+    if (child.status !== 0 && child.status !== 75) throw Error("Синхронизация Телфин завершилась с ошибкой");
+    return;
+  }
+  return sync();
+}
+
+if(process.argv[1] && path.resolve(process.argv[1])===fileURLToPath(import.meta.url)) runWorker(process.argv.slice(2)).catch(e=>{
+  console.error(e instanceof SyntaxError ? "Телфин: неверный формат ответа или файла" : e.message);
+  process.exitCode=1;
 });

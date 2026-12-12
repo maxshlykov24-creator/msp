@@ -214,7 +214,7 @@ def create_order(client, cab, kind, ext_id, positions, posting, ship_date, statu
                     closed = conn.execute("SELECT max(period_to) FROM invoices WHERE client_id=? AND coalesce(ms_invoice_id,'')!=''", (client["id"],)).fetchone()[0]
                 source_day = str(moment or ship_date or "")[:10]
                 start_day = get_setting("ms-orders:verified-start")
-                if start_day and source_day < start_day and prior is not None:
+                if start_day and source_day < start_day:
                     with closing(connect()) as conn:
                         old = conn.execute("SELECT status_group FROM shipments WHERE cabinet_id=? AND ext_id=? AND kind=?",
                                            (cab["id"], ext_id, kind)).fetchone()

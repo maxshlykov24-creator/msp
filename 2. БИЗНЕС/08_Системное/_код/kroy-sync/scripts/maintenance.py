@@ -1,10 +1,13 @@
 """Host-only backup and monitoring; no marketplace or messaging writes."""
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
+from uuid import uuid4
 from datetime import datetime, timezone
 
 ROOT = Path('/opt/kroy-app-stage')
@@ -32,14 +35,26 @@ def backup():
     destination = folder / (stamp + '.dump')
     if shutil.disk_usage(ROOT).free < 2 * 1024 ** 3:
         raise RuntimeError('Less than 2 GiB free; backup cannot start')
-    fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, 'wb') as f:
-        subprocess.run(['docker', 'exec', 'kroy-app-stage-db', 'pg_dump', '-U', 'kroy', '-d', 'kroy_stage', '-n', 'public', '-Fc'], stdout=f, check=True)
-    # Validate archive structure. Full recovery is a separate verification.
-    with destination.open('rb') as f:
-        subprocess.run(['docker', 'exec', '-i', 'kroy-app-stage-db', 'pg_restore', '--list'], stdin=f, stdout=subprocess.DEVNULL, check=True)
+    container='kroy-app-stage-db'
+    remote='/tmp/kroy-backup-'+uuid4().hex+'.dump'
+    run=['docker','exec',container]
+    with TemporaryDirectory(dir=folder) as staging:
+        local=Path(staging)/'data.dump'
+        try:
+            subprocess.run(run+['sh','-c','umask 077; exec pg_dump -U kroy -d kroy_stage -n public -Fc -f "$1"','pg_dump',remote],check=True)
+            subprocess.run(run+['pg_restore','-f','/dev/null',remote],check=True)
+            expected=subprocess.check_output(run+['sha256sum',remote],text=True).split()[0]
+            subprocess.run(['docker','cp',container+':'+remote,str(local)],check=True)
+            local.chmod(0o600)
+            with local.open('rb') as handle:
+                actual=hashlib.file_digest(handle,'sha256').hexdigest()
+            if actual!=expected:
+                raise RuntimeError('Backup transfer incomplete')
+            os.link(local,destination)
+        finally:
+            subprocess.run(run+['unlink',remote],check=False)
     status('backup', {'at': datetime.now(timezone.utc).isoformat(), 'ok': True, 'archive': destination.name,
-                       'bytes': destination.stat().st_size, 'off_host': False})
+                       'sha256':actual,'bytes': destination.stat().st_size, 'off_host': False})
     print('Database backup created and archive checked:', destination.name)
 
 
@@ -47,9 +62,18 @@ def monitor():
     checks = {}
     for unit in ('kroy-app-stage', 'kroy-app-stage-worker', 'kroy-app-stage-orders', 'kroy-app-stage-sales-worker', 'kroy-watch'):
         checks[unit] = subprocess.run(['systemctl', 'is-active', '--quiet', unit]).returncode == 0
+    from sqlalchemy.orm import Session
+    observed=datetime.now(timezone.utc)
+    sources={}
+    with Session(engine_for()) as session:
+        for key,interval in [('wb-new',300),('ozon-open',300),('wb-fbs',300),('ozon-fbs',21600)]:
+            row=session.get(Entity,'order-sync:'+key)
+            stamp=row.data.get('success_at') if row else None
+            overdue=not stamp or (observed-datetime.fromisoformat(stamp)).total_seconds()>interval*2
+            sources[key]={'last_complete_at':stamp,'overdue':overdue,'state':row.data.get('state') if row else 'empty'}
     free = shutil.disk_usage(ROOT).free
     status('health', {'at': datetime.now(timezone.utc).isoformat(), 'services': checks,
-                       'free_bytes': free, 'ok': all(checks.values()) and free >= 2 * 1024 ** 3})
+                       'sources':sources,'free_bytes': free, 'ok': not any(v['overdue'] for v in sources.values()) and all(checks.values()) and free >= 2 * 1024 ** 3})
     print('Health observations updated')
 
 

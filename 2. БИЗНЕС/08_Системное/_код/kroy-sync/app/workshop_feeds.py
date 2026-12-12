@@ -152,17 +152,17 @@ class ShipmentRows:
         self.unidentified = 0
         self.disputes = []
 
-    def add(self, when, reference, item, units):
+    def add(self, when, reference, item, units, document_id=None):
         if not when.startswith(self.month) or not reference or type(units) is not int or units < 0:
             raise SourceError('Некорректная дата или количество в приёмке.')
         if units and not item:
             self.problems['Единиц без однозначной связи с изделием'] += units
         elif units:
-            self.counts[when, str(reference), item] += units
+            self.counts[when, str(reference), item, str(document_id or '')] += units
 
     def result(self):
-        return {'rows': [dict(effective_date=d, reference=r, item_id=i, quantity=n)
-                         for (d,r,i),n in sorted(self.counts.items())],
+        return {'rows': [dict(effective_date=d, reference=r, item_id=i, quantity=n, **({'document_id':doc} if doc else {}))
+                         for (d,r,i,doc),n in sorted(self.counts.items())],
                 'issues': dict(self.problems), 'unidentified': self.unidentified, **({'disputes':self.disputes} if self.disputes else {})}
 
 
@@ -324,7 +324,7 @@ def ozon_fbo(rows,reader,lookup):
                         rows.unidentified+=part['unidentified_quantity']
                         for line in part['items']:
                             sku=line['sku_info']
-                            rows.add(when,act['act_number'],linked(lookup,sku.get('barcode'),sku['sku']),line['fact_quantity'])
+                            rows.add(when,act['act_number'],linked(lookup,sku.get('barcode'),sku['sku']),line['fact_quantity'],document_id=aid)
         if len(ids)<100:break
         cursor=page.get('last_id')
         if not cursor:raise SourceError('Нет продолжения списка поставок Ozon.')
@@ -334,10 +334,18 @@ def stored_snapshot(s,feed):
     snapshot=feed.get('snapshot') or {}
     issue='Дополнительных или несогласованных актов Ozon для сверки'
     if ('disputes' in snapshot or feed.get('source')!='ozon-fbo' or not snapshot.get('issues',{}).get(issue)
-            or not feed.get('requested_at') or not os.environ.get('KROY_SALES_CACHE') or not os.environ.get('OZON_CLIENT_ID')):
+            or not feed.get('requested_at')):
         return snapshot
-    account=os.environ['OZON_CLIENT_ID']
-    env={'OZON_CLIENT_ID':account,'OZON_API_KEY':'','KROY_SALES_CACHE':os.environ['KROY_SALES_CACHE']}
+    cache=os.environ.get('KROY_SALES_CACHE','/opt/kroy-app-stage/sales-cache')
+    if not (Path(cache)/'workshop-acts').is_dir():
+        return snapshot
+    account=os.environ.get('OZON_CLIENT_ID') or snapshot.get('account')
+    if not account:
+        seller=Entity.data['account'].as_string()
+        accounts=s.scalars(select(seller).where(Entity.kind=='market_order',Entity.data['platform'].as_string()=='ozon').distinct().limit(2)).all()
+        if len(accounts)!=1:return snapshot
+        account=accounts[0]
+    env={'OZON_CLIENT_ID':account,'OZON_API_KEY':'','KROY_SALES_CACHE':cache}
     reader=Reader('ozon-fbo',env,(feed['month'],feed['requested_at']),cached_only=True)
     archived=ShipmentRows(feed['month'])
     try:
@@ -345,9 +353,10 @@ def stored_snapshot(s,feed):
     except (SourceError,OSError,ValueError,KeyError,TypeError):
         return snapshot
     result=archived.result()
-    keys=('rows','issues','unidentified')
-    if all(result.get(k)==snapshot.get(k) for k in keys):
-        return {**snapshot,'account':account,'disputes':result.get('disputes',[])}
+    legacy_rows=[{k:v for k,v in row.items() if k!='document_id'} for row in result['rows']]
+    if (snapshot.get('rows') in (legacy_rows,result['rows']) and result.get('issues')==snapshot.get('issues')
+            and result.get('unidentified')==snapshot.get('unidentified')):
+        return {**snapshot,'rows':result['rows'],'account':account,'disputes':result.get('disputes',[])}
     return snapshot
 
 
@@ -460,4 +469,8 @@ def _run_next(engine,env,recover):
     with transaction(engine) as s:
         e=s.get(Entity,key)
         if e.data.get('started_at')==run and e.data['state']=='running':
-            e.data={**e.data,**result,'finished_at':now().isoformat()};e.version+=1
+            complete=e.data.get('last_complete_at')
+        if not complete and e.data.get('snapshot') and not e.data['snapshot'].get('issues'):
+            complete=e.data.get('verified_at')
+        if result.get('state')=='ready':complete=result['verified_at']
+        e.data={**e.data,**result,'last_complete_at':complete,'finished_at':now().isoformat()};e.version+=1

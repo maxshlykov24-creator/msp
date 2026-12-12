@@ -60,6 +60,7 @@ def match_call_for_lead(
                 CallEvent.started_at >= start,
                 CallEvent.started_at <= end,
                 CallEvent.lead_id.is_(None),
+                CallEvent.status != "cdr_review",
             )
             .order_by(CallEvent.started_at.desc())
         )

@@ -26,7 +26,7 @@ def test_fbo_act_uses_accepted_quantity_once():
             }[path]
     rows=ShipmentRows('2026-11')
     ozon_fbo(rows,Reader(),({}, {'123':{'garment'}}, {}))
-    assert rows.result()=={'rows':[{'effective_date':'2026-11-01','reference':'ACT7','item_id':'garment','quantity':8}],
+    assert rows.result()=={'rows':[{'effective_date':'2026-11-01','reference':'ACT7','item_id':'garment','quantity':8,'document_id':'7'}],
                            'unidentified':2,'issues':{}}
 
 def test_wb_closed_fbs_without_scan_requires_act():

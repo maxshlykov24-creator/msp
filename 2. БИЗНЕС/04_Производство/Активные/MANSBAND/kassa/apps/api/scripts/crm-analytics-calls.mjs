@@ -45,7 +45,7 @@ function add(index, key, item) {
 }
 
 // CRM can describe the same call on both the deal and the contact.
-export function relateCalls(calls, notes, testLeadIds) {
+export function relateCalls(calls, notes, testLeadIds, reconciliation = []) {
   const byId = new Map(), byPhone = new Map(), groups = new Map();
   const matched = new Map(), claimed = new Set(), pending = [];
   for (const c of calls) {
@@ -54,7 +54,8 @@ export function relateCalls(calls, notes, testLeadIds) {
   }
   for (const n of notes) add(groups, n.inbound + ":" + (n.uniq || n.kind + ":" + n.noteId), n);
   const pendingByCall = new Map();
-  function attach(c,g) {
+  function attach(c,g,method) {
+    for (const note of g) reconciliation.push({kind:note.kind,noteId:note.noteId,at:note.at,uuid:c.id,method});
     const owners = new Set(g.map(n=>n.owner).filter(Boolean));
     const ids = kind => [...new Set(g.filter(n=>n.kind===kind).map(n=>n.entity))];
     const contacts = ids("contacts"), leads = ids("leads");
@@ -71,7 +72,7 @@ export function relateCalls(calls, notes, testLeadIds) {
     if(c && c.inbound===n.inbound) add(exact,c.id,g);
     else pending.push(g);
   }
-  for(const [id,gs] of exact) attach(byId.get(id),gs.flat());
+  for(const [id,gs] of exact) attach(byId.get(id),gs.flat(),"provider_id");
   for(const g of pending) {
     const candidates=new Set();
     for(const n of g) for(const c of byPhone.get(n.inbound+":"+n.phone) ?? []) {
@@ -79,10 +80,15 @@ export function relateCalls(calls, notes, testLeadIds) {
     }
     if(candidates.size===1) {
       const id=[...candidates][0];
-      if(!claimed.has(id)) add(pendingByCall,id,g);
+      if(!claimed.has(id)) { add(pendingByCall,id,g); continue; }
     }
+    const reason = candidates.size>1 ? "multiple_calls" : candidates.size===1 ? "already_linked" : "no_call";
+    for(const n of g) reconciliation.push({kind:n.kind,noteId:n.noteId,at:n.at,method:reason});
   }
-  for(const [id,gs] of pendingByCall) if(gs.length===1) attach(byId.get(id),gs[0]);
+  for(const [id,gs] of pendingByCall) {
+    if(gs.length===1) attach(byId.get(id),gs[0],"phone_time");
+    else for(const g of gs) for(const n of g) reconciliation.push({kind:n.kind,noteId:n.noteId,at:n.at,method:"multiple_notes"});
+  }
   return matched;
 }
 

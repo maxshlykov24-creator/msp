@@ -11,6 +11,12 @@ import {
 import { collectTouch } from "./crm-analytics-touch.mjs";
 
 
+if (process.argv.includes("--calls-only")) {
+  const { runWorker } = await import("./sync-telphin.mjs");
+  await runWorker(process.argv.slice(2));
+  process.exit(0);
+}
+
 function findEnv(start) {
   let current = start;
   for (let step = 0; step < 12; step += 1) {
@@ -154,10 +160,6 @@ function writePrivate(file, value) {
   fs.writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
   fs.renameSync(tmp, file);
   fs.chmodSync(file, 0o600);
-}
-
-if (process.argv.includes("--calls-only")) {
-  throw new Error("Для звонков используется scripts/sync-telphin.mjs");
 }
 
 if (process.argv.includes("--touch-only")) {

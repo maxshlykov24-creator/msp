@@ -246,6 +246,8 @@ def run_period(db, records, crm, first, last, apply):
         if not native:
             missing[day].append({"call": call.id, "operator_result": row["result"], "crm_note": bool(matched[uuid])})
         if apply and call.status in {"cdr_review", "no_lead", "error"}:
+            # Session autoflush is disabled. Persist the newly frozen visit before refreshing.
+            db.flush()
             db.refresh(call, with_for_update=True)
             stage_link(call, lookup, matched[uuid])
             db.commit()

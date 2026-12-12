@@ -312,6 +312,7 @@ def summary_text(db: Session, now: Optional[dt.datetime] = None, *, previous_day
     elif exhausted:
         lines.append("Число визитов с резервом за этот день не записывалось.")
     lines.extend(["", f"Трафик: {len(visits)} визитов скрипта"])
+    sms_visits = sources.pop("sms_numb", 0)
     ranked = sorted(sources.items(), key=lambda item: (-item[1], item[0]))
     top = [f"{name}: {count}" for name, count in ranked[:3]]
     remaining = sum(count for _, count in ranked[3:])
@@ -319,6 +320,8 @@ def summary_text(db: Session, now: Optional[dt.datetime] = None, *, previous_day
         top.append(f"Остальные: {remaining}")
     for index in range(0, len(top), 2):
         lines.append(" · ".join(top[index:index + 2]))
+    if sms_visits:
+        lines.append(f"SMS Calltouch · визиты: {sms_visits}")
     if exhausted:
         lines.extend(["", "Резерв — общий номер: звонок проходит, точные метки могут отсутствовать."])
     journal = db.get(KvState, f"ct_cdr_day:{report_date}")

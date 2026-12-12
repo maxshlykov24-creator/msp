@@ -144,6 +144,8 @@ def ingest(db: Session, raw: Any, *, from_history: bool = False) -> Optional[Cal
         if existing is not None and fully:
             if not from_history and (existing.result or {}).get("from_history") and raw.get("EventType") == "dial-in":
                 existing.raw = raw
+                if existing.status == "cdr_review":
+                    existing.status = "new"
             if not existing.called and parsed.get("called"):
                 existing.called = parsed["called"]
             if not existing.caller and parsed.get("caller"):
@@ -161,26 +163,33 @@ def ingest(db: Session, raw: Any, *, from_history: bool = False) -> Optional[Cal
     )
     db.add(row)
     db.flush()
-    # Freeze attribution before acknowledging the event. Later reconciliation,
-    # long calls and number reuse must not change this source.
     if fully:
-        from app.calltrack.matching import attribute_call
-
-        attr = attribute_call(db, row)
-        row.visit_id = attr.visit.id if attr.visit else None
-        row.number_kind = attr.kind
-        row.result = {"attribution_snapshot": {
-            "version": 1, "captured_at": now.isoformat(),
-            "tracking": {k: str(v)[:2048 if k == "utm_referrer" else 255]
-                         for k, v in attr.tracking.items()},
-            "tech_source": attr.tech_source, "visit_id": row.visit_id,
-            "kind": attr.kind, "disputed": attr.disputed,
-            "landing_url": (attr.landing_url or "")[:4096],
-            "ym_uid": attr.visit.ym_uid if attr.visit else None,
-        }}
-        if from_history:
-            row.result = {**row.result, "from_history": True}
+        freeze_attribution(db, row, from_history=from_history)
         from app.calltrack.metrika import enqueue_call
 
         enqueue_call(db, row)
     return row
+
+
+def freeze_attribution(db: Session, row: CallEvent, *, from_history: bool) -> None:
+    """Keep the visit at call start through CRM retries and number reuse."""
+    from app.calltrack.matching import attribute_call
+
+    previous = row.result or {}
+    if previous.get("attribution_snapshot") is not None:
+        return
+    attr = attribute_call(db, row)
+    row.visit_id = attr.visit.id if attr.visit else None
+    row.number_kind = attr.kind
+    snapshot = {
+        "version": 1, "captured_at": dt.datetime.now(timezone.utc).isoformat(),
+        "tracking": {k: str(v)[:2048 if k == "utm_referrer" else 255]
+                     for k, v in attr.tracking.items()},
+        "tech_source": attr.tech_source, "visit_id": row.visit_id,
+        "kind": attr.kind, "disputed": attr.disputed,
+        "landing_url": (attr.landing_url or "")[:4096],
+        "ym_uid": attr.visit.ym_uid if attr.visit else None,
+    }
+    row.result = {**previous, "attribution_snapshot": snapshot}
+    if from_history:
+        row.result = {**row.result, "from_history": True}

@@ -1961,3 +1961,47 @@ assert.equal(anchor.href,'tel:+79310000101');
     subprocess.run(["node", "-e", script], check=True, timeout=12)
 
 
+
+
+def test_journal_keeps_snapshot_after_refresh_and_rerun(metrika_settings, monkeypatch):
+    import datetime as dt
+    import json
+    from types import SimpleNamespace
+    from app import amo_v4
+    from app.calltrack import cdr
+    from app.calltrack.matching import match_call_for_lead
+    from app.calltrack.models import Assignment, CallEvent, PoolNumber, Visit
+    from app.calltrack.reconcile import summary_text
+    from app.models import KvState
+
+    now = dt.datetime.now(cdr.MSK)
+    day = now.date()
+    uuid = "cd" * 16
+    crm = SimpleNamespace(headers={"Authorization": "Bearer test"})
+    monkeypatch.setattr(amo_v4, "select_field", lambda **kwargs: None)
+    monkeypatch.setattr(cdr, "native_notes", lambda *args: {})
+    monkeypatch.setattr(cdr, "goal_reports", lambda *args: {})
+    with _db() as db:
+        visit = Visit(utm_source="sms_numb", ym_uid="12345", landing_url="https://mansband.ru/",
+                      created_at=now, last_seen_at=now)
+        number = PoolNumber(kind="pool", number="9310000101")
+        db.add_all([visit, number])
+        db.flush()
+        db.add(Assignment(visit_id=visit.id, number_id=number.id,
+                          started_at=now-dt.timedelta(minutes=1), last_seen_at=now,
+                          expires_at=now+dt.timedelta(minutes=3)))
+        db.commit()
+        rows = {uuid: {"init_time_gmt": now.astimezone(dt.timezone.utc).replace(tzinfo=None).isoformat(),
+                       "result": "answered", "did_number": number.number, "from_username": "9310000202"}}
+        for _ in range(2):
+            cdr.run_period(db, rows, crm, day, day, True)
+            call = db.query(CallEvent).one()
+            assert call.visit_id == visit.id and call.result["from_history"]
+            assert call.result["attribution_snapshot"]["tracking"]["utm_source"] == "sms_numb"
+            assert call.status == "cdr_review"
+            assert match_call_for_lead(db, [call.caller], now) is None
+            report = json.loads(db.get(KvState, "ct_cdr_day:"+str(day)).value)
+            assert report["counts"]["with_visit"] == 1
+            assert report["call_sources"] == {"SMS Calltouch": 1}
+            assert db.query(KvState).filter(KvState.key.like("ct_metrika:%")).count() == 1
+        assert "SMS Calltouch · визиты: 1" in summary_text(db, now)

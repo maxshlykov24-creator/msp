@@ -174,16 +174,20 @@ def worksheet(s,month):
                                 incomplete=in_progress, disputes=reviewed,
                                 error=feed.get('error'),issues=issues,unidentified=snapshot.get('unidentified'),
                                 units=sum(r['quantity'] for r in lines) if snapshot else None))
+        sources[-1]['last_complete_at']=feed.get('last_complete_at') or (feed.get('verified_at') if 'snapshot' in feed and not snapshot.get('issues') else None)
         platform,scheme=channel.split('-')
         for line in lines:
-            key=hashlib.sha256(json.dumps([channel,line['reference'],line['item_id'],line['effective_date']]).encode()).hexdigest()
+            key=hashlib.sha256(json.dumps([account,channel,line.get('document_id') or line['reference'],line['item_id'],line['effective_date']]).encode()).hexdigest()
             auto.append({**line,'id':'accepted:'+key,'platform':platform,'scheme':scheme,'kind':'receipt','automatic':True})
     moscow=ZoneInfo('Europe/Moscow')
     for src in sources:
         if src['state']!='ready':problems.append(src['title']+' — '+(src.get('error') or 'не все приёмки подтверждены'))
         elif src['at'] and datetime.fromisoformat(src['at']).astimezone(moscow).date().isoformat()<=end<str(datetime.now(moscow).date()):
             problems.append('Обнови отгрузки после завершения месяца')
-    docs={(r['platform'],r['scheme'],reference_key(r['reference']),r['item_id']):r for r in auto}
+    docs={}
+    for r in auto:
+        key=(r['platform'],r['scheme'],reference_key(r['reference']),r['item_id'])
+        docs.setdefault(key,[]).append(r)
     extra=[]
     seen_manual=set()
     for r in current:
@@ -196,7 +200,10 @@ def worksheet(s,month):
                 continue
             seen_manual.add(row_key)
             schemes=[r['scheme']] if r.get('scheme') else ['fbs','fbo']
-            matches=[docs[k] for scheme in schemes if (k:=(r['platform'],scheme,reference_key(r['reference']),r['item_id'])) in docs]
+            matches=[line for scheme in schemes for line in docs.get((r['platform'],scheme,reference_key(r['reference']),r['item_id']),())]
+            if len(matches)>1:
+                problems.append('Номер относится к нескольким актам. Сверь первичный документ: '+r['reference'])
+                continue
             same=matches[0] if len(matches)==1 else None
             if same:
                 if Decimal(str(same['quantity']))!=Decimal(r['quantity']) or same['effective_date']!=r['effective_date']:
