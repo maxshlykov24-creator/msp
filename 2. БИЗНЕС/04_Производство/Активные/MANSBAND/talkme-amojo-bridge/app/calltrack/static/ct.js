@@ -36,6 +36,7 @@
   var current = null;
   var watching = false;
   var leaseUntil = 0;
+  var leaseTimer = null;
   var failures = 0;
   var retryTimer = null;
   var identityPending = false;
@@ -43,28 +44,37 @@
   var identitySent = {};
   var identityRetry = null;
   var identityAttempts = 0;
+  var identityTimeout = null;
+  var identityRequest = 0;
   function captureIdentity() {
     if (!IDENTITY || !visitId || identityPending || identityAttempts >= 4) return;
     var requestedVisit = visitId, generation = identityGeneration;
     identityAttempts++;
     function retry() {
-      if (identityRetry || identityAttempts >= 4) return;
+      if (generation !== identityGeneration || identityRetry || identityAttempts >= 4) return;
       identityRetry = setTimeout(function () { identityRetry = null; captureIdentity(); }, 3000);
     }
     if (typeof window.ym !== "function" || !COUNTER) { retry(); return; }
     identityPending = true;
-    // A blocked counter must not accumulate one queued callback per heartbeat.
+    var request = ++identityRequest;
+    function release() {
+      if (request !== identityRequest || generation !== identityGeneration) return false;
+      clearTimeout(identityTimeout);
+      identityRequest++;
+      identityPending = false;
+      return true;
+    }
+    identityTimeout = setTimeout(function () { if (release()) retry(); }, 4000);
     try {
       window.ym(COUNTER, "getClientID", function (uid) {
-        identityPending = false;
-        if (generation !== identityGeneration || requestedVisit !== visitId) return;
+        if (!release() || requestedVisit !== visitId) return;
         if (typeof uid !== "string" || !/^[0-9]{1,255}$/.test(uid) || /^0+$/.test(uid)) { retry(); return; }
         if (identitySent[requestedVisit] === uid) return;
         post("/ct/session", {visit_id: requestedVisit, identity_only: true, ym_uid: uid}).then(function () {
           identitySent[requestedVisit] = uid;
         }).catch(retry);
       });
-    } catch (e) { identityPending = false; retry(); }
+    } catch (e) { if (release()) retry(); }
   }
 
   function last10(value) {
@@ -82,6 +92,18 @@
     }
     return out;
   }
+
+  // Keep the landing through a fast internal navigation before the first session response.
+  var landingKey = "mansband_ct_landing";
+  var landing = {url: location.href, referrer: document.referrer || "", at: Date.now()};
+  try {
+    var stored = JSON.parse(window.sessionStorage.getItem(landingKey) || "null");
+    var internal = document.referrer && new URL(document.referrer).origin === location.origin;
+    if (internal && stored && Date.now() - stored.at < 1800000 && !Object.keys(pageUtm()).length) {
+      landing = stored;
+    }
+    window.sessionStorage.setItem(landingKey, JSON.stringify(landing));
+  } catch (e) {}
 
   function groupPattern(source) {
     var groups = [source.slice(0, 3), source.slice(3, 6), source.slice(6, 8), source.slice(8, 10)];
@@ -148,6 +170,13 @@
     shown = target;
   }
 
+  function restoreExpiredNumber() {
+    if (!current || current.mode !== "pool" || Date.now() < leaseUntil) return;
+    var label = "+7 " + ORIGINAL.slice(0, 3) + " " + ORIGINAL.slice(3, 6) + "-" + ORIGINAL.slice(6, 8) + "-" + ORIGINAL.slice(8);
+    current = {mode: "fallback", number: "+7" + ORIGINAL, display: label};
+    replacePhones(current.number, label);
+  }
+
   function watch() {
     if (watching || !document.body || !current) return;
     watching = true;
@@ -167,7 +196,10 @@
   function apply(data) {
     if (!data || data.mode === "off") return;
     if (data.visit_id) {
-      if (visitId !== data.visit_id) { identityGeneration++; identityAttempts = 0; }
+      if (visitId !== data.visit_id) {
+        identityGeneration++; identityAttempts = 0; identityPending = false;
+        clearTimeout(identityTimeout); clearTimeout(identityRetry); identityRetry = null;
+      }
       visitId = data.visit_id;
       setCookie("ct_visit", String(data.visit_id));
       setCookie("roistat_visit", String(data.visit_id));
@@ -177,6 +209,8 @@
       current = data;
       // Leave room for response transit and timer throttling in mobile browsers.
       leaseUntil = Date.now() + Math.max(0, (data.lease_seconds || 0) - 10) * 1000;
+      clearTimeout(leaseTimer);
+      if (data.mode === "pool") leaseTimer = setTimeout(restoreExpiredNumber, Math.max(0, leaseUntil - Date.now()));
       replacePhones(data.number, data.display);
       watch();
     }
@@ -217,8 +251,8 @@
     }
     var body = {
       visit_id: visitId,
-      url: location.href,
-      referrer: document.referrer || "",
+      url: landing.url,
+      referrer: landing.referrer,
       ym_uid: readCookie("_ym_uid") || null,
       test: !LIVE && test,
       call_intent: callIntent === true
@@ -228,6 +262,7 @@
       apply(data);
       return data;
     }).catch(function () {
+      restoreExpiredNumber();
       failures++;
       if (failures <= 3 && !retryTimer) {
         retryTimer = setTimeout(function () {
@@ -286,6 +321,9 @@
   }
 
   var events = ["scroll", "pointerdown", "touchstart", "keydown", "mousemove"];
+  function repairInitialLinks() { replaceHrefs(ORIGINAL, "+7" + ORIGINAL); }
+  if (document.body) repairInitialLinks();
+  else document.addEventListener("DOMContentLoaded", repairInitialLinks);
   function start() {
     events.forEach(function (ev) { window.removeEventListener(ev, start); });
     requestNumber();
@@ -299,6 +337,7 @@
   }
 
   document.addEventListener("visibilitychange", function () {
+    restoreExpiredNumber();
     if (activated && document.visibilityState === "visible") requestNumber();
   });
 

@@ -58,7 +58,8 @@ def enqueue_call(db, call, *, pilot=False):
     raw = call.raw or {}
     reason = None
     campaign = str(snap.get("tracking", {}).get("utm_campaign") or (visit.utm_campaign if visit else "") or "").lower()
-    if raw.get("EventType") != "dial-in" or raw.get("CallFlow") != "in":
+    if not ((call.result or {}).get("from_history") or
+            (raw.get("EventType") == "dial-in" and raw.get("CallFlow") == "in")):
         reason = "not_native_incoming"
     elif campaign.startswith(("ct_ops_check_", "chat_check_", "live_launch_20261021", "launch_check")):
         reason = "diagnostic_visit"
@@ -73,6 +74,19 @@ def enqueue_call(db, call, *, pilot=False):
     id_type, value = ("ClientId", uid) if uid.isascii() and uid.isdigit() and int(uid) > 0 else ("Yclid", yclid)
     if not value.isascii() or not value.isdigit() or int(value) <= 0:
         reason = reason or "missing_metrika_identifier"
+    if (call.result or {}).get("from_history") and not reason:
+        if _now() - call.started_at > dt.timedelta(days=20):
+            reason = "history_outside_delivery_window"
+        else:
+            nearby = db.scalar(text("""SELECT count(*) FROM kv_state WHERE key LIKE :prefix
+                AND value::jsonb->>'identifier' = :identifier
+                AND (value::jsonb->>'time')::bigint BETWEEN :start AND :end
+                AND value::jsonb->>'status' <> 'skipped'"""),
+                {"prefix": f"{PREFIX}{s.ct_metrika_counter_id}:{s.ct_metrika_goal}:%",
+                 "identifier": value, "start": int(call.started_at.timestamp()) - 120,
+                 "end": int(call.started_at.timestamp()) + 120})
+            if nearby:
+                reason = "review_nearby_conversion"
     state = {
         "status": ("waiting_identifier" if reason == "missing_metrika_identifier" and s.ct_metrika_wait_enabled else "skipped") if reason else "pending", "reason": reason,
         "version": 2, "wait_until": int(call.started_at.timestamp()) + 86400,
@@ -114,7 +128,8 @@ def _deliver(db, row, state, client, now):
         visit = db.get(Visit, snap.get("visit_id")) if snap.get("visit_id") else None
         campaign = str(snap.get("tracking", {}).get("utm_campaign") or "").lower()
         valid = bool(call and visit and snap.get("kind") == "pool" and
-                     call.raw.get("EventType") == "dial-in" and call.raw.get("CallFlow") == "in" and
+                     ((call.result or {}).get("from_history") or
+                      (call.raw.get("EventType") == "dial-in" and call.raw.get("CallFlow") == "in")) and
                      urlparse(snap.get("landing_url") or visit.landing_url or "").hostname in {"mansband.ru", "www.mansband.ru"} and
                      not campaign.startswith(("ct_ops_check_", "chat_check_", "live_launch_20261021", "launch_check")))
         if not valid or snap.get("disputed") or visit.disputed:
@@ -160,6 +175,8 @@ def _deliver(db, row, state, client, now):
         upload = response.json().get("uploading", {})
         state["remote_status"] = upload.get("status")
         if upload.get("status") == "PROCESSED":
+            state["linked_quantity"] = upload.get("linked_quantity")
+            state["line_quantity"] = upload.get("line_quantity")
             state.update(status="processed" if upload.get("line_quantity") == 1 else "failed",
                          error=None if upload.get("line_quantity") == 1 else "row_rejected")
         elif upload.get("status") == "LINKAGE_FAILURE":

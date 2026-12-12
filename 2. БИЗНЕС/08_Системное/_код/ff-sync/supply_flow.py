@@ -392,7 +392,8 @@ def ship_ozon(ship_ids, split=True):
         if not numbers:
             continue
         done += 1
-        replaced.setdefault(cab_id, {"client": row["client_id"], "new": [], "gone": []})
+        replaced.setdefault(cab_id, {"client": row["client_id"], "new": [], "gone": [], "parents": []})
+        replaced[cab_id]["parents"].append(row["ext_id"])
         replaced[cab_id]["new"].extend(numbers)
         if row["ext_id"] not in numbers:
             replaced[cab_id]["gone"].append(row["ext_id"])
@@ -408,10 +409,15 @@ def ship_ozon(ship_ids, split=True):
         if client and cab:
             pack.refresh_ozon(client, cab, bag["new"])
         refreshed = get_shipments_by_ext(cab_id, "fbs", bag["new"])
-        set_work_state([r["id"] for r in refreshed], "ready")
+        if {r["ext_id"] for r in refreshed} != set(bag["new"]):
+            notes.append("Ожидаем полного состава отправлений Ozon. Фоновая сверка продолжит проверку.")
+            continue
+        set_work_state([r["id"] for r in refreshed if r["status_group"] in ("new", "assembling", "ready")], "ready")
         if bag["gone"]:
             # номера, которых после дробления на площадке больше нет
             delete_shipments_by_ext(cab_id, "fbs", bag["gone"])
+        for posting in bag["parents"]:
+            pack.finish_local(cab, posting)
     if stay:
         set_work_state(stay, "ready")
     return {"shipped": done, "notes": notes}

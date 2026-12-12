@@ -4,6 +4,7 @@ import collections
 import contextlib
 import datetime as dt
 import fcntl
+import hashlib
 import hmac
 import json
 import os
@@ -331,7 +332,10 @@ def write_changes(api, lead, changes, won, notice=None):
         # PATCH response must never be interpreted as a confirmed automatic handover.
         key, payload = notice
         with database() as db:
-            db.execute('insert or ignore into kv values (?,?)', (key, json.dumps(payload)))
+            db.execute('begin immediate')
+            existing = db.execute("select k from kv where k like 'handover:%' and json_extract(v,'$.lead')=? and coalesce(json_extract(v,'$.pilot'),0)=0 limit 1", (lid,)).fetchone()
+            if existing is None:
+                db.execute('insert or ignore into kv values (?,?)', (key, json.dumps(payload)))
     # Reconcile a lost HTTP response before attempting another write.
     code, _ = api.req('PATCH', '/api/v4/leads/' + str(lid), body)
     after = fresh(api, lid)
@@ -357,98 +361,447 @@ def move_notice(key, lid, old, new, **details):
         return True
 
 
-def handover_contact(api, job):
-    lead = crm(api, 'GET', f"leads/{job['lead']}?with=contacts")
-    contacts = lead.get('_embedded', {}).get('contacts', [])
-    main = [c['id'] for c in contacts if c.get('is_main') or len(contacts) == 1]
-    if (lead.get('id') != job['lead'] or lead.get('pipeline_id') != SALES or lead.get('status_id') != WON
-            or lead.get('is_deleted') or source(lead) != job['number']):
-        return None, 'sale_changed'
-    if len(main) != 1:
-        return None, 'no_unique_contact'
-    # Without a previous conversation some connectors initiate a new one by phone.
-    for page in range(1, 1001):
-        q = urllib.parse.urlencode({'filter[contact_id]': main[0], 'limit': 100, 'page': page})
-        data = crm(api, 'GET', 'talks?' + q)
-        talks = data.get('_embedded', {}).get('talks', [])
-        if any(t.get('contact_id') != main[0] for t in talks):
-            raise SyncError('talk_filter_mismatch')
-        if any(t.get('chat_id') and t.get('source_id') in HANDOVER_CHANNELS
-               and HANDOVER_CHANNELS[t['source_id']] == t.get('origin') for t in talks):
-            return main[0], None
-        if not data.get('_links', {}).get('next') and len(talks) < 100:
-            return None, 'no_previous_chat'
-    raise SyncError('incomplete_talk_scan')
+IG, TG, WA = 23496967, 23495409, 23495411
+WZ_CHANNELS = {TG: 'f28e090c-eb8e-4c09-886c-a87e4a44dce9', WA: '22e0ad38-ae93-4c8f-b852-d35422976e05'}
+IG_REFUSAL = 'СДЭК 2MY · Instagram · отказ при отправке шаблона 15534'
+RECIPIENT_ERRORS = {'BAD_CONTACT', 'CONTACT_CAN_NOT_CREATE', 'MESSAGES_NOT_TEXT_FIRST_FROM_TELEGRAM_BOT',
+                    'PHONE_NOT_OCCUPIED', 'USER_PRIVACY_RESTRICTED'}
+NOTICE_AGE = 86400
 
 
-def dispatch_handovers(api):
-    with database() as db:
-        rows = db.execute("select k,v from kv where k like 'handover:%' and json_extract(v,'$.state')='ready' "
-                          "and coalesce(json_extract(v,'$.retry_at'),0)<=? order by rowid limit 25",
-                          (time.time(),)).fetchall()
-    for key, value in rows:
-        job = json.loads(value)
-        lid = job['lead']
-        try:
-            contact, reason = handover_contact(api, job)
-        except (SyncError, OSError, ValueError) as exc:
-            reason = exc.code if isinstance(exc, SyncError) else 'contact_read_failed'
-            move_notice(key, lid, 'ready', 'ready', reason=reason, retry_at=time.time()+300)
-            continue
-        if not contact:
-            move_notice(key, lid, 'ready', 'skipped', reason=reason)
-            continue
-        if not move_notice(key, lid, 'ready', 'requesting', contact=contact):
-            continue
-        try:
-            # Pin the recipient to the verified contact; the bot selects its last active
-            # conversation among the three configured sources.
-            code, _ = api.req('POST', f"/api/v4/bots/{job['bot']}/run",
-                              {'entity_id': contact, 'entity_type': 'contacts'})
-        except (SyncError, OSError, ValueError) as exc:
-            if isinstance(exc, SyncError) and exc.code == 'amo_http_429':
-                move_notice(key, lid, 'requesting', 'ready', reason=exc.code, retry_at=time.time()+60)
-            else:
-                move_notice(key, lid, 'requesting', 'needs_review', reason='bot_response_unknown')
-            continue
-        if code == 429:
-            move_notice(key, lid, 'requesting', 'ready', reason='amo_http_429', retry_at=time.time()+60)
-        else:
-            move_notice(key, lid, 'requesting', 'accepted' if code == 202 else 'needs_review', http=code)
-
-
-def handover_script(api):
+def message_text(api, name=''):
     template = crm(api, 'GET', f'chats/templates/{HANDOVER_TEMPLATE}')
     greeting = 'Здравствуйте, {{contact.first_name}}!'
     body = template.get('content', '')
     if (template.get('account_id') != ACCOUNT or template.get('name') != HANDOVER_NAME
             or not body.startswith(greeting + '\n\n')):
         raise SyncError('unexpected_handover_template')
+    name = ' '.join(str(name or '').split())
+    return (f'Здравствуйте, {name}!' if name else 'Здравствуйте!') + body[len(greeting):]
 
+
+def workspace_env():
+    import importlib.util
+    path = Path(__file__).with_name('lib.py')
+    if not path.is_file():
+        path = Path('/opt/2my/_код/lib.py')
+    spec = importlib.util.spec_from_file_location('two_my_messaging_config', path)
+    lib = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lib)
+    return lib.load_env()
+
+
+def wz_request(method, path, body=None):
+    key = workspace_env().get('WAZZUP_API_KEY')
+    if not key:
+        raise SyncError('wazzup_key_missing')
+    req = urllib.request.Request('https://api.wazzup24.com/v3/' + path,
+              data=json.dumps(body, ensure_ascii=False).encode() if body is not None else None,
+              method=method, headers={'Authorization': 'Bearer ' + key, 'Content-Type': 'application/json'})
+    try:
+        with urllib.request.build_opener(NoRedirect()).open(req, timeout=15) as res:
+            return res.status, json.load(res)
+    except urllib.error.HTTPError as exc:
+        try:
+            return exc.code, json.loads(exc.read(65536))
+        except (ValueError, OSError):
+            return exc.code, {}
+
+
+def has_handover_text(text):
+    return (isinstance(text, str) and text.startswith('Здравствуйте')
+            and 'Надеемся, ваше новое изделие 2MY' in text and 'ценн' in text
+            and text.rstrip().endswith('команда 2MY'))
+
+
+def echo_key(kind, identity):
+    return 'template-echo:'+hashlib.sha256((kind+':'+str(identity)).encode()).hexdigest()
+
+
+def capture_template_echo(kind, ids, text):
+    if not has_handover_text(text):
+        return False
+    for identity in set(str(i) for i in ids if i):
+        put(echo_key(kind,identity),int(time.time()))
+    return True
+
+
+def handover_echo(msg):
+    if has_handover_text(msg.get('text')):
+        return True
+    mid=msg.get('messageId') or msg.get('id')
+    if not mid or not re.fullmatch(UID,str(mid)):
+        return False
+    with database() as db:
+        return bool(db.execute("select 1 from kv where k like 'handover:%' and "
+                               "json_extract(v,'$.message_id')=? limit 1",(mid,)).fetchone())
+
+
+def record_receipts(body):
+    # Called synchronously before HTTP acknowledgement, including when the send
+    # response has not arrived yet. Store only transport IDs, not chat content.
+    for msg in body.get('messages') or []:
+        if isinstance(msg,dict) and msg.get('channelId') in WZ_CHANNELS.values() and (
+                msg.get('isEcho') is True or msg.get('status') in ('sent','delivered','read','outbound')):
+            capture_template_echo('wz',[msg.get('chatId'),(msg.get('contact') or {}).get('phone')],msg.get('text'))
+    statuses = list(body.get('statuses') or [])
+    statuses.extend(m for m in body.get('messages') or [] if isinstance(m, dict)
+                    and m.get('status') in ('sent','delivered','read','error'))
+    if not statuses:
+        return
+    with database() as db:
+        db.execute('begin immediate')
+        if not db.execute("select 1 from kv where k like 'handover:%' and "
+                          "json_extract(v,'$.state') in ('requesting','waiting','sent','needs_review') limit 1").fetchone():
+            return
+        now = time.time()
+        db.execute("delete from kv where k like 'receipt:%' and json_extract(v,'$.at')<?", (now-7*86400,))
+        for s in statuses:
+            if not isinstance(s, dict):
+                continue
+            mid, status = s.get('messageId'), s.get('status')
+            if not re.fullmatch(UID, str(mid or '')) or status not in ('sent','delivered','read','error'):
+                continue
+            key = 'receipt:' + mid
+            old = db.execute('select v from kv where k=?', (key,)).fetchone()
+            facts = json.loads(old[0]) if old else {}
+            facts.update(at=now)
+            facts[status] = True
+            if status == 'error':
+                err = s.get('error') or {}
+                facts['code'] = str(err.get('error','') if isinstance(err,dict) else '')[:100].upper()
+            db.execute('insert or replace into kv values (?,?)', (key, json.dumps(facts)))
+
+
+def one_phone(contact):
+    numbers = set()
+    for field in contact.get('custom_fields_values') or []:
+        if field.get('field_code') != 'PHONE' and field.get('field_id') != 928609:
+            continue
+        for row in field.get('values') or []:
+            val = str(row.get('value') or '').strip()
+            if not re.fullmatch(r'[+()\d\s.-]+', val):
+                return None
+            digits = re.sub(r'\D', '', val)
+            if len(digits) == 11 and digits.startswith('8'):
+                digits = '7' + digits[1:]
+            if not re.fullmatch(r'[1-9]\d{7,14}', digits):
+                return None
+            numbers.add(digits)
+    return next(iter(numbers)) if len(numbers) == 1 else None
+
+
+def deal_contact(api, job):
+    lead = crm(api,'GET',f"leads/{job['lead']}?with=contacts")
+    if (lead.get('id') != job['lead'] or lead.get('pipeline_id') != SALES or lead.get('is_deleted')
+            or (not job.get('pilot') and (lead.get('status_id') != WON or source(lead) != job['number']))):
+        raise SyncError('sale_changed')
+    contacts = lead.get('_embedded',{}).get('contacts',[])
+    main = [c['id'] for c in contacts if c.get('is_main') or len(contacts)==1]
+    if len(main)!=1:
+        raise SyncError('no_unique_contact')
+    person = crm(api,'GET',f'contacts/{main[0]}?with=leads')
+    if person.get('id') != main[0] or (job.get('contact') and person['id'] != job['contact']):
+        raise SyncError('contact_changed')
+    return lead,person
+
+
+def talk_history(api, lid, cid):
+    talks = {}
+    for page in range(1, 101):
+        data=crm(api,'GET',f'talks?filter[contact_id]={cid}&limit=100&page={page}')
+        rows=data.get('_embedded',{}).get('talks',[])
+        for t in rows:
+            if t.get('contact_id')!=cid:
+                raise SyncError('talk_filter_mismatch')
+            if (t.get('entity_id')==lid and t.get('entity_type') in ('lead','leads') and t.get('chat_id')
+                    and t.get('source_id') in HANDOVER_CHANNELS and t.get('origin')==HANDOVER_CHANNELS[t['source_id']]):
+                talks[t['talk_id']]=t
+        if not data.get('_links',{}).get('next') and len(rows)<100:
+            break
+    else:
+        raise SyncError('incomplete_talk_scan')
+    if not talks:
+        raise SyncError('no_previous_chat')
+    # amo's combined entity and chat-event filters omit actual messages in this
+    # tenant. Scan the time-ordered chat events and verify both deal and talk.
+    lower=min(int(t['created_at']) for t in talks.values())
+    latest = {}
+    inbound_ig = {}
+    for typ in ('incoming_chat_message','outgoing_chat_message'):
+        last_stamp=None
+        for page in range(1, 101):
+            data=crm(api,'GET',f'events?filter[type]={typ}&filter[created_at][from]={lower}&limit=100&page={page}')
+            rows=data.get('_embedded',{}).get('events',[])
+            for e in rows:
+                stamp=e['created_at']
+                if e.get('type')!=typ or (last_stamp is not None and stamp>last_stamp):
+                    raise SyncError('message_history_order_unknown')
+                last_stamp=stamp
+                if e.get('entity_type')!='lead' or e.get('entity_id')!=lid:
+                    continue
+                for val in e.get('value_after') or []:
+                    msg=val.get('message',{}); t=talks.get(msg.get('talk_id'))
+                    if not t or msg.get('origin')!=t['origin']:
+                        continue
+                    marker=(stamp,t['talk_id'],str(msg.get('id') or ''))
+                    if not marker[2]:
+                        raise SyncError('message_identity_unknown')
+                    old=latest.get(t['talk_id'])
+                    if old is None or stamp>old[0]:
+                        latest[t['talk_id']]=marker
+                    if typ=='incoming_chat_message' and t['source_id']==IG:
+                        inbound_ig[t['talk_id']]=max(stamp,inbound_ig.get(t['talk_id'],0))
+            if not data.get('_links',{}).get('next') and len(rows)<100:
+                break
+            # Once the newest matching event and its timestamp ties are behind
+            # us, older rows of this stream cannot change the chosen channel.
+            if latest and last_stamp < max(v[0] for v in latest.values()) and (
+                    typ=='outgoing_chat_message' or not any(t['source_id']==IG for t in talks.values())
+                    or all(tid in inbound_ig for tid,t in talks.items() if t['source_id']==IG)):
+                break
+        else:
+            raise SyncError('incomplete_message_history')
+    if not latest:
+        raise SyncError('no_verified_messages')
+    newest=max(v[0] for v in latest.values())
+    last=[v for v in latest.values() if v[0]==newest]
+    if len(last)!=1:
+        raise SyncError('ambiguous_last_chat')
+    stamp,tid,mid=last[0]
+    return {'source':talks[tid]['source_id'],'talk':tid,'message':mid,
+            'at':stamp,'ig_in':inbound_ig.get(tid,0)}
+
+
+def notes_for(api,lid):
+    rows=[]
+    for page in range(1,101):
+        data=crm(api,'GET',f'leads/{lid}/notes?filter[note_type]=common&limit=250&page={page}')
+        part=data.get('_embedded',{}).get('notes',[]); rows.extend(part)
+        if not data.get('_links',{}).get('next') and len(part)<250:
+            return rows
+    raise SyncError('incomplete_notes')
+
+
+def handover_script(api):
+    body=message_text(api,'{{contact.first_name}}')
     def send(text):
-        return {'handler': 'send_external_message', 'params': {
-            'message': {'type': 'external', 'text': text},
-            'recipient': {'type': 'main_contact', 'way_of_communication': 'last_active'},
-            'channels': [{'id': source_id} for source_id in HANDOVER_CHANNELS]}}
+        return {'handler':'send_external_message','params':{
+            'message':{'type':'external','text':text},
+            'recipient':{'type':'main_contact','way_of_communication':'last_active'},
+            'channels':[{'id':IG}], 'on_error':{'handler':'goto','params':{'step':2,'type':'question'}}}}
+    stop={'handler':'finish','params':{}}
+    note={'handler':'action','params':{'name':'add_note','params':{
+        'element_type':2,'note_type':4,'text':IG_REFUSAL}}}
+    branches=[{'handler':'condition','params':{'term1':'{{contact.first_name}}','term2':'',
+              'operation':op,'result':[send(text)]}} for op,text in
+              [('!=',body),('=',message_text(api))]]
+    return [{'question':branches+[{'handler':'goto','params':{'step':1,'type':'question'}}]},
+            {'question':[stop]},{'question':[note,stop]}]
 
-    # Each branch runs exactly one send. A contact without a first name gets a plain greeting.
-    marker = '{{contact.first_name}}'
-    return [{'question': [
-        {'handler': 'condition', 'params': {'term1': marker, 'term2': '', 'operation': op,
-                                            'result': [send(text)]}}
-        for op, text in [('!=', body), ('=', 'Здравствуйте!' + body[len(greeting):])]]}]
+
+def handover_pilot(api, lid, cid, channel, pilot_id):
+    # Only an explicitly requested CLI action may create a pilot; it never changes the deal stage.
+    if channel not in HANDOVER_CHANNELS or not re.fullmatch(r'[A-Za-z0-9_-]{1,40}',pilot_id or ''):
+        raise SyncError('invalid_pilot')
+    key='handover:pilot-'+pilot_id
+    existing=get(key)
+    if existing:
+        if (existing['lead'],existing['contact'],existing['history']['source'])!=(lid,cid,channel):
+            raise SyncError('pilot_identity_changed')
+        return key
+    stamp=int(time.time())
+    job={'state':'ready','lead':lid,'contact':cid,'pilot':True,'number':'','created_at':stamp,
+         'handed_at':stamp,'bot':(get('handover_bot') or {}).get('id'),
+         'history':{'source':channel,'ig_in':0,'message':'pilot','at':stamp,'talk':0}}
+    _,contact=deal_contact(api,job)
+    if channel==IG:
+        hist=talk_history(api,lid,cid)
+        if hist['source']!=IG:
+            raise SyncError('no_exact_instagram_conversation')
+        job['history']=hist
+    with database() as db:
+        db.execute('insert or ignore into kv values (?,?)',(key,json.dumps(job)))
+    return key
+
+
+def crm_ticket(api,key,job):
+    state=job['state']
+    labels={'delivered':'доставлено','needs_review':'нужна проверка','skipped':'пропуск',
+            'sent':'отправлено','waiting':'принято сервисом'}
+    if state not in labels or job.get('noted_state')==state:
+        return
+    channel={IG:'Instagram',TG:'Telegram',WA:'WhatsApp'}.get(job.get('channel'),'канал не выбран')
+    text=f"СДЭК 2MY · {channel} · {labels[state]}."
+    if job.get('reason'):
+        text+=' '+str(job['reason'])
+    text+=' ['+key+':'+state+']'
+    notes=notes_for(api,job['lead'])
+    if not any(n.get('params',{}).get('text')==text for n in notes):
+        # A lost response can be reconciled by the exact marker on a later read.
+        if job.get('note_attempt_state')==state:
+            return
+        if not move_notice(key,job['lead'],state,state,note_attempt_state=state):
+            return
+        crm(api,'POST',f"leads/{job['lead']}/notes",[{'note_type':'common','params':{'text':text}}])
+    move_notice(key,job['lead'],state,state,noted_state=state)
+
+
+def publish_handover_states(api):
+    with database() as db:
+        rows=db.execute("select k,v from kv where k like 'handover:%' and "
+            "json_extract(v,'$.state') in ('delivered','needs_review','skipped','sent','waiting') "
+            "and coalesce(json_extract(v,'$.noted_state'),'')!=json_extract(v,'$.state') "
+            "and coalesce(json_extract(v,'$.note_retry_at'),0)<=? limit 10",(time.time(),)).fetchall()
+    for key,val in rows:
+        job=json.loads(val)
+        try:
+            crm_ticket(api,key,job)
+        except (OSError,ValueError,SyncError):
+            pass
+        move_notice(key,job['lead'],job['state'],job['state'],note_retry_at=time.time()+300)
 
 
 def bind_handover(api, bot_id):
-    bot = crm(api, 'GET', f'bots/{bot_id}')
-    if (not bot_id or bot.get('id') != bot_id or bot.get('name') != HANDOVER_NAME
-            or bot.get('settings', {}).get('active') is not True):
+    bot=crm(api,'GET',f'bots/{bot_id}')
+    if not bot_id or bot.get('id')!=bot_id or bot.get('name')!=HANDOVER_NAME or bot.get('settings',{}).get('active') is not True:
         raise SyncError('unexpected_handover_bot')
-    config = get('handover_bot')
-    if config and config['id'] != bot_id:
+    old=get('handover_bot',{})
+    if old.get('id') not in (None,bot_id):
         raise SyncError('different_handover_bot_already_bound')
-    if not config:
-        put('handover_bot', {'id': bot_id, 'since': time.time()})
+    if not old:
+        put('handover_bot',{'id':bot_id,'since':time.time(),'mode':'pilot'})
+
+
+def next_attempt(api,key,job):
+    lid, state=job['lead'],job['state']
+    def move(new,**kw):
+        return move_notice(key,lid,state,new,**kw)
+    if state in ('requesting','stage_pending'):
+        if time.time()-job.get('started_at',job['created_at'])>=180:
+            move('needs_review',reason='unknown_after_interruption')
+        return
+    channel=job.get('channel')
+    if state in ('waiting','sent'):
+        if channel==IG:
+            notes=notes_for(api,lid)
+            matches=[n for n in notes if n.get('entity_id')==lid and n.get('id',0)>job['note_floor']
+                     and n.get('created_at',0)>=job['started_at']-2
+                     and n.get('params',{}).get('text')==IG_REFUSAL and n.get('created_by')==0]
+            if len(matches)==1 and job['history'].get('ig_in') and job['started_at']-job['history']['ig_in']>86400:
+                move('reserve_tg',reason='instagram_send_refused',refusal_note=matches[0]['id'])
+            elif matches:
+                move('needs_review',reason='instagram_failure_outside_reserve_rule')
+            elif time.time()-job['started_at']>1800:
+                move('needs_review',reason='instagram_receipt_unconfirmed')
+            return
+        receipt=get('receipt:'+job['message_id'],{})
+        if receipt.get('delivered') or receipt.get('read'):
+            move('delivered',reason='provider_receipt')
+        elif receipt.get('error'):
+            next_state=('reserve_wa' if channel==TG and job.get('reserve') and not receipt.get('sent')
+                        and receipt.get('code') in RECIPIENT_ERRORS else 'needs_review')
+            move(next_state,reason=receipt.get('code') or 'provider_error')
+        elif receipt.get('sent') and state=='waiting':
+            move('sent',reason='provider_sent')
+        elif time.time()-job['started_at']>NOTICE_AGE:
+            move('needs_review',reason='delivery_unconfirmed')
+        return
+    if time.time()-job['handed_at']>NOTICE_AGE:
+        move('needs_review',reason='late_handover')
+        return
+    lead,person=deal_contact(api,job)
+    if job.get('pilot'):
+        # A specifically authorized internal recipient and route; never chosen by live customers.
+        hist=job['history']
+    else:
+        hist=talk_history(api,lid,person['id'])
+    reserve=state in ('reserve_tg','reserve_wa')
+    phone=one_phone(person)
+    if reserve and (hist!=job['history'] or phone!=job.get('phone')):
+        move('needs_review',reason='dialog_or_phone_changed')
+        return
+    if reserve and not phone:
+        move('skipped',reason='no_verified_phone')
+        return
+    channel={ 'reserve_tg':TG,'reserve_wa':WA}.get(state,hist['source'])
+    if not job.get('pilot'):
+        if any(get(echo_key(kind,ident),0)>=job['handed_at'] for kind,ident in
+               [('wz',phone),('amo',lid),('amo-contact',person['id'])] if ident):
+            move('needs_review',reason='handover_text_already_seen')
+            return
+        for link in person.get('_embedded',{}).get('leads',[]):
+            if link['id']==lid:
+                continue
+            other=fresh(api,link['id'])
+            if other.get('status_id') in (88727570,80719358):
+                move('needs_review',reason='other_fresh_deal_may_be_promoted')
+                return
+    text=message_text(api,person.get('first_name'))
+    args={'channel':channel,'contact':person['id'],'history':hist,'phone':phone,'reserve':reserve,
+          'started_at':int(time.time()),'reason':None}
+    if channel==IG:
+        args['note_floor']=max((n['id'] for n in notes_for(api,lid)),default=0)
+        if not job.get('bot'):
+            move('needs_review',reason='instagram_bot_missing')
+            return
+    else:
+        data={'channelId':WZ_CHANNELS[channel], 'chatType':'telegram' if channel==TG else 'whatsapp',
+              'text':text,'clearUnanswered':False,'crmMessageId':'2my:'+key+':'+str(channel)}
+        if channel==TG and not reserve:
+            ids={str(v['value']) for f in person.get('custom_fields_values') or []
+                 if f.get('field_id')==936125 for v in f.get('values') or []}
+            if len(ids)!=1 or not re.fullmatch(r'[1-9]\d{3,19}',next(iter(ids),'')):
+                move('needs_review',reason='no_verified_telegram_chat')
+                return
+            data['chatId']=ids.pop()
+        elif phone:
+            if channel==WA and reserve and not (job.get('pilot') or get('wa-consent:'+str(person['id']))==phone):
+                move('needs_review',reason='whatsapp_first_contact_consent_unconfirmed')
+                return
+            data['phone' if channel==TG else 'chatId']=phone
+        else:
+            move('skipped',reason='no_verified_phone')
+            return
+    if not move('requesting',**args):
+        return
+    try:
+        if channel==IG:
+            code,response=api.req('POST',f"/api/v4/bots/{job['bot']}/run",{'entity_id':lid,'entity_type':'leads'})
+            if code==202:
+                move_notice(key,lid,'requesting','waiting',reason='instagram_bot_accepted')
+                return
+        else:
+            code,response=wz_request('POST','message',data)
+            if code in (200,201) and re.fullmatch(UID,str(response.get('messageId') or '')):
+                move_notice(key,lid,'requesting','waiting',message_id=response['messageId'])
+                return
+        err=str(response.get('error') or '') if isinstance(response,dict) else ''
+        new='reserve_wa' if reserve and channel==TG and code in (400,404,422) and err.upper() in RECIPIENT_ERRORS else 'needs_review'
+        move_notice(key,lid,'requesting',new,http=code,reason=err[:100] or 'provider_refused_or_unknown')
+    except (OSError,ValueError,SyncError):
+        move_notice(key,lid,'requesting','needs_review',reason='provider_result_unknown')
+
+
+def dispatch_handovers(api):
+    config=get('handover_bot') or {}
+    with database() as db:
+        rows=db.execute("select k,v from kv where k like 'handover:%' and json_extract(v,'$.state') in "
+             "('stage_pending','ready','requesting','waiting','sent','reserve_tg','reserve_wa') "
+             "and coalesce(json_extract(v,'$.retry_at'),0)<=? order by coalesce(json_extract(v,'$.retry_at'),0),rowid limit 25",
+             (time.time(),)).fetchall()
+    for key,value in rows:
+        job=json.loads(value); state=job['state']
+        if state in ('ready','reserve_tg','reserve_wa') and not job.get('pilot') and config.get('mode')!='live':
+            continue
+        if state not in ('ready','reserve_tg','reserve_wa'):
+            move_notice(key,job['lead'],state,state,retry_at=time.time()+60)
+        try:
+            next_attempt(api,key,job)
+        except (SyncError,OSError,ValueError,KeyError) as exc:
+            reason=exc.code if isinstance(exc,SyncError) else 'source_read_failed'
+            transient=reason in ('amo_unavailable','source_read_failed','amo_http_429') or reason.startswith('amo_http_5')
+            move_notice(key,job['lead'],state,state if transient else 'needs_review',reason=reason,retry_at=time.time()+120)
 
 
 def managed_values(saved):
@@ -508,7 +861,7 @@ def sync_one(api, carrier, lead, duplicates, apply):
         put(lid, state)
         notice = None
         config = get('handover_bot') if won else None
-        if config and handed_at >= config['since']:
+        if config and config.get('mode') == 'live' and handed_at >= config['since']:
             notice = ('handover:' + uid, {'state': 'stage_pending', 'lead': lid, 'number': number,
                       'bot': config['id'], 'handed_at': handed_at, 'created_at': int(time.time())})
         write_changes(api, lead, changes, won, notice)
@@ -807,9 +1160,12 @@ def subscribe(api):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('command', choices=['preview', 'baseline', 'worker', 'subscribe', 'init', 'hold', 'release',
-                                            'handover-script', 'bind-handover', 'handover-status', 'poll-status'])
+                                            'handover-script', 'bind-handover', 'handover-status', 'poll-status','handover-pilot','pause-handover','enable-handover','handover-preview'])
     parser.add_argument('--lead', type=int)
     parser.add_argument('--bot-id', type=int)
+    parser.add_argument('--contact', type=int)
+    parser.add_argument('--channel', choices=['instagram','telegram','whatsapp'])
+    parser.add_argument('--pilot-id')
     args = parser.parse_args()
     os.umask(0o077)
     ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -834,7 +1190,27 @@ def main():
                       for j in [json.loads(raw)]]
         print(json.dumps({'bot': get('handover_bot'), 'counts': counts, 'issues': issues}))
         return
+    if args.command == 'pause-handover':
+        config=get('handover_bot') or {}
+        if config:
+            put('handover_bot',dict(config,mode='paused'))
+        return
     api, carrier = amo_client(), Carrier()
+    if args.command in ('enable-handover','handover-pilot','handover-preview'):
+        if crm(api,'GET','account').get('id')!=ACCOUNT:
+            raise SyncError('unexpected_account')
+        if args.command=='enable-handover':
+            cfg=get('handover_bot') or {}
+            if not cfg.get('id'):
+                raise SyncError('bot_missing')
+            put('handover_bot',dict(cfg,mode='live',since=time.time()))
+        elif args.command=='handover-preview':
+            lead,contact=deal_contact(api,{'lead':args.lead,'pilot':True})
+            print(json.dumps(talk_history(api,lead['id'],contact['id'])))
+        else:
+            key=handover_pilot(api,args.lead,args.contact,{'instagram':IG,'telegram':TG,'whatsapp':WA}.get(args.channel),args.pilot_id)
+            print(key)
+        return
     if args.command in ('handover-script', 'bind-handover'):
         if crm(api, 'GET', 'account').get('id') != ACCOUNT:
             raise SyncError('unexpected_account')
@@ -882,6 +1258,16 @@ def main():
         raise SyncError('initial_handover_not_checked')
     with (ROOT / 'worker.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        def messaging_worker():
+            client=amo_client()
+            while True:
+                try:
+                    dispatch_handovers(client)
+                    publish_handover_states(client)
+                except Exception as exc:
+                    print('Messaging retry:',type(exc).__name__,flush=True)
+                time.sleep(5)
+        threading.Thread(target=messaging_worker,daemon=True).start()
         while True:
             slot = int(time.time() // POLL_SECONDS)
             full = get('completed_poll') != slot
@@ -891,7 +1277,6 @@ def main():
                 result = batch(api, carrier, stages, full, True)
                 if full:
                     record_poll(slot, result)
-                dispatch_handovers(api)
                 if result:
                     put('worker', {'at': int(time.time()), 'ok': True})
                     print(json.dumps(result, ensure_ascii=False), flush=True)

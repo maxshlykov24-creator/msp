@@ -107,6 +107,10 @@ def already_ok(cabinet_id, ext_id):
     return bool(row and row["result"] == "ok" and row["ms_order_id"])
 
 
+class OrderConflict(RuntimeError):
+    """Требует разбора одного документа, остальные заказы продолжаем."""
+
+
 def find_ms_order(ext_code):
     r = req(
         "GET",
@@ -119,7 +123,9 @@ def find_ms_order(ext_code):
     data = r.json()
     rows = data.get("rows")
     size = (data.get("meta") or {}).get("size")
-    if not isinstance(rows, list) or type(size) is not int or size != len(rows) or size > 1:
+    if isinstance(rows, list) and type(size) is int and size > 1:
+        raise OrderConflict("МойСклад: несколько заказов с одним внешним номером")
+    if not isinstance(rows, list) or type(size) is not int or size != len(rows):
         raise RuntimeError("МойСклад: неоднозначный или неполный ответ по внешнему номеру")
     if rows and (rows[0].get("externalCode") != ext_code or not rows[0].get("id")):
         raise RuntimeError("МойСклад вернул другой заказ")
@@ -136,7 +142,7 @@ def verify_ms_order(order_id, payload):
         raise RuntimeError("МойСклад: идентификаторы заказа расходятся")
     for name in ("organization", "agent", "store", "project"):
         if name in payload and ((doc.get(name) or {}).get("meta") or {}).get("href") != payload[name]["meta"]["href"]:
-            raise RuntimeError("МойСклад: в заказе расходится " + name)
+            raise OrderConflict("МойСклад: в заказе расходится " + name)
     expected = Counter()
     for pos in payload["positions"]:
         expected[pos["assortment"]["meta"]["href"]] += pos["quantity"]
@@ -162,7 +168,7 @@ def verify_ms_order(order_id, payload):
         if not rows or len(seen) > total:
             raise RuntimeError("МойСклад: позиции заказа изменились во время сверки")
     if expected != observed:
-        raise RuntimeError("МойСклад: состав или количество не совпали с заказом площадки")
+        raise OrderConflict("МойСклад: состав или количество не совпали с заказом площадки")
 
 
 def create_order(client, cab, kind, ext_id, positions, posting, ship_date, status, moment):
@@ -206,6 +212,8 @@ def create_order(client, cab, kind, ext_id, positions, posting, ship_date, statu
             verify_ms_order(oid, payload)
         except Exception as exc:
             upsert_order_log(cab["id"], ext_id, None, "требует сверки", str(exc)[:220], now_iso())
+            if isinstance(exc, OrderConflict):
+                return None, str(exc)
             raise
         upsert_order_log(cab["id"], ext_id, oid, "ok", "", now_iso())
         return oid, "уже есть" if existing else "создан"

@@ -959,3 +959,25 @@ def test_max_budget_uses_eligible_route_and_preserves_attempted_snapshot(db,max_
     db.commit()
     m.refresh_history_day(db)
     assert j.snapshot['enriched'] and j.snapshot['routes'][0]['transport']=='telegram'
+
+
+def test_delivered_filter_requires_both_receipts_on_one_route(db,max_window,monkeypatch):
+    from contextlib import nullcontext
+    n,_=max_window
+    j=n.j
+    j.test=False
+    j.state='complete'
+    j.sent_at=m.now()
+    db.add_all([m.Part(recipient_id=j.id,position=1,kind=k,crm_id=k,state='sent',message_id=k) for k in ('text','photo')])
+    db.add(ReminderEvent(key='text-read',message_id='text',status='read'))
+    db.commit()
+    monkeypatch.setattr(m,'get_session_factory',lambda:lambda:nullcontext(db))
+    assert m.queue_status(state='delivered')['total']==0
+    db.add(ReminderEvent(key='photo-delivered',message_id='photo',status='delivered'));db.commit()
+    result=m.queue_status(state='delivered')
+    assert result['total']==1 and result['items'][0]['outcome']=='bundle_delivered'
+    photo=db.scalar(select(m.Part).where(m.Part.kind=='photo'))
+    photo.position=0
+    db.commit()
+    assert m.queue_status(state='delivered')['total']==0
+    assert m.detailed_report(db)['outcomes']=={'partial_bundle':1}

@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import sys
+from pathlib import Path
 import re
 import threading
 import time
@@ -12,6 +14,10 @@ import traceback
 from urllib.parse import quote
 
 import lib
+# The CRM hook and dashboard have separate installation directories on 2MY.
+if not Path(__file__).with_name('cdek_amo.py').is_file():
+    sys.path.append('/opt/2my-dashboard')
+import cdek_amo
 
 PHRASES = (
     "менеджер блогера",
@@ -238,6 +244,8 @@ def _lead_from_contact(amo: lib.Amo, contact_id: str) -> int | None:
 
 def reply_from_amo(row: dict) -> None:
     """Исходящее из amo, сразу. Текст в лог не пишем."""
+    if cdek_amo.handover_echo(row):
+        return
     amo = lib.Amo()
     lead_id = None
     element_type = str(row.get("element_type") or "")
@@ -379,6 +387,8 @@ def handle_body(body: dict) -> None:
         if not isinstance(msg, dict):
             continue
         if _echo(msg):
+            if cdek_amo.handover_echo(msg):
+                continue
             try:
                 _reply_wazzup(msg)
             except Exception:

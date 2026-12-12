@@ -799,6 +799,12 @@ def _run(days, client_id=None, fbs_only=False, status_cache=None):
                     rows = ozon_list(url, headers, window, strict=True)
                     n = handle_ozon(client, cab, kind, rows, headers, status_cache=cached) if cached is not None else handle_ozon(client, cab, kind, rows, headers)
                 created += n
+                if cab["marketplace"] == "ozon" and kind == "fbs":
+                    from pack import recover_assemblies
+                    try:
+                        recover_assemblies(client, cab)
+                    except Exception as exc:
+                        raise RuntimeError("Сверка сборки Ozon: %s" % exc) from exc
                 record_sync(cab["id"], kind, count=len(rows))
                 notes.append("%s %s %s: %s отправлений" % (client["name"], cab["marketplace"], kind, n))
             except Exception as exc:

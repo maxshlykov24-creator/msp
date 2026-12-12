@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+import sqlite3
 import threading
 import time
 import traceback
@@ -549,14 +550,22 @@ class Handler(BaseHTTPRequestHandler):
             if not expect or parsed.path != f"/wazzup/{expect}":
                 self._send(403, b"no")
                 return
-            length = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(length) if length else b""
-            self._send(200, b"ok")
             try:
-                body = json.loads(raw.decode("utf-8") or "{}")
-            except json.JSONDecodeError:
+                length = int(self.headers.get("Content-Length") or 0)
+                if not 0 <= length <= 4 * 1024 * 1024:
+                    raise ValueError()
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                if not isinstance(body, dict) or any(not isinstance(body[k],list) for k in ('statuses','messages') if k in body):
+                    raise ValueError()
+                wazzup_in.cdek_amo.record_receipts(body)
+            except (ValueError, UnicodeError):
+                self._send(400, b"invalid")
                 return
-            if isinstance(body, dict):
+            except (OSError, sqlite3.Error):
+                self._send(503, b"retry")
+                return
+            self._send(200, b"ok")
+            if body.get('messages'):
                 threading.Thread(target=_wazzup, args=(body,), daemon=True).start()
             return
         if parsed.path != "/hook":
@@ -572,6 +581,16 @@ class Handler(BaseHTTPRequestHandler):
         content_type = self.headers.get("Content-Type") or ""
         events = parse_events(raw, content_type)
         outgoing = parse_outgoing(raw, content_type)
+        try:
+            for row in outgoing:
+                text=row.get('text') or ''
+                record=wazzup_in.cdek_amo.capture_template_echo
+                if str(row.get('element_type')) in ('2','lead','leads'):
+                    record('amo',[row.get('element_id')],text)
+                record('amo-contact',[row.get('contact_id')],text)
+        except (OSError,sqlite3.Error):
+            self._send(503,b'retry')
+            return
         self._send(200, b"ok")
         spawn(events)
         for row in outgoing:

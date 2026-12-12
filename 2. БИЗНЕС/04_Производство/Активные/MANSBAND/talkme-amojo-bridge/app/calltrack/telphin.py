@@ -121,12 +121,14 @@ def _key_paths(obj: Any, prefix: str = "", depth: int = 0) -> list[str]:
     return [prefix or "$"]
 
 
-def ingest(db: Session, raw: Any) -> Optional[CallEvent]:
+def ingest(db: Session, raw: Any, *, from_history: bool = False) -> Optional[CallEvent]:
     """Положить событие в ct_call. Повтор того же call_id не создаёт вторую строку."""
     parsed = parse_telphin(raw)
     if parsed.get("incoming") is False:
         return None
     call_id = parsed.get("call_id")
+    if call_id and re.fullmatch(r"[0-9a-fA-F]{32}", call_id):
+        call_id = call_id.lower()
     fully = bool(parsed.get("parsed"))
     if not call_id:
         blob = json.dumps(raw, ensure_ascii=False, sort_keys=True, default=str)
@@ -140,6 +142,8 @@ def ingest(db: Session, raw: Any) -> Optional[CallEvent]:
     if claim.rowcount == 0:
         existing = db.execute(select(CallEvent).where(CallEvent.call_id == call_id)).scalar_one_or_none()
         if existing is not None and fully:
+            if not from_history and (existing.result or {}).get("from_history") and raw.get("EventType") == "dial-in":
+                existing.raw = raw
             if not existing.called and parsed.get("called"):
                 existing.called = parsed["called"]
             if not existing.caller and parsed.get("caller"):
@@ -152,7 +156,7 @@ def ingest(db: Session, raw: Any) -> Optional[CallEvent]:
         caller=parsed.get("caller"),
         started_at=parsed.get("started_at") or now,
         raw=raw if isinstance(raw, dict) else {"body": mask_payload(raw)},
-        status="new",
+        status="cdr_review" if from_history else "new",
         result={},
     )
     db.add(row)
@@ -174,6 +178,8 @@ def ingest(db: Session, raw: Any) -> Optional[CallEvent]:
             "landing_url": (attr.landing_url or "")[:4096],
             "ym_uid": attr.visit.ym_uid if attr.visit else None,
         }}
+        if from_history:
+            row.result = {**row.result, "from_history": True}
         from app.calltrack.metrika import enqueue_call
 
         enqueue_call(db, row)

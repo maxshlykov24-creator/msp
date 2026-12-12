@@ -321,6 +321,26 @@ def summary_text(db: Session, now: Optional[dt.datetime] = None, *, previous_day
         lines.append(" · ".join(top[index:index + 2]))
     if exhausted:
         lines.extend(["", "Резерв — общий номер: звонок проходит, точные метки могут отсутствовать."])
+    journal = db.get(KvState, f"ct_cdr_day:{report_date}")
+    if journal:
+        report = json.loads(journal.value)
+        counts = report["counts"]
+        lines.extend(["", f"Журнал Телфин · входящих {counts.get('operator', 0)}, соединений {counts.get('connected', 0)}, без соединения {counts.get('not_connected', 0)}",
+                      f"Через webhook {counts.get('native_webhook', 0)}, учтено в мосте {counts.get('accounted', 0)}, с примечанием Телфин в CRM {counts.get('crm_note', 0)}"])
+        for key, label in (("call_sources", "Источники звонков"), ("lead_sources", "Источники связанных сделок, по звонкам")):
+            ranked = sorted(report[key].items(), key=lambda item: (-item[1], item[0]))
+            if ranked:
+                lines.append(label + ": " + ", ".join(f"{name} — {count}" for name, count in ranked))
+        m = report.get("metrika")
+        if m is None:
+            lines.append("Отчёт Метрики недоступен")
+        else:
+            lines.append(f"По дате звонка: обработано загрузок {m.get('processed', 0)}, подтверждена привязка {m.get('linked', 0)}")
+            if m.get("linkage_unknown") or m.get("pending_or_unverified"):
+                lines.append(f"Без подтверждения привязки или в обработке: {m.get('linkage_unknown', 0) + m.get('pending_or_unverified', 0)}")
+            lines.append(f"По дате визита в Метрике: достижений {m.get('reaches', 0)}, целевых визитов {m.get('target_visits', 0)}")
+    elif previous_day:
+        lines.append("Сверка с журналом Телфин за этот день пока отсутствует")
     return "\n".join(lines)
 
 

@@ -267,7 +267,9 @@ def fake_req(method, url, headers=None, **kw):
     if url.endswith("/barcode"):
         return Fake(200, {"barcode": "WB-GI-777", "file": base64.b64encode(PNG).decode()})
     if url.endswith("/v3/posting/fbs/get"):
-        return Fake(200, {"result": {"posting_number": kw['json']['posting_number'], "products": [{"product_id": 55, "quantity": 2, "offer_id": "ART-1", "name": "Ремень"}], "status": "awaiting_deliver" if kw["json"]["posting_number"] in OZON_SHIPPED else "awaiting_packaging", "in_process_at": "2026-09-20T10:00:00Z"}})
+        number = kw['json']['posting_number']
+        qty = 1 if number in ("0001-1-1", "0001-1-2") else 2
+        return Fake(200, {"result": {"posting_number": number, "products": [{"product_id": 55, "quantity": qty, "offer_id": "ART-1", "name": "Ремень"}], "status": "awaiting_deliver" if kw["json"]["posting_number"] in OZON_SHIPPED else "awaiting_packaging", "in_process_at": "2026-09-20T10:00:00Z"}})
     if url.endswith("/v4/posting/fbs/ship"):
         body = kw.get("json") or {}
         packs = body.get("packages") or []
@@ -520,7 +522,7 @@ assert db.get_shipments_by_ids([oz_ship])[0]['work_state'] == 'replaced'
 
 # 10. один пакет без дробления
 oz2 = db.upsert_shipment(
-    client_id, oz_cab, "ozon", "fbs", "0001-1", "Ожидает упаковки", "2026-09-20", "ART-1", "",
+    client_id, oz_cab, "ozon", "fbs", "0001-10", "Ожидает упаковки", "2026-09-20", "ART-1", "",
     "Ремень", 2, None, 0, "2026-09-20T10:00:00", extra={"status_group": "new"},
 )
 CALLS.clear()
