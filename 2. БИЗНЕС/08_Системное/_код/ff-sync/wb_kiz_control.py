@@ -142,7 +142,7 @@ def matches(saved, codes):
     return bool(saved and saved["expected"]) and sorted(saved["expected"]) == sorted(codes)
 
 
-def reserve(row, codes, previous):
+def reserve(row, codes, previous, products=None):
     held = sorted(previous | {identity(code) for code in codes})
     # WB journal already holds exact bytes; leave its lock file readable by the previous image.
     if row["marketplace"] == "wb":
@@ -150,7 +150,7 @@ def reserve(row, codes, previous):
         return
     write_state(pending_path(row), {
         "held": held,
-        "expected": codes, "cabinet": row["cabinet_id"],
+        "expected": codes, "products": products, "cabinet": row["cabinet_id"],
         "order": row["ext_id"], "marketplace": row["marketplace"],
     })
 
@@ -182,10 +182,11 @@ def other_assignments(row, codes, normalize):
     with closing(connect()) as db:
         rows = db.execute(
             "SELECT s.ext_id,s.marketplace,m.code FROM shipment_marks m "
-            "JOIN shipments s ON s.id=m.shipment_id WHERE s.cabinet_id!=? "
+            "JOIN shipments s ON s.id=m.shipment_id WHERE s.id!=? "
+            "AND coalesce(s.work_state,'')!='replaced' "
             "AND coalesce(s.status_group,'')!='cancelled' AND "
             "(substr(m.code,1,16) IN (" + holes + ") OR substr(m.code,1,3)=']d2')",
-            [row["cabinet_id"], *prefixes])
+            [row["id"], *prefixes])
         for ext, market, code in rows:
             if identity(normalize(code)) in units:
                 conflicts.add((market, str(ext)))
@@ -193,7 +194,7 @@ def other_assignments(row, codes, normalize):
         parts = path.stem.split("-")
         ozon = parts[0] == "ozon"
         source = parts[1] if ozon else parts[0]
-        if source == str(row["cabinet_id"]):
+        if path == pending_path(row):
             continue
         try:
             state = json.loads(path.read_text())
@@ -205,7 +206,7 @@ def other_assignments(row, codes, normalize):
             conflicts.add(("ozon" if ozon else "wb", str(owner)))
     if conflicts:
         labels = ", ".join(("%s %s" % (mp.upper(), ext)) for mp, ext in sorted(conflicts))
-        return "Тот же КиЗ есть в другом кабинете: %s. Сверь упаковку и документы возврата." % labels
+        return "Тот же КиЗ есть в другом заказе: %s. Сверь упаковку и документы возврата." % labels
     return ""
 
 

@@ -87,20 +87,33 @@ def out_dir():
 def pull_wb(token):
     cards = []
     cursor = {"limit": 100}
+    seen = set()
+    cursors = set()
     while True:
         body = {"settings": {"sort": {"ascending": True}, "cursor": cursor, "filter": {"withPhoto": -1}}}
         r = req("POST", WB_CARDS, headers=wb_headers(token), json=body)
         if r.status_code != 200:
             raise RuntimeError("WB cards %s %s" % (r.status_code, (r.text or "")[:300]))
         data = r.json()
-        batch = data.get("cards") or []
+        batch = data.get("cards") if isinstance(data, dict) else None
+        cur = data.get("cursor") or {} if isinstance(data, dict) else {}
+        if not isinstance(batch, list) or not isinstance(cur, dict) or cur.get("total") != len(batch):
+            raise RuntimeError("WB: неполная страница каталога")
+        for card in batch:
+            key = card.get("nmID") if isinstance(card, dict) else None
+            if not key or key in seen:
+                raise RuntimeError("WB: отсутствующий или повторный nmID в каталоге")
+            seen.add(key)
         cards.extend(batch)
-        cur = data.get("cursor") or {}
-        total = cur.get("total") or len(batch)
+        total = len(batch)
         print("WB страница: %s карточек, total=%s" % (len(batch), total))
         if total < 100 or not batch:
             break
-        cursor = {"limit": 100, "updatedAt": cur.get("updatedAt"), "nmID": cur.get("nmID")}
+        boundary = (cur.get("updatedAt"), cur.get("nmID"))
+        if not all(boundary) or boundary in cursors:
+            raise RuntimeError("WB: курсор каталога отсутствует или повторяется")
+        cursors.add(boundary)
+        cursor = {"limit": 100, "updatedAt": boundary[0], "nmID": boundary[1]}
     return cards
 
 
@@ -176,6 +189,9 @@ def rows_wb(cabinet_id, cards):
 def pull_ozon(client_id, api_key):
     items = []
     last_id = ""
+    seen = set()
+    cursors = set()
+    expected = None
     while True:
         r = req(
             "POST",
@@ -185,13 +201,27 @@ def pull_ozon(client_id, api_key):
         )
         if r.status_code != 200:
             raise RuntimeError("Ozon list %s %s" % (r.status_code, (r.text or "")[:300]))
-        block = (r.json().get("result") or {})
-        batch = block.get("items") or []
+        block = r.json().get("result") or {}
+        batch = block.get("items")
+        total = block.get("total")
+        if not isinstance(batch, list) or type(total) is not int or total < 0:
+            raise RuntimeError("Ozon: нет полного списка товаров или его размера")
+        if expected is not None and expected != total:
+            raise RuntimeError("Ozon: размер каталога изменился во время чтения")
+        expected = total
+        for item in batch:
+            offer = item.get("offer_id") if isinstance(item, dict) else None
+            if not offer or offer in seen:
+                raise RuntimeError("Ozon: пустой или повторный offer_id")
+            seen.add(offer)
         items.extend(batch)
         last_id = block.get("last_id") or ""
         print("Ozon страница: %s, last_id=%s" % (len(batch), bool(last_id)))
-        if len(batch) < 100 or not last_id:
+        if len(items) == expected:
             break
+        if not batch or not last_id or last_id in cursors or len(items) > expected:
+            raise RuntimeError("Ozon: не подтверждена полнота каталога")
+        cursors.add(last_id)
     return items
 
 
@@ -207,8 +237,13 @@ def ozon_info(client_id, api_key, offer_ids):
         )
         if r.status_code != 200:
             raise RuntimeError("Ozon не отдал карточки товаров: HTTP %s" % r.status_code)
-        for item in r.json().get("items") or []:
-            out[item.get("offer_id")] = item
+        details = r.json().get("items")
+        if not isinstance(details, list) or len(details) != len(chunk) or {
+            item.get("offer_id") for item in details
+        } != set(chunk):
+            raise RuntimeError("Ozon: ответ с карточками товаров неполный")
+        for item in details:
+            out[item["offer_id"]] = item
     return out
 
 
@@ -229,9 +264,11 @@ def ozon_attrs(client_id, api_key, offer_ids):
             json={"filter": {"offer_id": chunk, "visibility": "ALL"}, "limit": 100, "sort_dir": "ASC"},
         )
         if r.status_code != 200:
-            print("Ozon attributes %s %s" % (r.status_code, (r.text or "")[:200]))
-            continue
-        for item in r.json().get("result") or []:
+            raise RuntimeError("Ozon: не получены атрибуты товаров, HTTP %s" % r.status_code)
+        rows = r.json().get("result")
+        if not isinstance(rows, list):
+            raise RuntimeError("Ozon: не подтверждён список атрибутов")
+        for item in rows:
             got = {}
             for attr in item.get("attributes") or []:
                 if not isinstance(attr, dict):

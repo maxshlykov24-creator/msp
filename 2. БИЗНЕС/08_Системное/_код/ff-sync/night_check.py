@@ -12,6 +12,8 @@
 import statuses as statuses_mod
 from db import (
     SHIP_KEEP_DAYS,
+    get_setting,
+    set_setting,
     init_db,
     list_cabinets,
     list_open_shipments,
@@ -93,7 +95,13 @@ def check_ozon_live(cab, status_cache=None):
     """
     import time
 
-    rows = list_open_shipments(cab["id"], kind="fbs", groups=("new", "assembling", "ready"))[:15]
+    rows = list_open_shipments(cab["id"], kind="fbs", groups=("new", "assembling", "ready"))
+    cursor_key = "ozon-live:cursor:%s" % cab["id"]
+    if len(rows) > 15:
+        cursor = int(get_setting(cursor_key) or 0)
+        rows = ([r for r in rows if r["id"] > cursor] +
+                [r for r in rows if r["id"] <= cursor])[:15]
+        set_setting(cursor_key, str(rows[-1]["id"]))
     if not rows:
         return 0, 0
     headers = ozon_headers(cab["client_id_ext"], cab["token"])
