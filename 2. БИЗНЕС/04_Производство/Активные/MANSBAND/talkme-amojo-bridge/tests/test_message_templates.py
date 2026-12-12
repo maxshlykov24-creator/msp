@@ -1114,3 +1114,73 @@ def test_cdek_verified_shipment_uses_one_occurrence_and_current_track(db, monkey
     monkeypatch.setattr(m.httpx,"get",lambda *a,**kw:httpx.Response(200,json={"number":None},request=httpx.Request("GET","https://local.invalid")))
     with pytest.raises(ValueError,match="не подтверждена"):
         m.cdek_shipping_lead(notice,lead_data)
+
+
+def hold_doc(db, activated):
+    data = m.kassa_free_hold_rule().model_dump()
+    document = m.Document(id=m.KASSA_FREE_HOLD, kind="rule", active=data, draft=data, published_at=activated)
+    db.add(document)
+    db.commit()
+    return document
+
+
+def test_kassa_hold_evening_event_and_publication_boundary(db, monkeypatch):
+    monkeypatch.setenv("TEMPLATES_EXECUTOR", "live")
+    evening = datetime(2026, 12, 10, 21, 3, 4, tzinfo=MSK).astimezone(timezone.utc)
+    hold_doc(db, evening - timedelta(seconds=2))
+    pair = (m.SALES_PIPELINE, m.SALES_PIPELINE)
+    for before, observed, when in [
+        (m.STORE_STAGE, None, evening),
+        (m.STORE_STAGE, (11482377, m.SALES_PIPELINE), evening),
+        (123, pair, evening),
+        (m.STORE_STAGE, pair, evening - timedelta(minutes=1)),
+    ]:
+        assert m.ingest(db, form(when, before), evening, observed_pipelines=observed) == 0
+    event = form(evening, m.STORE_STAGE)
+    assert m.ingest(db, event, evening, observed_pipelines=pair) == 1
+    assert m.ingest(db, event, evening, observed_pipelines=pair) == 0
+    assert m.aware(db.scalar(select(m.Job)).due_at) == datetime(2026, 12, 11, 10, tzinfo=MSK)
+
+
+def current_free_hold():
+    data = lead()
+    data["custom_fields_values"][1]["values"] = [{"value": int(STAMP.timestamp())}]
+    data["custom_fields_values"].extend([
+        {"field_id": m.KASSA_LINK_FIELD, "values": [{"value": "https://mansband-kassa.ru/#board/all/all/42"}]},
+        {"field_id": 3158921, "values": [{"enum_id": 4765787, "value": "На Пятницкой"}]},
+    ])
+    return data
+
+
+@pytest.mark.parametrize("case", ["valid", "paid", "deadline_passed", "invalid_link", "unknown_store", "prior_confirmation", "paid_before_post"])
+def test_kassa_hold_send_checks_current_data(db, transport, case):
+    data = current_free_hold()
+    transport.document = data
+    j = job(db, hold_doc(db, STAMP - timedelta(hours=1)))
+    fields = data["custom_fields_values"]
+    if case == "paid":
+        fields[0]["values"][0]["enum_id"] = 5452541
+    elif case == "deadline_passed":
+        fields[1]["values"] = lead()["custom_fields_values"][1]["values"]
+    elif case == "invalid_link":
+        fields[2]["values"][0]["value"] = "https://example.org/42"
+    elif case == "unknown_store":
+        fields[3]["values"] = []
+    elif case == "prior_confirmation":
+        db.add(m.Job(rule_id=m.STORE_ARRIVAL, lead_id=j.lead_id, due_at=STAMP, occurrence="once", state="uncertain"))
+        db.commit()
+    elif case == "paid_before_post":
+        original = transport.get
+        reads = []
+        def get(path, **kwargs):
+            if path.startswith("/api/v4/leads/"):
+                reads.append(path)
+                if len(reads) == 3:
+                    fields[0]["values"][0]["enum_id"] = 5452541
+            return original(path, **kwargs)
+        transport.get = get
+    m.send(db, j, transport, STAMP)
+    if case == "valid":
+        assert len(transport.posts) == 1 and "30.10.2026" in j.rendered and "Пятницкая" in j.rendered
+    else:
+        assert not transport.posts and j.state in ("cancelled", "blocked")

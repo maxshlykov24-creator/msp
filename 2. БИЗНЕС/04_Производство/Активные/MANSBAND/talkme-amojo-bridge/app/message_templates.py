@@ -744,6 +744,54 @@ def stage_floors(db, doc, fallback):
     return {str(p): default for p in doc.active["pipelines"]}
 
 
+KASSA_FREE_HOLD = "kassa-free-hold-confirmation"
+STORE_ARRIVAL = "legacy-in_store"
+SALES_PIPELINE = 9601214
+STORE_STAGE = 76666306
+HOLD_STAGE = 77086494
+KASSA_LINK_FIELD = 3825941
+
+
+def kassa_free_hold_rule():
+    def body(address):
+        return ("Здравствуйте! Ваш товар отложен в магазине MANSBAND по адресу " + address
+                + ". Бесплатная бронь действует до 22:00 {{lead.date.3810739}}.")
+    return Rule(name="Бесплатная отложка из кассы", enabled=True, pipelines=[SALES_PIPELINE],
+                statuses=[HOLD_STAGE], trigger=Trigger(type="stage", repeat="once"),
+                conditions=[Condition(field=3810737, op="eq", value=5452539),
+                            Condition(field=KASSA_LINK_FIELD, op="filled")],
+                content="Выберите магазин", store_field=3158921,
+                variants={"4765787": body("ул. Пятницкая, д. 8"),
+                          "4765789": body("Спартаковская площадь, 14с2")},
+                window_start=10, window_end=20, late_policy="same_day")
+
+
+def hold_confirmation_problem(db, job, lead, stamp):
+    if job.rule_id not in (KASSA_FREE_HOLD, STORE_ARRIVAL):
+        return None
+    if job.rule_id == KASSA_FREE_HOLD:
+        from app.stage_notifications import calendar_date, free_hold_valid, CalendarSettings
+        from app.reservation_reminders import MSK
+        links = entries(lead, KASSA_LINK_FIELD)
+        if (lead.get("pipeline_id") != SALES_PIPELINE or lead.get("status_id") != HOLD_STAGE
+                or not free_hold_valid(lead, CalendarSettings()) or len(links) != 1
+                or not re.fullmatch(r"https://mansband-kassa\.ru/#board/all/all/[1-9][0-9]*",
+                                    str(links[0].get("value", "")))):
+            return "hold_not_confirmed_in_kassa"
+        until = calendar_date(lead, 3810739)
+        local = stamp.astimezone(MSK)
+        if not until or until < local.date() or (until == local.date() and local.hour >= 22):
+            return "hold_expired_or_missing_date"
+    peer = STORE_ARRIVAL if job.rule_id == KASSA_FREE_HOLD else KASSA_FREE_HOLD
+    prior = select(Job.id).where(Job.lead_id == job.lead_id, Job.rule_id == peer)
+    if db.scalar(prior.where(Job.state.in_(["sent", "delivered", "pending", "inflight", "uncertain"])).limit(1)) is not None:
+        return "hold_confirmation_already_attempted"
+    if db.scalar(select(Attempt.id).where(Attempt.job_id.in_(prior),
+                                         Attempt.state.notin_(["error", "skipped"])).limit(1)) is not None:
+        return "hold_confirmation_already_attempted"
+    return None
+
+
 def ingest(db, form, stamp, *, observed_pipelines=None):
     from app.certificate_mail import transitions, MailSettings
     if Settings().executor != "live": return 0
@@ -752,6 +800,12 @@ def ingest(db, form, stamp, *, observed_pipelines=None):
         if not doc.active: continue
         r=Rule(**doc.active)
         if r.action == "certificate" or not r.enabled or r.trigger.type != "stage": continue
+        if doc.id == KASSA_FREE_HOLD:
+            # Only recovery supplies a single verified CRM transition with both pipeline IDs.
+            if (observed_pipelines != (SALES_PIPELINE, SALES_PIPELINE)
+                    or form.get("leads[status][0][old_status_id]") != [str(STORE_STAGE)]
+                    or form.get("leads[status][0][status_id]") != [str(HOLD_STAGE)]):
+                continue
         floors=stage_floors(db, doc, stamp)
         from app.crm_automation import OFFLINE, ONLINE, RENTAL, COMPANY
         typed = {OFFLINE, ONLINE, RENTAL, COMPANY}
@@ -992,6 +1046,9 @@ def send(db,j,c,stamp):
     expand = "contacts,source" if j.rule_id == "legacy-review" else "contacts"
     lead=c.get(f"/api/v4/leads/{j.lead_id}", **{"with":expand})
     if migration_blocked(lead): return
+    hold_problem = hold_confirmation_problem(db, j, lead, stamp)
+    if hold_problem:
+        j.state,j.reason="cancelled",hold_problem;db.commit();return
     if not matches(lead,r) or not matches(lead,Rule(**doc.active)):
         j.state,j.reason="cancelled","conditions_changed";db.commit();return
     if j.rule_id == "legacy-review":
@@ -1041,6 +1098,9 @@ def send(db,j,c,stamp):
                 if migration_blocked(fresh): return
                 if j.rule_id == "crm-night-response" and not night_send_allowed(db,j,fresh,now(),c):
                     j.state,j.reason="cancelled","night_response_no_longer_applicable";db.commit();return
+                hold_problem = hold_confirmation_problem(db, j, fresh, now())
+                if hold_problem:
+                    j.state,j.reason="cancelled",hold_problem;db.commit();return
                 db.refresh(doc)
                 if not doc.active["enabled"] or not matches(fresh,r) or not matches(fresh,Rule(**doc.active)):
                     j.state,j.reason="cancelled","conditions_changed_before_post";db.commit();return
