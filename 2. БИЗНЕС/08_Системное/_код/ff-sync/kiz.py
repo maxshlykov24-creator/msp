@@ -456,6 +456,8 @@ def _ozon_submit(row, cab, codes, assignments=None):
         bound, conflict = gtin_pairs.bind_gtin(pair_code, pair_ext, articles[pid], item.get('gtin'))
         if conflict:
             raise KizError(conflict)
+        if must and gtin_pairs.applies(pair_code, pair_ext) and not (bound or gtin_pairs.digits14(item.get("gtin"))):
+            raise KizError("Нет подтверждённого GTIN для обязательной маркировки артикула " + articles[pid])
         if bound:
             gtins[pid] = bound
         else:
@@ -787,6 +789,9 @@ def missing_mark_note(rows, moved=None, bindings=None):
             if issue:
                 wrong.append("%s: %s" % (row["ext_id"], issue))
             for product in remote['products']:
+                if product["required"] and gtin_pairs.applies(pair_code, pair_ext) and not (
+                        gtin_pairs.listed_gtin(pair_code, pair_ext, product["article"]) or gtin_pairs.digits14(product.get("gtin"))):
+                    wrong.append("%s: нет подтверждённого GTIN для %s." % (row["ext_id"], product["article"]))
                 if product['required'] and product['filled'] < product['quantity']:
                     missing.append('%s: %s из %s' % (
                         product['article'], product['filled'], product['quantity']))

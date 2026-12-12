@@ -376,7 +376,39 @@ def move_notice(key, lid, old, new, **details):
         current = json.loads(row[0]) if row else {}
         if current.get('lead') != lid or current.get('state') != old:
             return False
-        current.update(details, state=new, updated_at=int(time.time()))
+        now = int(time.time())
+        attempts = current.setdefault('attempts', {})
+        previous = current.get('channel')
+        # Preserve provider IDs across fallback, including jobs from older workers.
+        if previous and current.get('started_at'):
+            attempts.setdefault(str(previous), {}).update({
+                name: current[name] for name in ('started_at', 'message_id', 'amo_message_id', 'http',
+                                                 'reason', 'refusal_note') if current.get(name) is not None
+            })
+        if new == 'requesting' and 'channel' in details:
+            target = str(details['channel'])
+            if target in attempts:
+                return False
+            # A late result for the preceding channel must never be attributed to this one.
+            for name in ('message_id', 'amo_message_id', 'http', 'refusal_note'):
+                current.pop(name, None)
+            if previous == TG and target == str(WA):
+                mid = attempts[str(previous)].get('message_id')
+                receipt = db.execute('select v from kv where k=?', ('receipt:' + mid,)).fetchone() if mid else None
+                facts = json.loads(receipt[0]) if receipt else {}
+                if any(facts.get(k) for k in ('sent', 'delivered', 'read')):
+                    current.update(state='needs_review', reason='conflicting_telegram_receipts', updated_at=now)
+                    current.update(channel=previous, message_id=mid)
+                    db.execute('update kv set v=? where k=?', (json.dumps(current), key))
+                    return False
+            attempts[target] = {'started_at': details['started_at']}
+        current.update(details, state=new, updated_at=now)
+        if current.get('channel') and current.get('started_at'):
+            attempts[str(current['channel'])].update(state=new, updated_at=now)
+            attempts[str(current['channel'])].update({
+                name: current[name] for name in ('message_id', 'amo_message_id', 'http', 'reason',
+                                                 'refusal_note') if current.get(name) is not None
+            })
         db.execute('update kv set v=? where k=?', (json.dumps(current), key))
         return True
 
@@ -512,7 +544,7 @@ def capture_amo_outgoing(row):
         lid
         and isinstance(author, dict)
         and author.get('type') in ('bot', 'robot')
-        and not author.get('user_id')
+        and str(author.get('user_id') or '0') == '0'
     ):
         with database() as db:
             db.execute('begin immediate')
@@ -826,8 +858,25 @@ def crm_ticket(api, key, job):
         return
     channel = {IG: 'Instagram', TG: 'Telegram', WA: 'WhatsApp'}.get(job.get('channel'), 'канал не выбран')
     text = f'СДЭК 2MY · {channel} · {labels[state]}.'
+    reasons = {
+        'instagram_receipt_unconfirmed': 'Проверь переписку в Instagram. Квитанции о результате пока нет.',
+        'instagram_bot_accepted': 'amoCRM приняла запрос на запуск сценария.',
+        'delivery_unconfirmed': 'Квитанция о доставке пока не получена.',
+        'provider_sent': 'Мессенджер подтвердил отправку.',
+        'provider_receipt': 'Получена квитанция мессенджера.',
+        'late_provider_receipt': 'Получена запоздалая квитанция мессенджера.',
+        'no_verified_phone': 'У основного контакта нет однозначного номера телефона.',
+        'dialog_or_phone_changed': 'После первой попытки изменились переписка или номер.',
+        'conflicting_telegram_receipts': 'Пришли противоречивые квитанции Telegram. Проверь диалог.',
+        'whatsapp_first_contact_consent_unconfirmed': 'Проверь согласие на первое сообщение в WhatsApp.',
+        'other_fresh_deal_may_be_promoted': 'У контакта есть другая новая сделка. Проверь её этап и переписку.',
+        'late_handover': 'После вручения прошло больше суток.',
+        'no_previous_chat': 'У основного контакта нет подтверждённой переписки по заказу.',
+        'handover_text_already_seen': 'В переписке уже найден этот шаблон.',
+        'provider_result_unknown': 'Сервис не подтвердил результат. Проверь переписку перед повтором.',
+    }
     if job.get('reason'):
-        text += ' ' + str(job['reason'])
+        text += ' ' + reasons.get(job['reason'], str(job['reason']))
     text += ' [' + key + ':' + state + ']'
     notes = notes_for(api, job['lead'])
     if not any(n.get('params', {}).get('text') == text for n in notes):
@@ -885,12 +934,15 @@ def next_attempt(api, key, job):
             move('needs_review', reason='unknown_after_interruption')
         return
     channel = job.get('channel')
-    if state == 'needs_review':
+    late_ig = (state == 'needs_review' and channel == IG
+               and job.get('reason') == 'instagram_receipt_unconfirmed'
+               and time.time() - job['handed_at'] <= NOTICE_AGE)
+    if state == 'needs_review' and not late_ig:
         receipt = get('receipt:' + job['message_id'], {}) if job.get('message_id') else {}
         if receipt.get('delivered') or receipt.get('read'):
             move('delivered', reason='late_provider_receipt')
         return
-    if state in ('waiting', 'sent'):
+    if state in ('waiting', 'sent') or late_ig:
         if channel == IG:
             notes = notes_for(api, lid)
             matches = [
@@ -910,7 +962,7 @@ def next_attempt(api, key, job):
                 move('reserve_tg', reason='instagram_send_refused', refusal_note=matches[0]['id'])
             elif matches:
                 move('needs_review', reason='instagram_failure_outside_reserve_rule')
-            elif time.time() - job['started_at'] > 1800:
+            elif state == 'waiting' and time.time() - job['started_at'] > 1800:
                 move('needs_review', reason='instagram_receipt_unconfirmed')
             return
         receipt = get('receipt:' + job['message_id'], {})
@@ -1046,8 +1098,10 @@ def dispatch_handovers(api):
         rows = db.execute(
             "select k,v from kv where k like 'handover:%' and (json_extract(v,'$.state') in "
             "('stage_pending','ready','requesting','waiting','sent','reserve_tg','reserve_wa') or "
-            "(json_extract(v,'$.state')='needs_review' and json_extract(v,'$.message_id') is not null "
-            "and json_extract(v,'$.started_at')>strftime('%s','now')-604800)) "
+            "(json_extract(v,'$.state')='needs_review' and ((json_extract(v,'$.message_id') is not null "
+            "and json_extract(v,'$.started_at')>strftime('%s','now')-604800) or "
+            "(json_extract(v,'$.reason')='instagram_receipt_unconfirmed' and "
+            "json_extract(v,'$.handed_at')>=strftime('%s','now')-86400)))) "
             "and coalesce(json_extract(v,'$.retry_at'),0)<=? order by coalesce(json_extract(v,'$.retry_at'),0),rowid limit 25",
             (time.time(),),
         ).fetchall()

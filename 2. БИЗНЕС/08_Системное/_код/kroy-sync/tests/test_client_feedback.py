@@ -301,3 +301,43 @@ def test_monthly_balance_is_carried_once(setup):
         assert not w['problems'] and Decimal(w['totals']['opening'])==500
         closed=cmd('workshop.close',dict(month=month,confirmed=True,fingerprint=w['fingerprint']))
         assert Decimal(closed['balance'])==(500 if month=='2026-09' else 490)
+
+
+
+def test_ozon_dispute_requires_evidence_and_blocks_manual_zero(setup):
+    from app.db import transaction
+    from app.workshop_feeds import SOURCES
+    engine,_,cmd=setup
+    day='2026-09-04'
+    month=day[:7]
+    cmd('workshop.refresh',{'month':month})
+    act=dict(id='7',reference='Брак-1',date=day,type='DEFECT',state='ACCEPTED',complete=True,
+             quantity=1,unidentified=0,supply='4',primary=['Основной акт'],items=[dict(item_id='s',sku='123',quantity=1)])
+    with transaction(engine) as s:
+        for channel in SOURCES:
+            entry=s.get(Entity,'workshop-feed:'+month+':'+channel)
+            snap=dict(rows=[],issues={},account='cabinet')
+            if channel=='ozon-fbo':
+                snap.update(disputes=[act],issues={'Дополнительных или несогласованных актов Ozon для сверки':1})
+            entry.data={**entry.data,'state':'partial' if snap['issues'] else 'ready','snapshot':snap,'verified_at':'2026-10-01T10:00:00+00:00'}
+    cmd('workshop.record',dict(kind='opening',effective_date=day,reference='Сальдо',amount=0))
+    cmd('workshop.record',dict(kind='source_check',channel='ozon-fbo',effective_date=day,reference='Полный комплект',basis='manual',units=0))
+    with Session(engine) as s:
+        report=worksheet(s,month)
+        dispute=next(src for src in report['sources'] if src['source']=='ozon-fbo')['disputes'][0]
+    assert report['balance'] is None and not dispute['resolved']
+    cmd('workshop.record',dict(kind='act_review',act_id='7',effective_date=day,reference='Согласованный акт сверки',revision=dispute['revision'],treatment='in_primary'))
+    with Session(engine) as s:assert Decimal(worksheet(s,month)['balance'])==0
+    with transaction(engine) as s:
+        e=s.get(Entity,'workshop-feed:'+month+':ozon-fbo')
+        e.data={**e.data,'snapshot':{**e.data['snapshot'],'disputes':[{**act,'quantity':2}]}}
+    with Session(engine) as s:assert worksheet(s,month)['balance'] is None
+
+
+def test_old_excel_cannot_overwrite_post_count_movements(setup):
+    from app.db import now
+    engine,_,cmd=setup
+    row=dict(item_id='s',version=balance(engine)['version'],initial=False,total=12,frozen=0)
+    with pytest.raises(DomainError,match='были движения'):
+        cmd('stock.batch',dict(location='own',source='excel',as_of=(now()-timedelta(days=2)).isoformat(),rows=[row]))
+    assert balance(engine)['free']==10
