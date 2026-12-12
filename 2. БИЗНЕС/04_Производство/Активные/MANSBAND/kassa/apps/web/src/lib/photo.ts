@@ -22,8 +22,12 @@ function fileToDataUrl(file: File): Promise<string> {
   });
 }
 
-export async function filesToAttachments(files: FileList | File[]): Promise<PhotoAttachment[]> {
-  const arr = Array.from(files);
+export async function filesToAttachments(files: FileList | File[], previous: PhotoAttachment[] = []): Promise<PhotoAttachment[]> {
+  const arr = Array.from(files).filter(f => f.type.startsWith("image/"));
+  if (!arr.length) throw new Error("Выберите изображение");
+  const bytes = previous.reduce((n, p) => n + p.dataUrl.length, 0) + arr.reduce((n, f) => n + 4 * Math.ceil(f.size / 3), 0);
+  if (bytes >= 40 * 1024 * 1024) throw new Error("Превышен размер одной заявки. Уменьшите размер фото.");
+
   const out: PhotoAttachment[] = [];
   for (const f of arr) {
     if (!f.type.startsWith("image/")) continue;

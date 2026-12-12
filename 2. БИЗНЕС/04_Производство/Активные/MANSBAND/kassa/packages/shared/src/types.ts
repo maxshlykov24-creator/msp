@@ -54,6 +54,9 @@ export interface Payout {
 
 /** Остаток по одному складу (кэш МС или live-отчёт). */
 export interface WarehouseStockLine {
+  unknown?: boolean;
+  updatedAt?: string;
+  reserveUnknown?: boolean;
   warehouseMsId: string;
   name: string;
   /** Доступно = остаток − резерв */

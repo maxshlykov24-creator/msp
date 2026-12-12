@@ -1,5 +1,5 @@
 import { CatalogPhoto } from "./CatalogPhoto";
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowRightLeft, CheckCircle2, Loader2, Plus, ScanLine, Search, Trash2 } from "lucide-react";
 import {
   CENTRAL_WAREHOUSE,
@@ -14,6 +14,7 @@ import {
 } from "@kassa/shared";
 import type { CartItem } from "../data/types";
 import { api, USE_MOCK } from "../api/client";
+import { useAuth } from "../auth/AuthContext";
 import { money } from "../lib/format";
 import { Button, Modal, Select, opts } from "./ui";
 import { BarcodeScannerModal } from "./BarcodeScanner";
@@ -25,6 +26,7 @@ interface WarehouseRef {
 }
 
 interface WarehouseStockLine {
+  unknown?: boolean; updatedAt?: string; reserveUnknown?: boolean;
   warehouseMsId: string;
   name: string;
   available: number;
@@ -98,6 +100,8 @@ export function MovementModal({
   const [warehouses, setWarehouses] = useState<WarehouseRef[]>([]);
   const [target, setTarget] = useState(MOVEMENT_TARGETS[0]!);
   const [lines, setLines] = useState<LinePlan[]>([]);
+  const {user} = useAuth();
+  const submitLock = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
@@ -210,6 +214,7 @@ export function MovementModal({
   }
 
   function addProduct(p: Product) {
+    if (p.warehouses?.length) knownStock.current.set(p.id, p.warehouses);
     setItems((prev) => {
       if (prev.some((it) => it.productId === p.id)) {
         return prev.map((it) =>
@@ -273,16 +278,23 @@ export function MovementModal({
     setLines((prev) => prev.filter((row) => row.productId !== productId));
   }
 
+  const stockSequence = useRef(0);
+  const knownStock = useRef(new Map<string, WarehouseStockLine[]>());
   async function openStock(item: CartItem) {
-    setStockFor({ productId: item.productId, name: item.name, loading: true });
+    const request = ++stockSequence.current;
+    setStockFor({ productId: item.productId, name: item.name, loading: true, warehouses: knownStock.current.get(item.productId) });
     if (USE_MOCK) {
       setStockFor({ productId: item.productId, name: item.name, loading: false, warehouses: [] });
       return;
     }
     try {
-      const data = await api.get<{ warehouses: WarehouseStockLine[] }>(
-        `/catalog/${encodeURIComponent(item.productId)}/stock`
-      );
+      const url = "/catalog/" + encodeURIComponent(item.productId) + "/stock";
+      if (!knownStock.current.has(item.productId)) void api.get<{warehouses: WarehouseStockLine[]}>(url + "?cache=1").then(data => {
+        if (request === stockSequence.current) setStockFor(prev => prev?.loading ? {...prev, warehouses:data.warehouses} : prev);
+      }).catch(() => {});
+      const data = await api.get<{ warehouses: WarehouseStockLine[] }>(url);
+      if (request !== stockSequence.current) return;
+      knownStock.current.set(item.productId, data.warehouses);
       setStockFor({
         productId: item.productId,
         name: item.name,
@@ -290,22 +302,19 @@ export function MovementModal({
         warehouses: data.warehouses ?? [],
       });
     } catch {
-      setStockFor({
-        productId: item.productId,
-        name: item.name,
-        loading: false,
-        error: "Не удалось загрузить остатки",
-      });
+      if (request === stockSequence.current) setStockFor(prev => prev && {...prev, loading:false, error:"Не удалось уточнить остатки"});
     }
   }
 
   async function submit() {
+    if (submitLock.current) return;
     const chosen = lines.filter((row) => row.selected && row.qty > 0);
     if (chosen.length === 0) return;
     if (chosen.some((row) => row.from === target)) {
       setError("«Откуда» и «Куда» не должны совпадать у выбранных позиций");
       return;
     }
+    submitLock.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -327,6 +336,11 @@ export function MovementModal({
         bySource.set(row.from, [...(bySource.get(row.from) ?? []), row]);
       }
       const summaries: string[] = [];
+      const receiptSlots: string[] = [];
+      const groups = chosen.map(row => [row.from, row.productId, row.qty]).sort();
+      const slot = "kassa:movement:" + user?.id + ":" + shortIdempotencyKey("batch", activeStore, String(activeDealNumber), target, JSON.stringify(groups));
+      const attempt = sessionStorage.getItem(slot) ?? crypto.randomUUID();
+      sessionStorage.setItem(slot, attempt);
       for (const [from, group] of bySource) {
         const positions = group.map((row) => {
           const item = items.find((it) => it.productId === row.productId)!;
@@ -341,9 +355,12 @@ export function MovementModal({
           }
           const ids = positions.map((p) => p.productId).sort().join(",");
           const keyPrefix = activeDealNumber != null ? `deal-move:${activeDealNumber}` : "free-move";
+          const groupSlot = slot + ":" + shortIdempotencyKey("group", from, target);
+          receiptSlots.push(groupSlot);
+          if (sessionStorage.getItem(groupSlot) !== attempt) {
           await api.post("/tasks/movement", {
             kind: "movement",
-            idempotencyKey: shortIdempotencyKey(keyPrefix, ids, `${from}->${target}`, String(Date.now())),
+            idempotencyKey: shortIdempotencyKey(keyPrefix, ids, `${from}->${target}`, attempt),
             title: taskTitle("movement", activeDealNumber),
             store: activeStore,
             assigneeRole: isCentralWarehouse(from) ? "logist" : "consultant",
@@ -357,13 +374,18 @@ export function MovementModal({
             })),
             metadata: { from, to: target },
           });
+          sessionStorage.setItem(groupSlot, attempt);
+          }
         }
         summaries.push(`${from} → ${target}: ${positions.map((p) => p.name).join(", ")}`);
       }
+      for (const receipt of receiptSlots) sessionStorage.removeItem(receipt);
+      sessionStorage.removeItem(slot);
       setSuccess(summaries.join("; "));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Не удалось поставить задачу на перемещение");
     } finally {
+      submitLock.current = false;
       setBusy(false);
     }
   }
@@ -374,7 +396,7 @@ export function MovementModal({
     <>
       <Modal
         open={open}
-        onClose={success ? finishSuccess : onClose}
+        onClose={() => { if (!submitLock.current) (success ? finishSuccess : onClose)(); }}
         title={success ? "Готово" : "Перемещение товара"}
         wide
       >
@@ -562,7 +584,7 @@ export function MovementModal({
           {error && <div className="text-[13px] text-red-300">{error}</div>}
 
           <div className="flex justify-end gap-2">
-            <Button variant="subtle" onClick={onClose}>
+            <Button variant="subtle" disabled={busy} onClick={onClose}>
               Отмена
             </Button>
             <Button disabled={busy || selectedCount === 0} onClick={() => void submit()}>
@@ -575,11 +597,12 @@ export function MovementModal({
 
       <Modal
         open={!!stockFor}
-        onClose={() => setStockFor(null)}
+        onClose={() => { stockSequence.current++; setStockFor(null); }}
         title={stockFor ? `Остатки · ${stockFor.name}` : "Остатки"}
         wide
       >
-        {stockFor?.loading && (
+        {stockFor?.loading && !!stockFor.warehouses?.length && <div className="text-xs text-mute">По данным кассы · уточняем</div>}
+        {stockFor?.loading && !stockFor.warehouses?.length && (
           <div className="flex items-center gap-2 text-mute text-sm py-6 justify-center">
             <Loader2 size={16} className="animate-spin" /> Загрузка…
           </div>
@@ -603,13 +626,14 @@ export function MovementModal({
                     <tr key={w.warehouseMsId} className={isCurrent ? "bg-gold/10" : undefined}>
                       <td className="py-2.5 pr-2 text-white break-words whitespace-normal">
                         {w.name}
+                        {w.updatedAt && <time className="block text-mute text-[11px]" dateTime={w.updatedAt}>{new Date(w.updatedAt).toLocaleString("ru-RU", { timeZone:"Europe/Moscow", day:"numeric", month:"numeric", hour:"2-digit", minute:"2-digit" })}</time>}
                         {isCurrent && (
                           <span className="ml-1.5 text-[11px] text-gold-soft whitespace-nowrap">текущий</span>
                         )}
                       </td>
-                      <td className="py-2.5 px-1 text-right font-semibold text-emerald-300/90">{fmtQty(w.available)}</td>
-                      <td className="py-2.5 px-1 text-right text-mute-soft">{fmtQty(w.reserve)}</td>
-                      <td className="py-2.5 pl-1 text-right text-white">{fmtQty(w.stock)}</td>
+                      <td className="py-2.5 px-1 text-right font-semibold text-emerald-300/90">{w.unknown ? "—" : fmtQty(w.available)}</td>
+                      <td className="py-2.5 px-1 text-right text-mute-soft">{w.unknown || w.reserveUnknown ? "—" : fmtQty(w.reserve)}</td>
+                      <td className="py-2.5 pl-1 text-right text-white">{w.unknown ? "—" : fmtQty(w.stock)}</td>
                     </tr>
                   );
                 })}

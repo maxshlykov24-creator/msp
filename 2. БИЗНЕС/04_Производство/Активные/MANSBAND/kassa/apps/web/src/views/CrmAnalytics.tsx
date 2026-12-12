@@ -1,3 +1,4 @@
+import { isReportPage, type AnalyticsPage, type ReportPage } from "../lib/labels";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MailingAnalytics } from "./MailingAnalytics";
 import { DatePicker } from "../components/DatePicker";
@@ -87,16 +88,6 @@ function connectReportCalendar(html: string): string {
   </script></body>`);
 }
 
-const reportPages = ["home", "general", "quality", "effect", "log", "queue", "review"] as const;
-type ReportPage = typeof reportPages[number];
-export type AnalyticsPage = ReportPage | "mailings";
-function isReportPage(value: unknown): value is ReportPage {
-  return reportPages.some(page => page === value);
-}
-export function parseAnalyticsPage(value?: string): AnalyticsPage {
-  if (value === "mailings" || isReportPage(value)) return value;
-  return "home";
-}
 function analyticsHref(page: AnalyticsPage) {
   return page === "home" ? "#crm-analytics" : `#crm-analytics/${page}`;
 }

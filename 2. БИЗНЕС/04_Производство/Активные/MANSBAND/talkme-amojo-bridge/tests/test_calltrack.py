@@ -2029,3 +2029,34 @@ def test_sms_utm_is_confirmed_only_when_written_or_matching_existing_value():
                                         id_by_key={"utm_source": 10}, select_info=select)
         assert meta["sms_utm"] is confirmed and not meta["tech_written"]
         assert all(change["field_id"] == 10 for change in changes)
+
+
+def test_two_calltouch_sms_links_keep_distinct_content_through_call_and_crm(client):
+    import datetime as dt
+    from urllib.parse import urlencode
+    from app.calltrack.matching import plan_lead_patch
+    from app.calltrack.telphin import ingest
+
+    fields = {"utm_source": 1, "utm_medium": 2, "utm_campaign": 3, "utm_content": 4}
+    visits = set()
+    for index, link in enumerate(("pjiaIy37ZX", "DnsqFuc4ZX"), start=1):
+        tags = {"utm_source": "sms_numb", "utm_medium": "sms_online", "utm_campaign": "sms", "utm_content": link}
+        response = client.post("/ct/session", headers=ORIGIN, json={"url": "https://mansband.ru/?" + urlencode(tags)})
+        assert response.status_code == 200
+        lease = response.json()
+        assert lease["mode"] == "pool"
+        visits.add(lease["visit_id"])
+        with _db() as db:
+            event = ingest(db, {"EventType": "dial-in", "CallFlow": "in", "CallID": f"{index:032x}",
+                                "CalledDID": lease["number"], "CallerIDNum": "9310000202",
+                                "EventTime": int(dt.datetime.now(dt.timezone.utc).timestamp() * 1_000_000)})
+            snapshot = event.result["attribution_snapshot"]
+            assert event.visit_id == lease["visit_id"]
+            assert all(snapshot["tracking"].get(key) == value for key, value in tags.items())
+            patch, result = plan_lead_patch(tracking=snapshot["tracking"], tech_source=snapshot["tech_source"],
+                                            lead={}, id_by_key=fields, select_info={"field_id": 5, "enums": {}})
+            assert {field["field_id"]: field["values"][0]["value"] for field in patch} == {
+                fields[key]: value for key, value in tags.items()
+            }
+            assert result["sms_utm"] and not result["tech_written"]
+    assert len(visits) == 2

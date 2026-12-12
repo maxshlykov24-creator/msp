@@ -36,3 +36,14 @@ export function stageTone(stage: string): "green" | "red" | "amber" | "blue" | "
   if (stage === "Сертификат оплачен") return "gold";
   return "gray";
 }
+
+const reportPages = ["home", "general", "quality", "effect", "log", "queue", "review"] as const;
+export type ReportPage = typeof reportPages[number];
+export type AnalyticsPage = ReportPage | "mailings";
+export function isReportPage(value: unknown): value is ReportPage {
+  return reportPages.some(page => page === value);
+}
+export function parseAnalyticsPage(value?: string): AnalyticsPage {
+  if (value === "mailings" || isReportPage(value)) return value;
+  return "home";
+}

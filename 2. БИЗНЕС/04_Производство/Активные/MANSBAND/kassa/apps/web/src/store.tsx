@@ -1,6 +1,6 @@
 import { useDayStore } from "./components/DayStore";
 import { createContext, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
-import { mansbandPayoutAmount } from "@kassa/shared";
+import { dealEditVersion, mansbandPayoutAmount } from "@kassa/shared";
 import type { Certificate, Deal, QueueItem, SaryPayout, Store } from "./data/types";
 import { CERTIFICATES, DEALS, QUEUE, SARY } from "./data/mock";
 import { api, ApiError, USE_MOCK } from "./api/client";
@@ -20,7 +20,7 @@ interface StoreState {
   addDeal: (d: Deal, photos?: PhotoUploadItem[], opts?: { strict?: boolean }) => Promise<Deal>;
   updateDealStage: (id: string, stage: string, reason?: string) => void;
   /** Полное обновление заявки (карточка как форма). */
-  updateDeal: (id: string, patch: Partial<Deal> & { reason?: string }, expectedItems?: Deal["items"]) => Promise<Deal | null>;
+  updateDeal: (id: string, patch: Partial<Deal> & { reason?: string }, expectedItems?: Deal["items"], baseline?: Deal) => Promise<Deal | null>;
   /** Положить в список заявку, которую уже вернул сервер. */
   replaceDeal: (deal: Deal) => void;
   addDealComment: (id: string, text: string, who: string) => void;
@@ -104,33 +104,16 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     if (USE_MOCK) return;
     let wsDelayTimer: ReturnType<typeof setTimeout> | null = null;
     let disconnectWs: (() => void) | null = null;
-    let dealsInFlight = false;
-    let dealsQueued = false;
-    let wasOnForm = isDealFormOpen();
+    let live = true;
+    const route = () => window.location.hash.slice(1).split("/")[0] || "board";
     const dealFetchGen = new Map<number, number>();
-
-    const reloadDealsNow = (opts?: { initial?: boolean; force?: boolean }) => {
-      if (!opts?.force && isDealFormOpen()) return;
-      if (dealsInFlight) {
-        dealsQueued = true;
-        return;
-      }
-      dealsInFlight = true;
-      if (opts?.initial) setDealsLoading(true);
-      api
-        .get<Deal[]>("/deals")
-        .then(setDeals)
-        .catch(() => {})
-        .finally(() => {
-          dealsInFlight = false;
-          setDealsLoading(false);
-          if (dealsQueued && !isDealFormOpen()) {
-            dealsQueued = false;
-            reloadDealsNow();
-          } else {
-            dealsQueued = false;
-          }
-        });
+    const reloadRelated = () => {
+      const current = route();
+      if (!["queue", "misha", "tasks"].includes(current)) return;
+      api.get<Deal[]>("/deals").then(rows => { if (live && route() === current) setDeals(prev => {
+        const seen = new Set(rows.map(row => row.number));
+        return [...prev.filter(row => !seen.has(row.number)), ...rows];
+      }); }).catch(() => {});
     };
     const upsertDeal = (deal: Deal) => {
       setDeals((prev) => {
@@ -148,22 +131,30 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       api
         .get<Deal>(`/deals/${number}`)
         .then((deal) => {
-          if (dealFetchGen.get(number) !== gen) return;
+          if (!live || dealFetchGen.get(number) !== gen) return;
           upsertDeal(deal);
         })
         .catch(() => {});
     };
-    const reloadCerts = (force = false) => {
-      if (isLogist || (!force && isDealFormOpen())) return;
-      api.get<Certificate[]>("/certificates").then(setCertificates).catch(() => {});
+    const reloadCerts = () => {
+      if (isLogist || route() !== "certificates") return;
+      api.get<Certificate[]>("/certificates").then(rows => { if (live) setCertificates(rows); }).catch(() => {});
     };
-    const reloadQueue = (force = false) => {
-      if (isLogist || (!force && isDealFormOpen())) return;
-      api.get<QueueItem[]>("/queue").then(setQueue).catch(() => {});
+    const reloadQueue = () => {
+      if (isLogist || route() === "new") return;
+      api.get<QueueItem[]>("/queue").then(rows => { if (live) setQueue(rows); }).catch(() => {});
     };
     const reloadSary = () => {
-      if (!isLogist) void api.get<SaryPayout[]>("/sary").then(setSary).catch(() => {});
+      if (isLogist || route() !== "tasks") return;
+      api.get<SaryPayout[]>("/sary").then(rows => { if (live) setSary(rows); }).catch(() => {});
     };
+    const refreshRoute = () => {
+      reloadRelated();
+      reloadQueue();
+      reloadCerts();
+      reloadSary();
+    };
+    let lastRoute = route();
 
     const stopWs = () => {
       if (wsDelayTimer) {
@@ -175,7 +166,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     };
 
     const startWs = () => {
-      if (disconnectWs || isDealFormOpen()) return;
+      if (disconnectWs || wsDelayTimer || isDealFormOpen()) return;
       // Задержка: на iOS лимит параллельных соединений; сначала отдаём HTTP
       wsDelayTimer = setTimeout(() => {
         wsDelayTimer = null;
@@ -187,9 +178,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             case "deal.created":
             case "deal.updated":
             case "deal.stage_changed":
-              if (typeof payload.number === "number") reloadOneDeal(payload.number);
-              else if (payload.source === "amo-closed") reloadDealsNow();
+              window.dispatchEvent(new Event("kassa:board"));
+              if (typeof payload.number === "number" && (route() !== "board" || window.location.hash.endsWith("/" + payload.number))) reloadOneDeal(payload.number);
               break;
+
             case "certificate.updated":
               reloadCerts();
               break;
@@ -202,34 +194,27 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             default:
               break;
           }
+        }, () => {
+          refreshRoute();
+          window.dispatchEvent(new Event("kassa:tasks"));
         });
       }, 2000);
     };
 
-    // Старт приложения: один раз грузим, даже если сразу открыли #new
-    reloadDealsNow({ initial: true, force: true });
-    reloadCerts(true);
-    reloadQueue(true);
-    reloadSary();
-    if (!wasOnForm) startWs();
-
+    refreshRoute();
+    setDealsLoading(false);
+    if (!isDealFormOpen()) startWs();
     const onHash = () => {
-      const onForm = isDealFormOpen();
-      if (onForm && !wasOnForm) {
-        // Зашли на форму продажи — стопаем фоновые обновления
-        stopWs();
-      } else if (!onForm && wasOnForm) {
-        // Вышли с формы — один тихий рефреш + снова WS
-        reloadDealsNow({ force: true });
-        reloadCerts(true);
-        reloadQueue(true);
-        startWs();
-      }
-      wasOnForm = onForm;
+      const next = route();
+      if (next === lastRoute) return;
+      lastRoute = next;
+      if (next === "new") stopWs();
+      else { refreshRoute(); startWs(); }
     };
     window.addEventListener("hashchange", onHash);
 
     return () => {
+      live = false;
       stopWs();
       window.removeEventListener("hashchange", onHash);
     };
@@ -246,7 +231,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       activeConsultant,
       setActiveConsultant,
       addDeal: async (d, photos) => {
-        setDeals((prev) => [d, ...prev]); // оптимистично
+        if (USE_MOCK) setDeals((prev) => [d, ...prev]);
         // Сдача → очередь Эдвина только при «Получить от Mansband», не при «Выдано клиенту».
         if (USE_MOCK && d.changeStatus === "pending") {
           const changeAmt = Math.max(0, (d.paid ?? 0) - (d.total ?? 0) - (d.tips ?? 0));
@@ -310,7 +295,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         try {
           const saved = await api.post<Deal>("/deals?background=1", {...d,id:key,idempotencyKey:key,photos});
           sessionStorage.removeItem(slot);
-          setDeals((prev) => prev.map((x) => (x.id === d.id ? saved : x)));
+          setDeals(prev => [saved, ...prev.filter(row => row.number !== saved.number && row.id !== saved.id)]);
+          setRestoredNumber(saved.number);
           // После продажи/оплаты сертификатом — обновить реестр балансов
           const touchedCert =
             d.kind === "cert_plastic" ||
@@ -332,7 +318,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
           } else sessionStorage.removeItem(slot);
           // Неподтверждённый локальный номер не показываем как принятый.
           setDeals((prev) => prev.filter((x) => x.id !== d.id));
-          void api.get<Deal[]>("/deals").then(setDeals).catch(() => {});
+
           throw err;
         }
       },
@@ -357,8 +343,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
         );
         if (!USE_MOCK) api.patch(`/deals/${id}/stage`, { stage, reason }).catch(() => {});
       },
-      updateDeal: async (id, patch, expectedItems) => {
-        const current = deals.find((d) => d.id === id);
+      updateDeal: async (id, patch, expectedItems, baseline) => {
+        const current = deals.find((d) => d.id === id) ?? baseline;
         if (!current) return null;
         const { reason, ...rest } = patch;
         const next: Deal = {
@@ -376,16 +362,14 @@ export function StoreProvider({ children }: { children: ReactNode }) {
             },
           ],
         };
-        setDeals((prev) => prev.map((d) => (d.id === id ? next : d)));
-        if (USE_MOCK) return next;
+        if (USE_MOCK) { setDeals(prev => prev.map(d => d.id === id ? next : d)); return next; }
         try {
-          const saved = await api.patch<Deal>(`/deals/${current.number}`, { ...rest, reason, expectedItems });
+          const saved = await api.patch<Deal>(`/deals/${current.number}`, { ...rest, reason, expectedItems, expectedVersion: dealEditVersion(baseline ?? current) });
           setDeals((prev) => prev.map((d) => (d.id === id ? saved : d)));
           return saved;
         } catch (error) {
           // Отказ сервера не должен оставлять в доске несохранённую оптимистичную правку.
-          setDeals(prev => prev.map(d => d.id === id ? current : d));
-          void api.get<Deal[]>("/deals").then(rows => setDeals(rows)).catch(() => {});
+          window.dispatchEvent(new Event("kassa:board"));
           throw error;
         }
       },

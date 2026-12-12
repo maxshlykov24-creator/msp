@@ -5,21 +5,23 @@ import { StoreProvider } from "./store";
 import { useAuth } from "./auth/AuthContext";
 import { Layout, SHOW_SHIFT_CLOSE, type Route } from "./components/Layout";
 import type { DealKind } from "./data/types";
-import { DealsBoard } from "./views/DealsBoard";
-import { NewDeal } from "./views/NewDeal";
-import { Certificates } from "./views/Certificates";
-import { EdwinQueue } from "./views/EdwinQueue";
-import { MishaQueue } from "./views/MishaQueue";
-import { Dashboard } from "./views/Dashboard";
-import { CrmAnalytics, parseAnalyticsPage, type AnalyticsPage } from "./views/CrmAnalytics";
-import { ShiftClose } from "./views/ShiftClose";
-import { ProductCheck } from "./views/ProductCheck";
-import { SuitFrontReview } from "./views/SuitFrontReview";
-import { TasksMovements } from "./views/TasksMovements";
-import { HistoryScreen, RolesScreen } from "./views/AuditRoles";
-import { MessageTemplates } from "./views/MessageTemplates";
-import { SettingsScreen } from "./views/SettingsScreen";
+import { parseAnalyticsPage, type AnalyticsPage } from "./lib/labels";
 
+const SettingsScreen = lazy(() => import("./views/SettingsScreen").then(m => ({ default: m.SettingsScreen })));
+const MessageTemplates = lazy(() => import("./views/MessageTemplates").then(m => ({ default: m.MessageTemplates })));
+const HistoryScreen = lazy(() => import("./views/AuditRoles").then(m => ({ default: m.HistoryScreen })));
+const RolesScreen = lazy(() => import("./views/AuditRoles").then(m => ({ default: m.RolesScreen })));
+const TasksMovements = lazy(() => import("./views/TasksMovements").then(m => ({ default: m.TasksMovements })));
+const SuitFrontReview = lazy(() => import("./views/SuitFrontReview").then(m => ({ default: m.SuitFrontReview })));
+const ProductCheck = lazy(() => import("./views/ProductCheck").then(m => ({ default: m.ProductCheck })));
+const ShiftClose = lazy(() => import("./views/ShiftClose").then(m => ({ default: m.ShiftClose })));
+const Dashboard = lazy(() => import("./views/Dashboard").then(m => ({ default: m.Dashboard })));
+const MishaQueue = lazy(() => import("./views/MishaQueue").then(m => ({ default: m.MishaQueue })));
+const EdwinQueue = lazy(() => import("./views/EdwinQueue").then(m => ({ default: m.EdwinQueue })));
+const Certificates = lazy(() => import("./views/Certificates").then(m => ({ default: m.Certificates })));
+const DealsBoard = lazy(() => import("./views/DealsBoard").then(m => ({ default: m.DealsBoard })));
+const NewDeal = lazy(() => import("./views/NewDeal").then(m => ({ default: m.NewDeal })));
+const CrmAnalytics = lazy(() => import("./views/CrmAnalytics").then(m => ({ default: m.CrmAnalytics })));
 const PhotoReview = lazy(() => import("./views/PhotoReview"));
 
 function Screens({
@@ -260,6 +262,7 @@ export default function App() {
         onHome={() => goBoard("all", boardHome)}
       >
         {!USE_MOCK && <TaskPushButton inTasks={route === "tasks"} />}
+        <Suspense fallback={<p className="text-mute" role="status">Загрузка…</p>}>
         <Screens
           route={route}
           analyticsPage={state.analyticsPage}
@@ -275,6 +278,7 @@ export default function App() {
           goBoard={goBoard}
           goNew={goNew}
         />
+        </Suspense>
       </Layout>
     </StoreProvider>
   );

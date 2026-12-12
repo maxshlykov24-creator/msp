@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Wallet, CheckCircle2 } from "lucide-react";
 import { Card, Button } from "../components/ui";
 import { money } from "../lib/format";
@@ -13,8 +13,27 @@ export function ShiftClose(){
   const [opening,setOpening]=useState("");const [counted,setCounted]=useState("");const [adjustment,setAdjustment]=useState("0");const [reason,setReason]=useState("");
   const [error,setError]=useState("");const [busy,setBusy]=useState(false);const [closed,setClosed]=useState(false);
   const manager=["admin","rop"].includes(user?.role??"");
-  const refresh=useCallback(async()=>{setError("");setSnapshot(null);setClosed(false);if(USE_MOCK){setError("Сверка доступна только с подключённой рабочей базой");return;}try{const row=await api.getQuery<Snapshot>("/shifts/current",{store:activeStore});setSnapshot(row);setOpening(row.openingCash==null?"":String(row.openingCash));}catch(e){setError(e instanceof Error?e.message:"Не удалось загрузить движения");}},[activeStore]);
-  useEffect(()=>{void refresh();},[refresh]);
+  const generation = useRef(0);
+  const [refreshing, setRefreshing] = useState(false);
+  const refresh = useCallback(async () => {
+    const request = ++generation.current;
+    setError("");
+    if (USE_MOCK) { setError("Сверка доступна только с подключённой рабочей базой"); return; }
+    setRefreshing(true);
+    try {
+      const row = await api.getQuery<Snapshot>("/shifts/current", {store:activeStore});
+      if (generation.current !== request) return;
+      setSnapshot(row);
+      if (row.openingCash !== null) setOpening(String(row.openingCash));
+    } catch (e) {
+      if (generation.current === request) setError(e instanceof Error ? e.message : "Не удалось загрузить движения");
+    } finally { if (generation.current === request) setRefreshing(false); }
+  }, [activeStore]);
+  useEffect(() => {
+    setSnapshot(null); setOpening(""); setCounted(""); setAdjustment("0"); setReason(""); setClosed(false);
+    void refresh();
+    return () => { ++generation.current; };
+  }, [refresh]);
   const expected=(Number(opening)||0)+(snapshot?.movement??0)+(Number(adjustment)||0);
   const diff=counted.trim()&&Number.isFinite(Number(counted))?Math.round((Number(counted)-expected)*100)/100:null;
   async function close(){if(!snapshot||busy)return;setBusy(true);setError("");try{await api.post("/shifts/close",{store:activeStore,cutoff:snapshot.cutoff,previousId:snapshot.previousId,openingCash:Number(opening),countedCash:Number(counted),adjustment:Number(adjustment),reason});setClosed(true);}catch(e){setError(e instanceof Error?e.message:"Не удалось сохранить сверку");}finally{setBusy(false);}}
@@ -31,7 +50,7 @@ export function ShiftClose(){
       <div>Расчётный остаток: <strong>{money(expected)}</strong></div>
       <label className="block">Фактически наличных в кассе<input type="number" min="0" step="0.01" className="input" value={counted} disabled={closed} onChange={e=>setCounted(e.target.value)}/></label>
       {diff!==null&&<p>Расхождение: {money(diff)}</p>}
-      {closed?<p className="text-white flex gap-2"><CheckCircle2/>Сверка сохранена. Смена закрыта.</p>:<div className="flex gap-3"><Button disabled={busy} onClick={()=>void refresh()}>Обновить</Button><Button disabled={busy||opening===""||diff!==0||Number(counted)<0||(snapshot.openingCash===null&&!manager)} onClick={()=>void close()}>Подтвердить и закрыть смену</Button></div>}
+      {closed?<p className="text-white flex gap-2"><CheckCircle2/>Сверка сохранена. Смена закрыта.</p>:<div className="flex gap-3"><Button disabled={busy||refreshing} onClick={()=>void refresh()}>Обновить</Button><Button disabled={busy||refreshing||snapshot.store!==activeStore||opening===""||diff!==0||Number(counted)<0||(snapshot.openingCash===null&&!manager)} onClick={()=>void close()}>Подтвердить и закрыть смену</Button></div>}
     </Card>}
   </div>;
 }

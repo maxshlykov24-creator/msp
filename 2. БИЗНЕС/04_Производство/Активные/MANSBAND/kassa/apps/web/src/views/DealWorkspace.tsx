@@ -203,6 +203,9 @@ export function DealWorkspace({
   const posted = !!(live.msOrderId || live.msDemandId);
   const fee = useSuitSurcharge(items, live.suitSurcharge, acceptsSuitSurcharge(live.kind) && (!(posted || closed) || live.suitSurcharge != null));
   const feePatch = fee.amount !== undefined ? fee.amount : live.suitSurcharge != null ? null : undefined;
+  const sourceDeal = useRef(live);
+  const [resetForm, setResetForm] = useState(0);
+  const [versionConflict, setVersionConflict] = useState(false);
   const sourceItems = useRef(live.items);
   const latestItems = useRef(items);
   latestItems.current = items;
@@ -211,6 +214,7 @@ export function DealWorkspace({
   const [changedOrder, setChangedOrder] = useState<Deal | null>(null);
   function acceptWarehouseItems(fresh: Deal) {
     sourceItems.current = fresh.items;
+    sourceDeal.current = {...sourceDeal.current, items:fresh.items};
     const freshForm = formFromDeal(fresh);
     setItems(freshForm.items);
     setBaseline(previous => {
@@ -287,6 +291,8 @@ export function DealWorkspace({
     setConsultants(form.consultants);
     setClient(form.client);
     sourceItems.current = live.items;
+    sourceDeal.current = live;
+    setVersionConflict(false);
     setChangedOrder(null);
     setItems(form.items);
     setPayments(form.payments);
@@ -310,7 +316,7 @@ export function DealWorkspace({
     setApproxMeetingDate(form.approxMeetingDate);
     setReturnInfo(form.returnInfo);
     setBaseline(formSnapshot(form));
-  }, [live.id, live.number, live.kind]);
+  }, [live.id, live.number, live.kind, resetForm]);
 
   useEffect(() => {
     if (USE_MOCK || !live.amoLeadId || saving) return;
@@ -536,12 +542,13 @@ export function DealWorkspace({
             }
           : {}),
         ...(refundAmount > 0 ? returnDealFields(refundAmount, returnInfo) : {}),
-      }, sourceItems.current);
+      }, sourceItems.current, sourceDeal.current);
       if (!saved) {
         setError("Не удалось сохранить — проверьте права или сеть");
         return;
       }
       sourceItems.current = saved.items;
+      sourceDeal.current = saved;
       setBaseline(
         formSnapshot({
           consultants,
@@ -571,6 +578,7 @@ export function DealWorkspace({
       setSavedFlash(true);
       window.setTimeout(() => setSavedFlash(false), 1500);
     } catch (failure) {
+      setVersionConflict(failure instanceof Error && failure.message.startsWith("Заявка изменилась."));
       setError(failure instanceof Error ? failure.message : "Не удалось сохранить заявку");
     } finally {
       setSaving(false);
@@ -992,6 +1000,11 @@ export function DealWorkspace({
             </ul>
           </div>
         )}
+        {versionConflict && <Button variant="subtle" onClick={async () => {
+          if (!window.confirm("Загрузить текущую заявку и заменить введённые в этой карточке изменения?")) return;
+          try { replaceDeal(await api.get<Deal>("/deals/" + live.number)); setResetForm(n => n + 1); setError(null); }
+          catch (e) { setError(e instanceof Error ? e.message : "Не удалось загрузить заявку"); }
+        }}>Загрузить изменения коллеги</Button>}
         {changedOrder && <div role="status" className="space-y-2 text-sm text-amber-200">
           Состав заказа изменился, пока ты редактировал товары.
           <Button variant="subtle" onClick={() => { acceptWarehouseItems(changedOrder); setError(null); }}>Загрузить актуальные товары</Button>

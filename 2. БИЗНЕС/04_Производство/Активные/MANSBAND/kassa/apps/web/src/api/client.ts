@@ -101,6 +101,10 @@ async function requestOnce<T>(
   const token = getToken();
   if (token) headers["Authorization"] = `Bearer ${token}`;
 
+  const payload = body === undefined ? undefined : JSON.stringify(body);
+  if (payload && payload.length >= 10 * 1024 * 1024 && new Blob([payload]).size > 40 * 1024 * 1024) {
+    throw new ApiError(413, "Уменьшите размер фото в заявке");
+  }
   const ctrl = new AbortController();
   const cancel = () => ctrl.abort();
   if (signal?.aborted) cancel();
@@ -113,7 +117,7 @@ async function requestOnce<T>(
     res = await fetch(`${API_BASE}${path}`, {
       method,
       headers,
-      body: body !== undefined ? JSON.stringify(body) : undefined,
+      body: payload,
       signal: ctrl.signal,
       cache: "no-store",
       credentials: "same-origin",
@@ -251,7 +255,7 @@ export async function apiBlob(method: string, path: string, body?: unknown): Pro
 
 const reads = new Map<string, Promise<unknown>>();
 function read<T>(path: string, signal?: AbortSignal): Promise<T> {
-  if (signal || !/^\/(tasks|contacts\/local|users\/me\/day-store)(\?|$)/.test(path)) {
+  if (signal || !/^\/(tasks|users\/directory|contacts\/local|users\/me\/day-store)(\?|$)/.test(path)) {
     return request<T>("GET", path, undefined, signal);
   }
   const key = JSON.stringify([getToken(), path]);

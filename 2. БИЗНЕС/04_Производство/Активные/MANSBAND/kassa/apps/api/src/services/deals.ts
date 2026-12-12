@@ -5,6 +5,7 @@ import { db, sql as pg } from "../db/index.js";
 import { deals as dealsTable, amoMeta, users, tasks, auditLog } from "../db/schema.js";
 import * as amo from "../clients/amo.js";
 import {
+  dealEditVersion,
   boardFields,
   visibleLocalDeals,
   AMO_LEAD_FIELDS,
@@ -447,23 +448,33 @@ export async function markSync(
   return persist(updated);
 }
 
+export function assertEditVersion(deal: Deal, expected?: Record<string,string>) {
+  if (expected === undefined) return;
+  const current = dealEditVersion(deal);
+  const changed = Object.keys(current).filter(key => expected?.[key] !== current[key]);
+  if (changed.length) throw Object.assign(new Error("Заявка изменилась. Проверьте поля: " + changed.join(", ")), {statusCode:409});
+}
+
 export async function updateDealFields(
   ref: string,
   patch: Partial<Deal> & { reason?: string },
-  who: string
+  who: string,
+  expectedVersion?: Record<string,string>
 ): Promise<Deal | null> {
   const current = await resolve(ref);
   if (!current) return null;
-  return withOperationLock(`amo-sync:${current.amoLeadId ?? current.id}`, () => updateDealFieldsLocked(ref, patch, who));
+  return withOperationLock(`amo-sync:${current.amoLeadId ?? current.id}`, () => updateDealFieldsLocked(ref, patch, who, expectedVersion));
 }
 
 async function updateDealFieldsLocked(
   ref: string,
   patch: Partial<Deal> & { reason?: string },
-  who: string
+  who: string,
+  expectedVersion?: Record<string,string>
 ): Promise<Deal | null> {
   const deal = await resolve(ref);
   if (!deal) return null;
+  assertEditVersion(deal, expectedVersion);
   if(deal.moneyCancellation)throw Object.assign(new Error("По заявке подтверждена денежная отмена"),{statusCode:409});
   const { reason, ...fields } = patch;
   const nextStage = fields.stage ?? deal.stage;

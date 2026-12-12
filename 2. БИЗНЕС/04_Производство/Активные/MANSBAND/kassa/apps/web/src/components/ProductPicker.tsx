@@ -93,6 +93,7 @@ export function cartItemsDiscount(items: CartItem[]): number {
 }
 
 interface WarehouseStockLine {
+  unknown?: boolean; updatedAt?: string; reserveUnknown?: boolean;
   warehouseMsId: string;
   name: string;
   available: number;
@@ -101,6 +102,7 @@ interface WarehouseStockLine {
 }
 
 interface ProductStockResponse {
+  source?: "cache" | "mixed" | "live";
   productId: string;
   name: string;
   warehouses: WarehouseStockLine[];
@@ -409,6 +411,10 @@ export function ProductPicker({
   const [notice, setNotice] = useState<string | null>(null);
   const [moveOpen, setMoveOpen] = useState(false);
   const searchVersion = useRef(0);
+  const searchController = useRef<AbortController>();
+  const searchCache = useRef(new Map<string, {at: number; rows: Product[]}>());
+  const knownStock = useRef(new Map<string, ProductStockResponse>());
+  const stockVersion = useRef(0);
   const [hasMore, setHasMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [searchError, setSearchError] = useState("");
@@ -472,10 +478,16 @@ export function ProductPicker({
   }
 
   async function fetchHits(offset: number, version: number) {
+    const key = JSON.stringify([activeStore, q.trim(), offset]);
+    const cached = searchCache.current.get(key);
     try {
-      const rows = await api.getQuery<Product[]>("/catalog/search", {
+      const rows = cached && Date.now() - cached.at < 5000 ? cached.rows : await api.getQuery<Product[]>("/catalog/search", {
         q: q.trim(), store: activeStore, limit: SEARCH_PAGE_SIZE + 1, offset,
-      });
+      }, searchController.current?.signal);
+      if (!cached || rows !== cached.rows) {
+        searchCache.current.set(key, { at: Date.now(), rows });
+        if (searchCache.current.size > 32) searchCache.current.delete(searchCache.current.keys().next().value!);
+      }
       if (version !== searchVersion.current) return;
       const page = rows.slice(0, SEARCH_PAGE_SIZE);
       setFound(prev => offset ? [...prev, ...page] : page);
@@ -495,6 +507,7 @@ export function ProductPicker({
   // Поиск: при allowedFrom — только позиции исходной сделки; иначе каталог.
   useEffect(() => {
     const version = ++searchVersion.current;
+    searchController.current = new AbortController();
     setHasMore(false);
     setLoadingMore(false);
     setSearchError("");
@@ -532,15 +545,17 @@ export function ProductPicker({
     const timer = window.setTimeout(() => void fetchHits(0, version), 300);
     return () => {
       ++searchVersion.current;
+      searchController.current?.abort();
       window.clearTimeout(timer);
     };
-  }, [q, activeStore, allowedMap, allowedList, items]);
+  }, [q, activeStore, allowedMap, allowedList, allowedMap ? items : null]);
 
   function armReveal(productId: string) {
     watchRef.current = { productId, at: Date.now(), needs: true };
   }
 
   function addProduct(p: Product) {
+    if (p.warehouses?.length) knownStock.current.set(p.id, {productId:p.id, name:p.name, warehouses:p.warehouses, source:"cache"});
     if (allowedMap) {
       const entry = allowedMap.get(p.id);
       if (!entry) {
@@ -654,7 +669,9 @@ export function ProductPicker({
   }, [items]);
 
   async function openStockModal(it: CartItem) {
-    setStockModal({ productId: it.productId, name: it.name, loading: true, data: null, error: null });
+    const version = ++stockVersion.current;
+    const known = knownStock.current.get(it.productId);
+    setStockModal({ productId: it.productId, name: it.name, loading: true, data: known ?? null, error: null });
     if (USE_MOCK) {
       const p = PRODUCTS.find((x) => x.id === it.productId);
       setStockModal({
@@ -686,12 +703,18 @@ export function ProductPicker({
       return;
     }
     try {
-      const data = await api.get<ProductStockResponse>(`/catalog/${encodeURIComponent(it.productId)}/stock`);
+      const url = "/catalog/" + encodeURIComponent(it.productId) + "/stock";
+      if (!known) void api.get<ProductStockResponse>(url + "?cache=1").then(data => {
+        if (version === stockVersion.current && data.warehouses.length) setStockModal(prev => prev?.loading ? {...prev, data} : prev);
+      }).catch(() => {});
+      const data = await api.get<ProductStockResponse>(url);
+      if (version !== stockVersion.current) return;
+      knownStock.current.set(it.productId, data);
       const list = Array.isArray(data?.warehouses) ? data.warehouses : [];
       const wh =
         list.find((w) => w.name === warehouseName) ??
         list.find((w) => w.name.includes(activeStore.replace(/^На /, "")));
-      if (wh) setAvailableById((prev) => ({ ...prev, [it.productId]: wh.available }));
+      if (wh && !wh.unknown) setAvailableById((prev) => ({ ...prev, [it.productId]: wh.available }));
       setStockModal({
         productId: it.productId,
         name: it.name,
@@ -704,13 +727,7 @@ export function ProductPicker({
         err instanceof Error && err.message
           ? err.message
           : "Не удалось загрузить остатки";
-      setStockModal({
-        productId: it.productId,
-        name: it.name,
-        loading: false,
-        data: null,
-        error: msg,
-      });
+      if (version === stockVersion.current) setStockModal(prev => prev && {...prev, loading:false, error:msg});
     }
   }
 
@@ -1204,11 +1221,12 @@ export function ProductPicker({
 
       <Modal
         open={!!stockModal}
-        onClose={() => setStockModal(null)}
+        onClose={() => { stockVersion.current++; setStockModal(null); }}
         title={stockModal ? `Остатки · ${stockModal.name}` : "Остатки"}
         wide
       >
-        {stockModal?.loading && (
+        {stockModal?.data && (stockModal.loading || stockModal.data.source === "cache") && <div className="text-xs text-mute">По данным кассы{stockModal.loading ? " · уточняем" : ""}</div>}
+        {stockModal?.loading && !stockModal.data && (
           <div className="flex items-center gap-2 text-mute text-sm py-6 justify-center">
             <Loader2 size={16} className="animate-spin" /> Загрузка из МойСклад…
           </div>
@@ -1237,15 +1255,16 @@ export function ProductPicker({
                     >
                       <td className="py-2.5 pr-2 text-white break-words whitespace-normal">
                         {w.name}
+                        {w.updatedAt && <time className="block text-mute text-[11px]" dateTime={w.updatedAt}>{new Date(w.updatedAt).toLocaleString("ru-RU", { timeZone:"Europe/Moscow", day:"numeric", month:"numeric", hour:"2-digit", minute:"2-digit" })}</time>}
                         {isCurrent && (
                           <span className="ml-1.5 text-[11px] text-gold-soft whitespace-nowrap">текущий</span>
                         )}
                       </td>
                       <td className="py-2.5 px-1 text-right font-semibold text-emerald-300/90">
-                        {fmtQty(w.available)}
+                        {w.unknown ? "—" : fmtQty(w.available)}
                       </td>
-                      <td className="py-2.5 px-1 text-right text-mute-soft">{fmtQty(w.reserve)}</td>
-                      <td className="py-2.5 pl-1 text-right text-white">{fmtQty(w.stock)}</td>
+                      <td className="py-2.5 px-1 text-right text-mute-soft">{w.unknown || w.reserveUnknown ? "—" : fmtQty(w.reserve)}</td>
+                      <td className="py-2.5 pl-1 text-right text-white">{w.unknown ? "—" : fmtQty(w.stock)}</td>
                     </tr>
                   );
                 })}

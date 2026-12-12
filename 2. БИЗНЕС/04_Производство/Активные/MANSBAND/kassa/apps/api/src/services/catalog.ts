@@ -131,6 +131,7 @@ async function attachStock(rows: ProductRow[], storeName?: string): Promise<Prod
   for (const s of stockRows) {
     const qty = (Number(s.quantity)||0)-(transit.get(s.productMsId+":"+s.warehouseMsId)??0);
     const line = {
+      updatedAt: s.updatedAt.toISOString(), reserveUnknown: true,
       warehouseMsId: s.warehouseMsId,
       name: s.warehouseName || s.warehouseMsId,
       available: qty,
@@ -443,6 +444,7 @@ export async function getProductStockByWarehouses(
   const byId = new Map<string, WarehouseStockLine>();
   for (const s of knownStores) {
     byId.set(s.msId, {
+      unknown: true,
       warehouseMsId: s.msId,
       name: s.name,
       available: 0,
@@ -458,6 +460,7 @@ export async function getProductStockByWarehouses(
     fromCache = true;
     const qty = Number(s.quantity) || 0;
     byId.set(s.warehouseMsId, {
+      updatedAt: s.updatedAt.toISOString(), reserveUnknown: true,
       warehouseMsId: s.warehouseMsId,
       name: s.warehouseName || byId.get(s.warehouseMsId)?.name || s.warehouseMsId,
       available: qty,
@@ -487,6 +490,7 @@ export async function getProductStockByWarehouses(
         const stockQty = byStore.stock ?? 0;
         const reserve = byStore.reserve ?? 0;
         byId.set(whId, {
+          updatedAt: new Date().toISOString(),
           warehouseMsId: whId,
           name: byStore.name || byId.get(whId)?.name || whId,
           stock: stockQty,

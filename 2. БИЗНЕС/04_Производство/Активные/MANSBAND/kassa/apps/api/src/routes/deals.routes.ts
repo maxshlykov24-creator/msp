@@ -373,7 +373,8 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
     return withReturnLock(initial, () => withOperationLock(`deal-edit:${initial.id}`, async () => {
       const existing = await openDeal(ref, req.user.role);
       if (!existing) return reply.code(404).send({ message: "Заявка не найдена" });
-      const { expectedItems } = req.body as { expectedItems?: unknown };
+      const { expectedItems, expectedVersion } = req.body as { expectedItems?: unknown; expectedVersion?: Record<string,string> };
+      deals.assertEditVersion(existing, expectedVersion);
       if (parsed.data.items && expectedItems !== undefined && !isDeepStrictEqual(expectedItems, existing.items)) {
         return reply.code(409).send({ message: "Товары изменились в другой карточке. Обновите товары перед сохранением." });
       }
@@ -446,7 +447,7 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
         });
         if (until) parsed.data.reservedUntil = until;
       }
-      const updated = await deals.updateDealFields(ref, parsed.data, req.user.name);
+      const updated = await deals.updateDealFields(ref, parsed.data, req.user.name, expectedVersion);
       if (!updated) return reply.code(404).send({ message: "Заявка не найдена" });
       if (parsed.data.payments || updated.stage !== existing.stage) {
         Object.assign(updated, await sale.synchronizeFinancialDeal(updated, req.user.name));

@@ -1,3 +1,4 @@
+import { shortIdempotencyKey } from "./idempotency.js";
 import type { CartItem, Certificate, Deal, DealKind } from "./types.js";
 import { moscowTodayYmd } from "./constants.js";
 
@@ -229,4 +230,23 @@ export interface BoardPage {
   overdue: number;
   stages: string[];
   more: boolean;
+}
+
+const editGroups = {
+  "Этап": ["stage", "kind", "moneyCancellation"],
+  "Товары": ["items", "checkDiscount", "suitSurcharge"],
+  "Оплата": ["payments", "total", "paid", "tips", "saryBonus", "changePayouts", "returnPayouts", "returnStatus", "returnDestination"],
+  "Клиент": ["clientName", "clientPhone", "contactDeclined", "channel", "purpose", "saryPhone", "saryClient"],
+  "Сотрудник": ["consultant", "referredBy", "callManager"],
+  "Даты": ["actualUntil", "reservedUntil", "meetingDate", "approxMeetingDate", "rentalFrom", "rentalTo", "issueDate", "returnDate"],
+  "Компания": ["companyName", "managerName", "managerPhone", "atelierAmount", "deliveryAmount", "closingDocumentsRequired", "issued"],
+  "Комментарий": ["comment"],
+} satisfies Record<string, (keyof Deal)[]>;
+
+export function dealEditVersion(deal: Deal): Record<string, string> {
+  return Object.fromEntries(Object.entries(editGroups).map(([group, fields]) => {
+    const value = JSON.stringify(fields.map(k => deal[k]), (_, v) => v && typeof v === "object" && !Array.isArray(v)
+      ? Object.fromEntries(Object.keys(v).sort().map(key => [key, v[key]])) : v);
+    return [group, shortIdempotencyKey("v1", value)];
+  }));
 }

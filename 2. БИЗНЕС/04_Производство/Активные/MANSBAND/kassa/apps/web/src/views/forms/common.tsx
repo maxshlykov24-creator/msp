@@ -1313,12 +1313,16 @@ export function PhotoField({
   const galleryInput = useRef<HTMLInputElement>(null);
   const [busy, setBusy] = useState(false);
 
+  const [photoError, setPhotoError] = useState("");
   async function handleFiles(files: FileList | null) {
     if (!files || files.length === 0) return;
     setBusy(true);
     try {
-      const added = await filesToAttachments(files);
+      setPhotoError("");
+      const added = await filesToAttachments(files, photos);
       onChange([...photos, ...added]);
+    } catch (error) {
+      setPhotoError(error instanceof Error ? error.message : "Не удалось прочитать фото");
     } finally {
       setBusy(false);
     }
@@ -1334,6 +1338,7 @@ export function PhotoField({
         {label} {required && <span className="text-gold">*</span>}
       </div>
 
+      {photoError && <p role="alert" className="text-amber-300">{photoError}</p>}
       {photos.length > 0 && (
         <div className="flex flex-wrap gap-2 mb-3">
           {photos.map((p) => (

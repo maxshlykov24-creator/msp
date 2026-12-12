@@ -1,5 +1,6 @@
+import { api, ApiError, USE_MOCK } from "../../api/client";
 import { DatePicker } from "../../components/DatePicker";
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useStore } from "../../store";
 import { Card, Field } from "../../components/ui";
 import { ProductPicker, cartTotal, cartItemsDiscount } from "../../components/ProductPicker";
@@ -80,6 +81,17 @@ export function CertificateForm({
   const [delivery, setDelivery] = useState("");
 
   const [certNumber, setCertNumber] = useState("");
+  const [knownNumber, setKnownNumber] = useState("");
+  useEffect(() => {
+    if (USE_MOCK || digital || !/^\d{5,6}$/.test(certNumber)) return;
+    const controller = new AbortController();
+    api.get("/certificates/" + certNumber, controller.signal).then(() => {
+      if (!controller.signal.aborted) setKnownNumber(certNumber);
+    }).catch(error => {
+      if (!controller.signal.aborted && error instanceof ApiError && error.status === 404) setKnownNumber("");
+    });
+    return () => controller.abort();
+  }, [digital, certNumber]);
   const [receivedAt, setReceivedAt] = useState(todayStr());
   const [validUntil, setValidUntil] = useState(addYear(todayStr()));
 
@@ -115,7 +127,7 @@ export function CertificateForm({
       m.push(digital ? "Номер сертификата — нажмите «Сгенерировать»" : "Номер сертификата");
     } else if (!digital && !/^\d{5,6}$/.test(certNumber)) {
       m.push(digital ? "Номер сертификата: 6 цифр" : "Номер сертификата: 5–6 цифр");
-    } else if (!digital && certificates.some((c) => c.number === certNumber)) {
+    } else if (!digital && (knownNumber === certNumber || certificates.some((c) => c.number === certNumber))) {
       m.push("Номер сертификата уже используется");
     }
     if (!certNominal) m.push("Номинал сертификата");
@@ -129,7 +141,7 @@ export function CertificateForm({
     }
     m.push(...changeTipsMissing(paid, total, changeInfo, tips));
     return m;
-  }, [fee.missing, client, guest, certNumber, certNominal, digital, recipientPhone, photos.length, certificates, receivedAt, validUntil, stage, paid, total, changeInfo, tips]);
+  }, [fee.missing, client, guest, certNumber, certNominal, digital, recipientPhone, photos.length, knownNumber, certificates, receivedAt, validUntil, stage, paid, total, changeInfo, tips]);
 
   const canSave = missingRequired.length === 0;
 
