@@ -75,6 +75,7 @@ function ReviewDialog({row, admin, close, saved}: {
   return <Modal open title={"Сверка сертификата №" + row.number} onClose={() => {if (!busy) close();}}>
     <form className="space-y-4" onSubmit={submit}>
       <div className="rounded-lg border border-ink-700 p-3 whitespace-pre-line">{row.note.split("Сверка по источникам: ").at(-1) || "Сведений пока нет"}</div>
+      {/архив MANSBAND/i.test(row.note) && <a className="block underline" target="_blank" rel="noreferrer" href="https://docs.google.com/spreadsheets/d/1ix1fGpVxhn1TEaemM5xJIh9JEI7Wn0xynVPDeCMHzwg/edit">Открыть архив MANSBAND · лист «Сертификаты»</a>}
       {row.state === "reserved_new" && <p>Номер закреплён за незавершённым выпуском. Проверь номинал и оплату в исходной заявке.
         {row.amoLeadId && <a className="ml-2 underline" target="_blank" rel="noreferrer" href={"https://mansband.amocrm.ru/leads/detail/" + row.amoLeadId}>Открыть сделку</a>}</p>}
       {canSave && <>
