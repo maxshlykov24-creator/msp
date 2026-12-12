@@ -34,8 +34,8 @@ def stable_id(platform, account, scheme, external):
 
 def index(s):
     codes=defaultdict(set);skus=defaultdict(set);variants=defaultdict(set)
-    for i in s.scalars(select(Item).where(Item.kind=='garment')):
-        for code in i.barcodes: codes[str(code)].add(i.id)
+    for item_id,barcodes in s.execute(select(Item.id,Item.barcodes).where(Item.kind=='garment')):
+        for code in barcodes: codes[str(code)].add(item_id)
     for e in s.scalars(select(Entity).where(Entity.kind=='mapping')):
         d=e.data
         if d.get('state')!='unique':continue
@@ -49,9 +49,12 @@ def index(s):
         d=e.data;target=codes if d['identity_kind']=='barcode' else skus if d['identity_kind']=='ozon_sku' else variants
         target[d['value']].add(d['item_id'])
     # Fresh sales-verified identities include archived SKUs.
-    for e in s.scalars(select(Entity).where(Entity.kind=='sales_window')):
-        if e.data.get('platform')!='ozon' or not e.data.get('verified'):continue
-        for iid,matches in e.data.get('catalog_matches',{}).items():
+    # Sales windows also contain the full sales history. Only SKU links belong in this index.
+    links=select(Entity.data['catalog_matches']).where(
+        Entity.kind=='sales_window',Entity.data['platform'].as_string()=='ozon',
+        Entity.data['verified'].as_boolean().is_(True)).execution_options(yield_per=1)
+    for catalog_matches in s.scalars(links):
+        for iid,matches in (catalog_matches or {}).items():
             for c in matches:
                 for sku in c.get('skus',[]):skus[str(sku)].add(iid)
     return codes,skus,variants

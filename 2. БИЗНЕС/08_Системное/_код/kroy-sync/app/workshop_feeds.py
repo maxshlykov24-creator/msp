@@ -1,4 +1,5 @@
 """Read accepted workshop shipments. No marketplace or warehouse writes."""
+import fcntl
 import json
 import hashlib
 import os
@@ -317,27 +318,47 @@ def enqueue(s,month):
         if e.data.get('state') in ('queued','running') or (e.data.get('finished_at') and
                 now()-datetime.fromisoformat(e.data['finished_at'])<timedelta(minutes=1)):continue
         e.data={**e.data,'month':month,'source':source,'state':'queued','requested_at':now().isoformat(),
-                'retry_at':None,'retries':0,'error':None}
+                'retry_at':None,'retries':0,'interruptions':0,'error':None}
         e.version+=1
     return {'month':month}
 
 
-def run_next(engine,env):
+def run_next(engine,env,lock_path=None):
+    if lock_path is None:
+        return _run_next(engine,env,recover=False)
+    # The OS releases the lock if the worker dies. A running row left behind
+    # then belongs to an interrupted job, even if its lease is still fresh.
+    with open(lock_path,'a') as lock:
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        _run_next(engine,env,recover=True)
+
+
+def _run_next(engine,env,recover):
     with Session(engine) as s:
         pending=list(s.scalars(select(Entity).where(Entity.kind=='workshop_feed',
                      Entity.data['state'].as_string().in_(['queued','running']))))
         due=[e for e in pending if (e.data['state']=='queued' and
              (not e.data.get('retry_at') or datetime.fromisoformat(e.data['retry_at'])<=now())) or
-             (e.data['state']=='running' and now()-datetime.fromisoformat(e.data['started_at'])>timedelta(minutes=30))]
+             (e.data['state']=='running' and (recover or now()-datetime.fromisoformat(e.data['started_at'])>timedelta(minutes=30)))]
         if not due:return
         key=min(due,key=lambda e:(e.data['requested_at'],e.id)).id
     with transaction(engine) as s:
         e=s.get(Entity,key)
-        if e.data['state']=='running' and now()-datetime.fromisoformat(e.data['started_at'])<=timedelta(minutes=30):return
+        if e.data['state']=='running' and not recover and now()-datetime.fromisoformat(e.data['started_at'])<=timedelta(minutes=30):return
         if e.data['state'] not in ('running','queued'):return
+        if e.data.get('retry_at') and datetime.fromisoformat(e.data['retry_at'])>now():return
         month,source=e.data['month'],e.data['source']
         retries=e.data.get('retries',0)
-        run=now().isoformat();e.data={**e.data,'state':'running','started_at':run,'retry_at':None,'error':None};e.version+=1
+        interruptions=e.data.get('interruptions',0)+int(e.data['state']=='running')
+        if interruptions>2:
+            e.data={**e.data,'state':'error','finished_at':now().isoformat(),
+                    'error':'Загрузка прервалась повторно. Повтори загрузку или внеси приёмки по актам.'}
+            e.version+=1
+            return
+        run=now().isoformat();e.data={**e.data,'state':'running','started_at':run,'retry_at':None,'error':None,'interruptions':interruptions};e.version+=1
     try:
         snapshot=read_source(engine,month,source,env)
         result={'state':'partial' if snapshot['issues'] else 'ready','snapshot':snapshot,'verified_at':now().isoformat(),'error':None}

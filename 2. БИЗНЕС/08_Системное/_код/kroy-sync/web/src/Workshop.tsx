@@ -1,5 +1,5 @@
 import React,{useEffect,useState} from 'react';
-import {Choice,HelpTip,DialogFrame,confirmAction} from './UI';
+import {Choice,DialogFrame,confirmAction} from './UI';
 import {DatePicker} from './DatePicker';
 import {ProductPicker} from './ProductPicker';
 
@@ -10,27 +10,29 @@ const rub=(v:any)=>v==null?'—':Number(v).toLocaleString('ru-RU',{style:'curren
 const today=()=>new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Moscow'}).format(new Date());
 const receiptSource=(r:Row)=>[r.platform==='wb'?'WB':'Ozon',r.scheme?.toUpperCase()].filter(Boolean).join(' ');
 
-export function Workshop({api,items}:{api:(url:string,body?:any)=>Promise<any>;items:Row[]}){
+export function Workshop({api,items,refreshRequest,onRead}:{api:(url:string,body?:any)=>Promise<any>;items:Row[];refreshRequest:number;onRead:()=>void}){
  const [month,setMonth]=useState(today().slice(0,7)),[data,setData]=useState<Row|null>(null),[form,setForm]=useState<Row|null>(null);
- const [error,setError]=useState(''),[busy,setBusy]=useState(false),[revision,refresh]=useState(0),[limit,setLimit]=useState(50);
+ const [error,setError]=useState(''),[readError,setReadError]=useState(''),[busy,setBusy]=useState(false),[revision,refresh]=useState(0),[limit,setLimit]=useState(50);
+ useEffect(()=>{setData(null);setError('');setForm(null);setLimit(50)},[month]);
  useEffect(()=>{
   let here=true,timer:ReturnType<typeof setTimeout>|undefined;
-  setData(null);setError('');setLimit(50);
+  setReadError('');
   async function load(){
    try{
     const report=await api('workshop/'+month);
     if(!here)return;
-    setData(report);
+    setData(report);setReadError('');onRead();
     if(report.sources?.some((s:Row)=>['queued','running'].includes(s.state)))timer=setTimeout(load,5000);
-   }catch(e){if(here)setError((e as Error).message)}
+   }catch(e){if(here)setReadError((e as Error).message)}
   }
   if(month)void load();
   return()=>{here=false;clearTimeout(timer)}
- },[month,revision]);
+ },[month,revision,refreshRequest]);
  const name=(id:string)=>items.find(i=>i.id===id)?.name||id;
  function patch(k:string,v:string){setForm(f=>f?{...f,[k]:v,op:crypto.randomUUID()}:null)}
- function add(kind='receipt',item_id='',effective_date=month===today().slice(0,7)?today():month+'-01'){
-  setError('');setForm({kind,platform:'wb',scheme:'fbo',channel:'wb-fbo',basis:'manual',units:'',item_id,effective_date,reference:'',amount:'',quantity:'',unidentified_quantity:'0',op:crypto.randomUUID()});
+ function add(kind='receipt',item_id='',effective_date=month===today().slice(0,7)?today():month+'-01',channel='wb-fbo'){
+  const [platform,scheme]=channel.split('-');
+  setError('');setForm({kind,platform,scheme,channel,basis:'manual',units:'',item_id,effective_date,reference:'',amount:'',quantity:'',unidentified_quantity:'0',op:crypto.randomUUID()});
  }
  async function send(command:'record'|'close'|'refresh'){
   if(busy)return;
@@ -53,15 +55,18 @@ export function Workshop({api,items}:{api:(url:string,body?:any)=>Promise<any>;i
  }
  return <div className="stock-edit-stack"><div className="toolbar workshop-toolbar">
   <label>Расчётный месяц<DatePicker label="Расчётный месяц" type="month" value={month} onChange={setMonth}/></label>
-  {data&&!data.closed&&<><button disabled={busy||processing||month>today().slice(0,7)} onClick={()=>void send('refresh')}>{processing?'Загружаются отгрузки…':'Загрузить отгрузки'}</button>
+  {data&&!data.closed&&<><button disabled={busy||processing||month>today().slice(0,7)} onClick={()=>void send('refresh')}>{processing?'Загрузка приёмок…':'Загрузить отгрузки'}</button>
   <button className="secondary" disabled={busy} onClick={()=>add()}>Добавить запись</button></>}
  </div>{!form&&error&&<div className="error" role="alert">{error}</div>}
+ {readError&&<div className="error" role="alert">Не удалось обновить расчёт. {readError} <button className="secondary" onClick={()=>refresh(v=>v+1)}>Повторить чтение</button></div>}
+ {!data&&!readError&&<p className="muted" role="status">{month?'Открываю расчёт…':'Выбери расчётный месяц'}</p>}
  {data&&<><section className="panel workshop-summary">
   <h2>{data.closed?'Закрытый расчёт':'Расчёт за месяц'}</h2>
-  <dl>{[['Начислено по строкам со ставкой',rub(data.accrued)],['Авансы',rub(data.totals.advance)],['Оплачено',rub(data.totals.payment)],['Корректировки',rub(data.totals.correction)],['Остаток к оплате за месяц',rub(data.monthly_due)],['Начальное сальдо',data.entries.some((e:Row)=>e.kind==='opening')?rub(data.totals.opening):'Не задано']].map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
-  <div className="help-heading"><strong>Осталось к оплате с учётом сальдо {rub(data.balance)}</strong>{issues.length>0&&<HelpTip label="Что нужно для расчёта"><ul>{issues.map(p=><li key={p}>{p}</li>)}</ul></HelpTip>}</div>
+  <dl>{[['Начислено по строкам со ставкой',rub(missing.size && !receipts.some(r=>r.rate!=null&&Number(r.quantity)>0)?null:data.accrued)],['Авансы',rub(data.totals.advance)],['Оплачено',rub(data.totals.payment)],['Корректировки',rub(data.totals.correction)],['Остаток к оплате за месяц',rub(data.monthly_due)],['Начальное сальдо',data.entries.some((e:Row)=>e.kind==='opening')?rub(data.totals.opening):'Не задано']].map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl>
+  <strong>Осталось к оплате с учётом сальдо {rub(data.balance)}</strong>
+  {issues.length>0&&<details open><summary>Что нужно для расчёта</summary><ul>{issues.map(p=><li key={p}>{p}</li>)}</ul></details>}
  </section>
- {sources.length>0&&<section className="panel"><h3>Приёмки площадок</h3><div className="table-wrap"><table><thead><tr><th>Источник</th><th>Принято по распознанным изделиям, шт.</th><th>Безличка по акту, шт.</th><th>Проверка</th></tr></thead><tbody>{sources.map(s=><tr key={s.source}><td>{s.title}</td><td>{s.units??'—'}</td><td>{s.unidentified??'—'}</td><td>{states[s.state]}{s.basis==='manual'&&<div>По внесённым актам · {s.reference}</div>}{s.error&&<div>{s.error}</div>}{Object.entries(s.issues||{}).map(([label,count])=><div key={label}>{label}: {String(count)}</div>)}{s.at&&<small> Данные от {new Date(s.at).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})} МСК</small>}</td></tr>)}</tbody></table></div></section>}
+ {sources.length>0&&<section className="panel"><h3>Приёмки площадок</h3>{processing&&<p role="status">Источников в очереди или в работе: {sources.filter(s=>['queued','running'].includes(s.state)).length} из {sources.length}. Данные обновляются автоматически.</p>}<div className="table-wrap"><table><thead><tr><th>Источник</th><th>Принято по распознанным изделиям, шт.</th><th>Безличка по акту, шт.</th><th>Проверка</th></tr></thead><tbody>{sources.map(s=><tr key={s.source}><td>{s.title}</td><td>{s.units??'—'}</td><td>{s.unidentified??'—'}</td><td>{states[s.state]}{s.basis==='manual'&&<div>По внесённым актам · {s.reference}</div>}{s.error&&<div>{s.error}</div>}{Object.entries(s.issues||{}).map(([label,count])=><div key={label}>{label}: {String(count)}</div>)}{['error','partial'].includes(s.state)&&!data.closed&&<div className="actions"><button className="secondary" onClick={()=>add('receipt','',undefined,s.source)}>Внести приёмку</button><button className="secondary" onClick={()=>add('source_check','',undefined,s.source)}>Сверить по актам</button></div>}{s.at&&<small> Данные от {new Date(s.at).toLocaleString('ru-RU',{timeZone:'Europe/Moscow'})} МСК</small>}</td></tr>)}</tbody></table></div></section>}
  {missing.size>0&&!data.closed&&<details className="panel"><summary>Нужна ставка пошива · {missing.size} поз.</summary>{Array.from(missing).map(([id,day])=><div className="toolbar" key={id}><span>{name(id)} · с {day}</span><button className="secondary" onClick={()=>add('rate',id,day)}>Внести ставку</button></div>)}</details>}
  {receipts.length>0&&<section className="panel"><h3>Изделия в расчёте</h3><div className="table-wrap"><table><thead><tr><th>Дата</th><th>Площадка</th><th>Акт или отправление</th><th>Изделие</th><th>К начислению, шт.</th><th>Ставка</th><th>Начислено</th></tr></thead><tbody>{receipts.slice(0,limit).map(r=><tr key={r.id}><td>{r.effective_date}</td><td>{receiptSource(r)}</td><td>{r.reference}</td><td>{name(r.item_id)}</td><td>{r.quantity}</td><td>{rub(r.rate)}</td><td>{rub(r.accrual)}</td></tr>)}</tbody></table></div>{receipts.length>limit&&<button className="secondary" onClick={()=>setLimit(limit+100)}>Показать ещё</button>}</section>}
  <section className="panel"><h3>Внесённые записи</h3><div className="table-wrap"><table><thead><tr><th>Дата</th><th>Основание</th><th>Вид</th><th>Изделие</th><th>Количество к начислению</th><th>Сумма</th></tr></thead><tbody>{data.entries.slice().sort((a:Row,b:Row)=>b.effective_date.localeCompare(a.effective_date)).map((r:Row)=><tr key={r.id}><td>{r.effective_date}</td><td>{r.reference}</td><td>{kinds[r.kind]}</td><td>{r.item_id?name(r.item_id):'—'}</td><td>{r.quantity??'—'}{Number(r.unidentified_quantity)>0&&<small> · исключено {r.unidentified_quantity}</small>}</td><td>{rub(r.amount??receipts.find(x=>x.id===r.id)?.accrual)}</td></tr>)}</tbody></table></div></section>
