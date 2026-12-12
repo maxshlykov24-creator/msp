@@ -208,9 +208,8 @@ def stage_link(call, lookup, notes):
     return evidence
 
 
-def run_period(db, provider, crm, owner, first, last, apply):
+def run_period(db, records, crm, first, last, apply):
     start, end = midnight(first), midnight(last + dt.timedelta(days=1))
-    records = history(provider, owner, start - dt.timedelta(hours=1), end + dt.timedelta(hours=1))
     matched, extra = match_notes(records, native_notes(crm, start - dt.timedelta(hours=1), end + dt.timedelta(hours=1)))
     lookup = LeadLookup(crm)
     counts = defaultdict(Counter)
@@ -289,8 +288,10 @@ def main():
     parser.add_argument("--from-day", type=dt.date.fromisoformat)
     parser.add_argument("--through", type=dt.date.fromisoformat)
     parser.add_argument("--apply", action="store_true")
+    parser.add_argument("--input-history", action="store_true",
+                        help="Read a completed operator export on stdin instead of reading API credentials")
     args = parser.parse_args()
-    credentials = json.load(sys.stdin)
+    payload = json.load(sys.stdin)
     yesterday = dt.datetime.now(MSK).date() - dt.timedelta(days=1)
     with get_engine().connect() as lock:
         if not lock.scalar(text("SELECT pg_try_advisory_lock(95530803, -1)")):
@@ -302,15 +303,25 @@ def main():
                 first = args.from_day or (min(last, dt.date.fromisoformat(json.loads(state.value)["through"])) if state else last)
                 if first > last or last > yesterday:
                     raise ValueError("Expected completed Moscow days")
-                auth = provider.post("/oauth/token", data={"grant_type": "client_credentials",
-                                     "client_id": credentials["client_id"], "client_secret": credentials["client_secret"]})
-                auth.raise_for_status()
-                provider.headers["Authorization"] = "Bearer " + auth.json()["access_token"]
-                owner = int(json_get(provider, "/api/ver1.0/user/")["client_id"])
+                if args.input_history:
+                    if (payload["from_day"] != str(first) or payload["through"] != str(last)
+                            or payload.get("complete") is not True):
+                        raise ValueError("Journal period or completeness mismatch")
+                    records = {r["call_uuid"].lower(): r for r in payload["records"]}
+                    if len(records) != len(payload["records"]):
+                        raise ValueError("Duplicate operator ID")
+                else:
+                    auth = provider.post("/oauth/token", data={"grant_type": "client_credentials",
+                                         "client_id": payload["client_id"], "client_secret": payload["client_secret"]})
+                    auth.raise_for_status()
+                    provider.headers["Authorization"] = "Bearer " + auth.json()["access_token"]
+                    owner = int(json_get(provider, "/api/ver1.0/user/")["client_id"])
+                    records = history(provider, owner, midnight(first) - dt.timedelta(hours=1),
+                                      midnight(last + dt.timedelta(days=1)) + dt.timedelta(hours=1))
                 token = get_valid_access_token(db)
                 with httpx.Client(base_url=api_base(get_settings()), headers={"Authorization": "Bearer " + token},
                                   timeout=30) as crm:
-                    run_period(db, provider, crm, owner, first, last, args.apply)
+                    run_period(db, records, crm, first, last, args.apply)
                 if args.apply and not args.from_day:
                     save_state(db, "ct_cdr_check", {"through": last.isoformat()})
                     db.commit()

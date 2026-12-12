@@ -589,15 +589,15 @@ def handover_script(api):
         return {'handler':'send_external_message','params':{
             'message':{'type':'external','text':text},
             'recipient':{'type':'main_contact','way_of_communication':'last_active'},
-            'channels':[{'id':IG}], 'on_error':{'handler':'goto','params':{'step':2,'type':'question'}}}}
-    stop={'handler':'finish','params':{}}
+            'channels':[{'id':IG}], 'on_error':{'handler':'goto','params':{'step':1,'type':'question'}}}}
+    finish={'handler':'goto','params':{'step':2,'type':'finish'}}
     note={'handler':'action','params':{'name':'add_note','params':{
         'element_type':2,'note_type':4,'text':IG_REFUSAL}}}
     branches=[{'handler':'condition','params':{'term1':'{{contact.first_name}}','term2':'',
               'operation':op,'result':[send(text)]}} for op,text in
               [('!=',body),('=',message_text(api))]]
-    return [{'question':branches+[{'handler':'goto','params':{'step':1,'type':'question'}}]},
-            {'question':[stop]},{'question':[note,stop]}]
+    return {'0':{'question':branches+[finish]},'1':{'question':[note,finish]},
+            '2':{'finish':[]},'conversation':False}
 
 
 def handover_pilot(api, lid, cid, channel, pilot_id):

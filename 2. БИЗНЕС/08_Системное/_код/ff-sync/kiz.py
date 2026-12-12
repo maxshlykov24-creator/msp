@@ -291,6 +291,10 @@ def _ozon_exemplar(ex):
     """Представление экземпляра для set и для сравнения повторного чтения."""
     body = {k: ex[k] for k in ("exemplar_id", "weight", "gtd", "rnpt", "is_gtd_absent", "is_rnpt_absent")
             if ex.get(k) is not None}
+    known = {"exemplar_id", "weight", "gtd", "rnpt", "is_gtd_absent", "is_rnpt_absent",
+             "marks", "imei", "jw_uin", "seal_number", "mandatory_mark"}
+    if any(k not in known and v not in (None, "", [], False) for k, v in ex.items()):
+        raise KizError("В Ozon появился дополнительный реквизит экземпляра. Сверь данные в кабинете.")
     marks = []
     for m in ex.get("marks") or []:
         if not isinstance(m, dict) or not m.get("mark_type") or not isinstance(m.get("mark"), str) or not m["mark"]:
@@ -319,7 +323,7 @@ def _ozon_fields_note(prod, body):
         "is_imei_needed": "imei" in marks,
         "is_seal_number_needed": "seal_number" in marks,
     }
-    absent = [field for field, value in prod.items() if value is True and field.endswith("_needed")
+    absent = [field for field, value in prod.items() if value is True and field.endswith(("_needed", "_required"))
               and field != "is_mandatory_mark_needed" and not fields.get(field)]
     return "Заполни реквизиты экземпляра в Ozon: " + ", ".join(absent) if absent else ""
 

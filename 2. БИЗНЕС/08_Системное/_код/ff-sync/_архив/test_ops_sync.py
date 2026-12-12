@@ -129,6 +129,37 @@ class ExchangeRecovery(unittest.TestCase):
         with self.assertRaises(ValueError):
             ships.ozon_exemplar_marks(row, items)
 
+    def test_order_lost_reply_reconciles_without_second_post(self):
+        import uuid, requests
+        db.init_db()
+        with db.connect() as con:
+            con.execute("insert into clients(id,code,name) values (3,'MS','Readback')")
+            con.execute("insert into cabinets(id,client_id,marketplace,active) values (3,3,'ozon',1)")
+        oid = str(uuid.uuid4())
+        client = {"id":3, "ms_org_id":"org", "ms_counterparty_id":"agent", "ms_store_id":"store"}
+        cab = {"id":3,"name":"oz","marketplace":"ozon"}
+        args = (client, cab, "fbs", "post", [{"qty":2,"product_id":"p"}], "post", "2026-12-12", "status", "2026-12-12")
+        with patch.object(orders,"project_id",return_value=None), patch.object(orders,"order_attrs",return_value=[]), \
+             patch.object(orders,"ms_headers",return_value={}), patch.object(orders,"find_ms_order",side_effect=[None,oid]), \
+             patch.object(orders,"req",side_effect=requests.Timeout("lost")) as post, \
+             patch.object(orders,"verify_ms_order") as verify:
+            with self.assertRaises(requests.Timeout):
+                orders.create_order(*args)
+            self.assertFalse(orders.already_ok(3,"post"))
+            self.assertEqual(orders.create_order(*args)[0],oid)
+            self.assertEqual(post.call_count,1)
+            self.assertEqual(verify.call_args.args[1]["syncId"],post.call_args.kwargs["json"]["syncId"])
+            self.assertTrue(orders.already_ok(3,"post"))
+
+    def test_split_readback_rejects_wrong_child_sku(self):
+        import pack
+        state = {"posting":"p", "numbers":["c1","c2"], "packages":[{"products":[{"product_id":i,"quantity":1}]} for i in (1,2)], "marks":[]}
+        def child(headers,kind,posting,strict):
+            return {"posting_number":posting, "parent_posting_number":"p", "status":"awaiting_deliver",
+                    "products":[{"sku":1,"offer_id":"A","quantity":1}]}
+        with patch.object(ships,"pull_ozon_get",side_effect=child), self.assertRaises(pack.PackError):
+            pack.verify_split({"client_id_ext":"1","token":"test"},state)
+
     def test_ms_search_rejects_ambiguous_or_incomplete_match(self):
         for payload in ({}, {"rows":[],"meta":{"size":1}}, {"rows":[{},{}],"meta":{"size":2}},
                         {"rows":[{"id":"other","externalCode":"wrong"}],"meta":{"size":1}}):

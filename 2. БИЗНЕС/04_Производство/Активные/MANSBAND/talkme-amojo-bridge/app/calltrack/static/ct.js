@@ -82,8 +82,8 @@
     return digits.length >= 10 ? digits.slice(-10) : "";
   }
 
-  function pageUtm() {
-    var q = new URLSearchParams(location.search);
+  function pageUtm(search) {
+    var q = new URLSearchParams(search === undefined ? location.search : search);
     var keys = ["utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term", "yclid"];
     var out = {};
     for (var i = 0; i < keys.length; i++) {
@@ -99,7 +99,8 @@
   try {
     var stored = JSON.parse(window.sessionStorage.getItem(landingKey) || "null");
     var internal = document.referrer && new URL(document.referrer).origin === location.origin;
-    if (internal && stored && Date.now() - stored.at < 1800000 && !Object.keys(pageUtm()).length) {
+    if (internal && stored && stored.at <= Date.now() && Date.now() - stored.at < 1800000 &&
+        new URL(stored.url).origin === location.origin && !Object.keys(pageUtm()).length) {
       landing = stored;
     }
     window.sessionStorage.setItem(landingKey, JSON.stringify(landing));
@@ -203,7 +204,13 @@
       visitId = data.visit_id;
       setCookie("ct_visit", String(data.visit_id));
       setCookie("roistat_visit", String(data.visit_id));
-      window.ctVisit = { visit_id: data.visit_id, utm: pageUtm() };
+      var landingTags = pageUtm();
+      try { landingTags = pageUtm(new URL(landing.url).search); } catch (e) {}
+      window.ctVisit = { visit_id: data.visit_id, utm: landingTags };
+      try {
+        var pending = JSON.parse(window.sessionStorage.getItem(landingKey) || "null");
+        if (pending && pending.at === landing.at && pending.url === landing.url) window.sessionStorage.removeItem(landingKey);
+      } catch (e) {}
     }
     if (data.number && data.display) {
       current = data;

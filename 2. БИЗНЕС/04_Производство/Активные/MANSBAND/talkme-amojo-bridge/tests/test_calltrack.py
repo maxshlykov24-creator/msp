@@ -1857,3 +1857,68 @@ def test_chat_tracking_failure_keeps_durable_job_retryable(monkeypatch):
     monkeypatch.setattr(main,'apply_tracking_to_lead',lambda *args,**kw:{'ok':False})
     main._enqueue_amo_lead_jobs([123]);main._run_amo_lead_jobs()
     with _db() as db:assert json.loads(db.get(KvState,'ct_lead_job:123').value)['status']=='retry'
+
+
+
+def test_operator_journal_recovers_one_call_and_late_native_hook(metrika_settings):
+    import datetime as dt
+    import json
+    from app.calltrack.models import Assignment, CallEvent, PoolNumber, Visit
+    from app.calltrack.telphin import ingest
+    from app.models import KvState
+
+    now = dt.datetime.now(dt.timezone.utc)
+    uuid = "ab" * 16
+    with _db() as db:
+        visit = Visit(ym_uid="123456789", landing_url="https://mansband.ru/contact")
+        number = PoolNumber(kind="pool", number="9310000101")
+        db.add_all([visit, number])
+        db.flush()
+        db.add(Assignment(visit_id=visit.id, number_id=number.id, started_at=now-dt.timedelta(minutes=1),
+                          last_seen_at=now, expires_at=now+dt.timedelta(minutes=4)))
+        db.flush()
+        raw = {"call_id": uuid, "called": number.number, "caller": "9310000202", "started_at": now.isoformat()}
+        row = ingest(db, raw, from_history=True)
+        db.commit()
+        assert row.status == "cdr_review" and row.visit_id == visit.id and row.result["from_history"]
+        again = ingest(db, {**raw, "call_id": uuid.upper()}, from_history=True)
+        assert again.id == row.id
+        native = {"EventType": "dial-in", "CallFlow": "in", "CallID": uuid.upper(),
+                  "CalledDID": number.number, "CallerIDNum": raw["caller"], "EventTime": int(now.timestamp()*1000000)}
+        assert ingest(db, native).id == row.id
+        db.commit()
+        assert db.query(CallEvent).count() == 1
+        states = db.query(KvState).filter(KvState.key.like("ct_metrika:%")).all()
+        assert len(states) == 1 and json.loads(states[0].value)["status"] == "pending"
+        assert row.raw["EventType"] == "dial-in"
+
+
+def test_operator_notes_resolve_by_leg_and_leave_conflicts_unmatched():
+    from app.calltrack.cdr import match_notes
+    first, second, leg = "ab"*16, "cd"*16, "ef"*16
+    records = {first: {"cdr": [{"record_uuid": "123456-"+leg}]}, second: {"cdr": []}}
+    note = {"time": 1}
+    matches, extra = match_notes(records, {"999999-"+leg: note})
+    assert matches[first] == [note] and not extra
+    records[second]["cdr"] = [{"record_uuid": leg}]
+    matches, extra = match_notes(records, {"999999-"+leg: note})
+    assert not matches and extra == [note]
+
+
+def test_cdr_nearby_goal_is_reviewed_not_reposted(metrika_settings):
+    import json
+    from app.calltrack.metrika import enqueue_call
+    from app.calltrack.models import CallEvent
+    from app.models import KvState
+    with _db() as db:
+        call, visit = _metrika_call(db)
+        assert enqueue_call(db, call)
+        recovered = CallEvent(call_id="12"*16, called=call.called, started_at=call.started_at,
+                              raw={}, visit_id=visit.id, number_kind="pool",
+                              result={**call.result, "from_history": True})
+        db.add(recovered)
+        db.flush()
+        assert enqueue_call(db, recovered)
+        state = db.query(KvState).filter(KvState.key.endswith(":"+str(recovered.id))).one()
+        assert json.loads(state.value)["reason"] == "review_nearby_conversion"
+

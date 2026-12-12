@@ -202,6 +202,11 @@ def create_order(client, cab, kind, ext_id, positions, posting, ship_date, statu
             oid = find_ms_order(ext_code)
             existing = bool(oid)
             if not oid:
+                with closing(connect()) as conn:
+                    closed = conn.execute("SELECT max(period_to) FROM invoices WHERE client_id=? AND coalesce(ms_invoice_id,'')!=''", (client["id"],)).fetchone()[0]
+                source_day = str(moment or ship_date or "")[:10]
+                if closed and (not source_day or source_day <= closed):
+                    raise OrderConflict("Заказ относится к выставленному периоду. Нужна отдельная сверка.")
                 upsert_order_log(cab["id"], ext_id, None, "передача", "", now_iso())
                 r = req("POST", MS_BASE + "/entity/customerorder", headers=ms_headers(), json=payload, retry_safe=False)
                 if r.status_code not in (200, 201):
@@ -287,8 +292,10 @@ def pull_wb_fbs(token, date_from, strict=False, on_new=None):
             raise RuntimeError('WB FBS: неполный ответ, список заданий отсутствует')
         batch = data.get("orders") or []
         for order in batch:
-            ext = str(order.get("id") or "")
-            if ext and ext in seen:
+            ext = str(order.get("id") or "") if isinstance(order, dict) else ""
+            if not ext.isdigit() or int(ext) <= 0:
+                raise RuntimeError("WB FBS: у задания отсутствует идентификатор")
+            if ext in seen:
                 continue
             seen.add(ext)
             out.append(order)
@@ -437,6 +444,22 @@ def moment_of(raw):
     return text
 
 
+def eligible_wb_orders(client, cab, orders):
+    from shipments_pull import wb_statuses
+    from statuses import CANCELLED, WB_STATUS, WB_SUPPLIER, wb_group
+    scoped = filter_wb_fbs(client, orders)
+    candidates = [str(o["id"]) for o in scoped if not already_ok(cab["id"], str(o["id"]))]
+    if not candidates:
+        return scoped
+    states = wb_statuses(cab["token"], candidates, strict=True)
+    if set(candidates) != set(states):
+        raise RuntimeError("WB не подтвердил статусы заданий перед записью в МойСклад")
+    if any(state["supplier"] not in WB_SUPPLIER or state["wb"] not in WB_STATUS for state in states.values()):
+        raise RuntimeError("WB вернул неизвестный статус задания перед записью в МойСклад")
+    excluded = {ext for ext, state in states.items() if wb_group(state["supplier"], state["wb"]) == CANCELLED}
+    return [o for o in scoped if str(o["id"]) not in excluded]
+
+
 def handle_wb_fbs(client, cab, orders):
     orders = filter_wb_fbs(client, orders)
     n = 0
@@ -454,7 +477,7 @@ def handle_wb_fbs(client, cab, orders):
             article=order.get("article"),
         )
         if not pid:
-            upsert_order_log(cab["id"], ext_id, None, "нет товара", "", now_iso())
+            upsert_order_log(cab["id"], ext_id, None, "нет товара", "Нет подтверждённого соответствия для артикула " + str(order.get("article") or ""), now_iso())
             continue
         oid, msg = create_order(
             client,
@@ -488,7 +511,7 @@ def handle_wb_fbo(client, cab, orders):
             article=order.get("supplierArticle"),
         )
         if not pid:
-            upsert_order_log(cab["id"], ext_id, None, "нет товара", "", now_iso())
+            upsert_order_log(cab["id"], ext_id, None, "нет товара", "Нет подтверждённого соответствия для артикула " + str(order.get("supplierArticle") or ""), now_iso())
             continue
         oid, msg = create_order(
             client,
@@ -558,6 +581,68 @@ def run(client_id=None, blocking=True):
         return _run(client_id)
 
 
+def update_order_backlog(client, cab, kind, rows):
+    """Сохраняем только необходимые поля задания. Из очереди убираем подтверждённые и отменённые."""
+    key = "order-backlog:%s:%s" % (cab["id"], kind)
+    queue = json.loads(get_setting(key) or "{}")
+    live = {str(r.get("posting_number") or r.get("srid") or r.get("id")) for r in rows}
+    good = set()
+    with closing(connect()) as conn:
+        ids = list(live)
+        for start in range(0, len(ids), 300):
+            chunk = ids[start:start + 300]
+            holes = ",".join("?" for _ in chunk)
+            good.update(r[0] for r in conn.execute("SELECT ext_order_id FROM orders_log WHERE cabinet_id=? AND "
+                        "result='ok' AND coalesce(ms_order_id,'')!='' AND ext_order_id IN (" + holes + ")", [cab["id"], *chunk]))
+        last_invoice = conn.execute(
+            "SELECT max(period_to) FROM invoices WHERE client_id=? AND coalesce(ms_invoice_id,'')!=''",
+            (client["id"],)).fetchone()[0] or ""
+        for row in rows:
+            ext = str(row.get("posting_number") or row.get("srid") or row.get("id"))
+            if ext in good:
+                queue.pop(ext, None)
+                continue
+            if cab["marketplace"] == "wb" and kind == "fbs":
+                data = {k:row[k] for k in ("id","chrtId","skus","article","createdAt","warehouseId") if k in row}
+            else:
+                data = {}
+            before = queue.get(ext, {})
+            stamp = row.get("createdAt") or row.get("in_process_at") or row.get("date") or before.get("date") or ""
+            queue[ext] = {"date":stamp[:10], "data":data}
+    # Сохраняем результат до любых дальнейших запросов. В старые выставленные периоды автомат не пишет.
+    set_setting(key, json.dumps(queue, ensure_ascii=False))
+    if kind == "fbs" or cab["marketplace"] == "ozon":
+        eligible = [(ext, rec) for ext, rec in queue.items() if ext not in live and rec["date"] > last_invoice]
+        cursor_key = key + ":cursor"
+        last = get_setting(cursor_key) or ""
+        ordered = sorted(eligible, key=lambda pair: (pair[0] <= last, pair[0]))
+        for ext, rec in ordered[:10]:
+            set_setting(cursor_key, ext)
+            if already_ok(cab["id"], ext):
+                queue.pop(ext)
+                continue
+            if cab["marketplace"] == "ozon":
+                from shipments_pull import pull_ozon_get
+                headers = ozon_headers(cab["client_id_ext"], cab["token"])
+                post = pull_ozon_get(headers, kind, ext, strict=True)
+                if post.get("posting_number") != ext or not post.get("status"):
+                    raise RuntimeError("Ozon не подтвердил номер или статус при повторной обработке заказа")
+                if post["status"] in ("cancelled", "canceled") or not ozon_fbs_served(client, kind, post):
+                    queue.pop(ext)
+                    continue
+                handle_ozon(client, cab, kind, [post])
+            else:
+                batch = eligible_wb_orders(client, cab, [rec["data"]])
+                if not batch:
+                    queue.pop(ext)
+                    continue
+                handle_wb_fbs(client, cab, batch)
+            if already_ok(cab["id"], ext):
+                queue.pop(ext)
+    set_setting(key, json.dumps(queue, ensure_ascii=False))
+    return len(queue)
+
+
 def _run(client_id=None):
     ensure_projects()
     created = 0
@@ -579,11 +664,18 @@ def _run(client_id=None):
                     pull, handle = (pull_wb_fbs, handle_wb_fbs) if kind == "fbs" else (pull_wb_fbo, handle_wb_fbo)
                     window = since_days(3)
                     success = get_setting("orders:%s:%s:success" % (cab["id"], kind))
+                    if kind == "fbo":
+                        queue = json.loads(get_setting("order-backlog:%s:fbo" % cab["id"]) or "{}")
+                        with closing(connect()) as conn:
+                            closed = conn.execute("SELECT max(period_to) FROM invoices WHERE client_id=? AND coalesce(ms_invoice_id,'')!=''", (client["id"],)).fetchone()[0] or ""
+                        dates = [r["date"] for r in queue.values() if r["date"] > closed]
+                        if dates:
+                            window = min(window, datetime.fromisoformat(min(dates)).replace(tzinfo=MSK))
                     if success:
                         window = min(window, datetime.fromisoformat(success.replace("Z", "+00:00")) - timedelta(days=1))
                     rows = pull(cab["token"], window, strict=True)
                     if kind == "fbs":
-                        rows = filter_wb_fbs(client, rows)
+                        rows = eligible_wb_orders(client, cab, rows)
                     else:
                         rows = [r for r in rows if not r.get("isCancel")]
                     created += handle(client, cab, rows)
@@ -598,18 +690,11 @@ def _run(client_id=None):
                     ids = [r["posting_number"] for r in rows]
                 # Список прочитан полностью. Непривязанные позиции остаются в orders_log.
                 set_setting("orders:%s:%s:success" % (cab["id"], kind), attempt)
-                confirmed = 0
-                with closing(connect()) as db:
-                    for i in range(0, len(ids), 300):
-                        chunk = ids[i:i + 300]
-                        holes = ",".join("?" for _ in chunk)
-                        confirmed += db.execute(
-                            "SELECT count(*) FROM orders_log WHERE cabinet_id=? AND result='ok' AND "
-                            "coalesce(ms_order_id,'')!='' AND ext_order_id IN (" + holes + ")", [cab["id"], *chunk]
-                        ).fetchone()[0]
-                pending = len(ids) - confirmed
-                issue = "Требуют сопоставления или сверки: %d" % pending if pending else ""
-                record_sync(cab["id"], stream, issue, confirmed)
+                pending = update_order_backlog(client, cab, kind, rows)
+                issue = "В очереди на сопоставление или сверку: %d" % pending if pending else ""
+                record_sync(cab["id"], stream, issue, len(ids))
+
+
             except Exception as exc:
                 record_sync(cab["id"], stream, str(exc))
                 print("кабинет %s %s сбой: %s" % (cab["id"], stream, exc))

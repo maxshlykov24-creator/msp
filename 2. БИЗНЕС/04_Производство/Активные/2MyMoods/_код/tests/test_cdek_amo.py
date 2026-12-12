@@ -117,20 +117,38 @@ class TestCdekAmo(unittest.TestCase):
 
     def handover_api(self, code=202, talks=None):
         self.lead()['_embedded'] = {'contacts': [{'id': 101, 'is_main': True}]}
+        clock=patch.object(m.time,'time',return_value=1796108460)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.person={'id':101,'first_name':'Имя','custom_fields_values':[
+            {'field_id':928609,'field_code':'PHONE','values':[{'value':'+70000000000'}]},
+            {'field_id':936125,'values':[{'value':'12345678'}]}]}
+        self.notes=[]
         calls = []
         original = self.api.req
         def request(method, path, body=None):
+            if path.startswith('/api/v4/contacts/101'):
+                return 200, self.person
+            if '/notes' in path:
+                return 200, {'_embedded':{'notes':self.notes}}
+            if path.startswith('/api/v4/events?'):
+                incoming='filter[type]=incoming_chat_message' in path
+                row={'id':'a','type':'incoming_chat_message','entity_type':'lead','entity_id':100,'created_at':1796000000,
+                     'value_after':[{'message':{'id':'first','talk_id':8,'origin':'instagram_business'}}]}
+                return 200, {'_embedded':{'events':[row] if incoming else []}}
+            if path.startswith('/api/v4/chats/templates/'):
+                return 200, {'account_id':m.ACCOUNT,'name':m.HANDOVER_NAME,'content':'Здравствуйте, {{contact.first_name}}!\n\nТекст'}
             if path.startswith('/api/v4/talks?'):
-                self.assertIn('contact_id%5D=101', path)
+                self.assertIn('contact_id]=101', path)
                 return 200, {'_embedded': {'talks': talks if talks is not None else [
-                    {'contact_id': 101, 'chat_id': 'existing', 'source_id': 23496967, 'origin': 'instagram_business'}]}}
+                    {'contact_id': 101, 'chat_id': 'existing','entity_type':'lead','entity_id':100,'talk_id':8,'created_at':1795000000, 'source_id': 23496967, 'origin': 'instagram_business'}]}}
             if path == '/api/v4/bots/555/run':
                 self.assertEqual(method, 'POST')
                 calls.append(body)
                 return code, {}
             return original(method, path.removesuffix('?with=contacts'), body)
         self.api.req = request
-        m.put('handover_bot', {'id': 555, 'since': 1})
+        m.put('handover_bot', {'id': 555, 'since': 1,'mode':'live'})
         return calls
 
     def test_confirmed_handover_sends_only_once_to_the_verified_contact(self):
@@ -146,8 +164,8 @@ class TestCdekAmo(unittest.TestCase):
         self.batch(False)
         self.batch()
         m.dispatch_handovers(self.api)
-        self.assertEqual(calls, [{'entity_id': 101, 'entity_type': 'contacts'}])
-        self.assertEqual(m.get('handover:' + UID)['state'], 'accepted')
+        self.assertEqual(calls, [{'entity_id': 100, 'entity_type': 'leads'}])
+        self.assertEqual(m.get('handover:' + UID)['state'], 'waiting')
 
     def test_no_messages_on_held_manual_historical_or_failed_delivery(self):
         calls = self.handover_api()
@@ -161,7 +179,7 @@ class TestCdekAmo(unittest.TestCase):
         m.put('handover_bot', {'id': 555, 'since': 1893456000})
         self.batch()
         self.assertEqual(self.lead()['status_id'], m.WON)
-        m.put('handover_bot', {'id': 555, 'since': 1})
+        m.put('handover_bot', {'id': 555, 'since': 1,'mode':'live'})
         m.enqueue([100]); self.batch(False)
         m.dispatch_handovers(self.api)
         self.assertIsNone(m.get('handover:' + UID))
@@ -202,13 +220,62 @@ class TestCdekAmo(unittest.TestCase):
         body = 'Здравствуйте, {{contact.first_name}}!\n\nТекст'
         with patch.object(m, 'crm', return_value={'name': m.HANDOVER_NAME, 'account_id': m.ACCOUNT, 'content': body}):
             script = m.handover_script(self.api)
-        conditions = [op['params'] for op in script[0]['question']]
+        conditions = [op['params'] for op in script['0']['question'] if op['handler']=='condition']
         self.assertEqual([c['operation'] for c in conditions], ['!=', '='])
         parts = [c['result'][0]['params'] for c in conditions]
         self.assertEqual([p['message']['text'] for p in parts], [body, 'Здравствуйте!\n\nТекст'])
         for part in parts:
             self.assertEqual(part['recipient'], {'type': 'main_contact', 'way_of_communication': 'last_active'})
-            self.assertEqual({c['id'] for c in part['channels']}, set(m.HANDOVER_CHANNELS))
+            self.assertEqual({c['id'] for c in part['channels']}, {m.IG})
+
+    def test_fallback_requires_two_separate_terminal_refusals(self):
+        self.handover_api()
+        self.car.data=order('DELIVERED',[1]); self.batch(); m.dispatch_handovers(self.api)
+        key='handover:'+UID
+        job=m.get(key)
+        m.next_attempt(self.api,key,job)
+        self.assertEqual(m.get(key)['state'],'waiting')
+        self.notes=[{'id':88,'created_by':0,'created_at':job['started_at'],'entity_id':100,'params':{'text':m.IG_REFUSAL}}]
+        m.next_attempt(self.api,key,m.get(key))
+        self.assertEqual(m.get(key)['state'],'reserve_tg')
+        with patch.object(m,'wz_request',return_value=(201,{'messageId':UID})) as send:
+            m.next_attempt(self.api,key,m.get(key))
+            self.assertEqual(send.call_args.args[2]['phone'],'70000000000')
+        m.record_receipts({'statuses':[{'messageId':UID,'status':'error','error':{'error':'CONTACT_CAN_NOT_CREATE'}}]})
+        m.next_attempt(self.api,key,m.get(key))
+        self.assertEqual(m.get(key)['state'],'reserve_wa')
+        m.put('wa-consent:101','70000000000')
+        wa_id='00000000-0000-4000-8000-111111111111'
+        def early_receipt(method,path,data):
+            m.record_receipts({'statuses':[{'messageId':wa_id,'status':'delivered'}]})
+            return 201,{'messageId':wa_id}
+        with patch.object(m,'wz_request',side_effect=early_receipt) as send:
+            m.next_attempt(self.api,key,m.get(key));m.next_attempt(self.api,key,m.get(key))
+            m.dispatch_handovers(self.api)
+            self.assertEqual(send.call_count,1)
+        self.assertEqual(m.get(key)['state'],'delivered')
+
+    def test_missing_phone_and_ambiguous_telegram_refusal(self):
+        self.handover_api()
+        self.car.data=order('DELIVERED',[1]);self.batch();m.dispatch_handovers(self.api)
+        key='handover:'+UID
+        job=m.get(key)
+        with patch.object(m,'wz_request') as send:
+            self.person['custom_fields_values']=[]
+            m.move_notice(key,100,'waiting','reserve_tg',phone=None)
+            m.next_attempt(self.api,key,m.get(key))
+            self.assertEqual(m.get(key)['reason'],'no_verified_phone')
+            self.assertFalse(send.called)
+        m.put(key,dict(job,state='waiting',channel=m.TG,reserve=True,message_id=UID))
+        m.record_receipts({'statuses':[{'messageId':UID,'status':'error','error':{'error':'UNAVAILABLE'}}]})
+        m.next_attempt(self.api,key,m.get(key))
+        self.assertEqual(m.get(key)['state'],'needs_review')
+
+    def test_neighbouring_deal_is_not_proof_of_conversation(self):
+        self.handover_api(talks=[{'contact_id':101,'entity_id':99,'entity_type':'lead','talk_id':8,
+                                  'chat_id':'other','source_id':m.IG,'origin':'instagram_business'}])
+        self.car.data=order('DELIVERED',[1]);self.batch();m.dispatch_handovers(self.api)
+        self.assertEqual(m.get('handover:'+UID)['reason'],'no_previous_chat')
 
     def test_removed_waybill_field_in_old_state_is_never_written_or_cleared(self):
         old = 929209
