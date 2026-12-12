@@ -1,3 +1,4 @@
+import { isSaleAccessory } from "@kassa/shared";
 import { withOperationLock, withIdempotency } from "../lib/idempotency.js";
 import { and, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import { db } from "../db/index.js";
@@ -714,6 +715,7 @@ export async function createMovement(input: {
   title: string;
   metadata?: Record<string, unknown>;
 }, createdBy: string): Promise<Task> {
+  if (input.positions.some(p => isSaleAccessory(p.productId))) throw Object.assign(new Error("Аксессуары из быстрого выбора не перемещаются"), {statusCode: 400});
   // С заявкой — любой вид. Без заявки — свободное перемещение из очереди задач.
   // На доске номер часто amo-id: локальной строки ещё нет, задачу логисту всё равно ставим.
   let dealKind: string | undefined;

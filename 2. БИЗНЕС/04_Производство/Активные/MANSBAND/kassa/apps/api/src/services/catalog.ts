@@ -21,7 +21,8 @@ import {
 import type { HallSectionId } from "@kassa/shared";
 import * as ms from "../clients/ms.js";
 import { extractIdFromHref } from "./bootstrap.js";
-import type { CatalogBrowseQuery, Product, SaleAccessory, SuitPart } from "@kassa/shared";
+import { SALE_ACCESSORY_DEFAULTS, isSaleAccessory } from "@kassa/shared";
+import type { Deal, CatalogBrowseQuery, Product, SaleAccessory, SuitPart } from "@kassa/shared";
 import { catalogSuitModels, type CatalogSuitModel } from "./suitSets.js";
 
 /** Группа для UI: pathName МС или префикс имени до « (» (у вариантов pathName часто пустой). */
@@ -164,23 +165,41 @@ async function attachStock(rows: ProductRow[], storeName?: string): Promise<Prod
   });
 }
 
-/** Порядок и карточки быстрого выбора задаются в настройках кассы. Цены берём из каталога. */
+/** The cash register owns the catalogue. External references are used only by the exporter. */
+export async function accessoryCatalogRows() {
+  const [setting] = await pg<{ value: unknown }[]>`select value from app_settings where key = 'sale_accessories'`;
+  const rows = setting?.value;
+  if (!Array.isArray(rows) || rows.length !== SALE_ACCESSORY_DEFAULTS.length ||
+      new Set(rows.map(row => row?.id)).size !== rows.length ||
+      rows.some(row => !row || !isSaleAccessory(row.id) || typeof row.label !== "string" || !row.label.trim() ||
+        !Number.isSafeInteger(row.priceRub) || row.priceRub <= 0)) {
+    throw Object.assign(new Error("Проверьте справочник аксессуаров кассы"), {statusCode: 503});
+  }
+  return rows.map((row): {id: string; label: string; priceRub: number} =>
+    ({ id: row.id, label: row.label, priceRub: row.priceRub }));
+}
+
 export async function saleAccessories(): Promise<SaleAccessory[]> {
-  const rows = await pg<{ label: string; id: string | null; name: string | null; price: number | null; category: string | null; barcode: string | null }[]>`
-    select a.value->>'label' as label, p.ms_id as id, p.name, p.price, p.category, p.barcode
-    from app_settings s
-    cross join lateral jsonb_array_elements(s.value) with ordinality a(value, position)
-    left join products p on p.ms_id = a.value->>'productId'
-    where s.key = 'sale_accessories'
-    order by a.position
-  `;
-  if (!rows.length) throw Object.assign(new Error("Список аксессуаров пока не настроен"), { statusCode: 503 });
-  return rows.map(({ label, id, name, price, category, barcode }) => ({
-    label,
-    product: id && name && price != null && price > 0
-      ? { id, name, price: price / 100, category: displayCategory(category, name), barcode: barcode ?? undefined }
-      : null,
+  return (await accessoryCatalogRows()).map(({id, label, priceRub}) => ({
+    label, product: {id, name: label, category: "Аксессуары", price: priceRub},
   }));
+}
+
+export async function checkAccessoryPrices(deal: Pick<Deal, "items" | "kind">, previous: Deal["items"] = []) {
+  const added = deal.items.filter(item => isSaleAccessory(item.productId) && !item.isReturn && deal.kind !== "refund"
+    && !previous.some(old => old.productId === item.productId && old.name === item.name && old.price === item.price));
+  if (!added.length) return;
+  const current = await accessoryCatalogRows();
+  for (const item of added) {
+    const row = current.find(row => row.id === item.productId);
+    if (row?.priceRub !== item.price || row.label !== item.name)
+      throw Object.assign(new Error("Изменился прайс аксессуаров. Уберите позицию и добавьте её заново."), {statusCode:409});
+  }
+}
+
+export async function accessoryServiceIds(): Promise<Record<string, string>> {
+  const [setting] = await pg`select value from app_settings where key = 'sale_accessory_ms_services'`;
+  return setting?.value ?? {};
 }
 
 export async function pocketSquare(store?: string) {

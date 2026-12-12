@@ -1,3 +1,4 @@
+import { isSaleAccessory } from "@kassa/shared";
 import { createHash } from "node:crypto";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -715,9 +716,9 @@ export async function approveMoneyCancellation(number: number, input: {amount:nu
       const updated:Deal={...deal,moneyCancellation:{queueId:obligation!.id,amount:amount/100,reason:input.reason.trim(),approvedBy:actor.name,approvedAt,destination:input.destination.trim()},history:[...(deal.history??[]),{at:approvedAt,who:actor.name,action:`Подтверждён возврат денег при отмене: ${amount/100} ₽. ${input.reason.trim()}`} ]};
       await tx.update(dealsTable).set({data:updated,updatedAt:new Date()}).where(eq(dealsTable.number,number));
       await tx.update(tasks).set({status:"cancelled",completedBy:actor.name,completedAt:new Date()}).where(and(eq(tasks.dealNumber,number),eq(tasks.status,"pending"),sql`${tasks.kind} not in ('movement','movement_accept','unreserve')`));
-      if (deal.stage === "Товар отложен") {
+      if (deal.stage === "Товар отложен" && !deal.items.every(i => isSaleAccessory(i.productId))) {
         const [pending] = await tx.select({id:tasks.id}).from(tasks).where(and(eq(tasks.dealNumber,number),eq(tasks.kind,"unreserve"),eq(tasks.status,"pending"))).limit(1);
-        const metadata = { confirmedByRole: actor.role, dueDate: approvedAt.slice(0,10), positions: deal.items.map(i => ({productId:i.productId,name:i.name,quantity:i.qty,barcode:i.barcode})) };
+        const metadata = { confirmedByRole: actor.role, dueDate: approvedAt.slice(0,10), positions: deal.items.filter(i => !isSaleAccessory(i.productId)).map(i => ({productId:i.productId,name:i.name,quantity:i.qty,barcode:i.barcode})) };
         if (pending) await tx.update(tasks).set({metadata}).where(eq(tasks.id,pending.id));
         else await tx.insert(tasks).values({kind:"unreserve",title:"Снять резерв после отмены",dealNumber:number,store:deal.store,assigneeRole:"consultant",createdBy:actor.name,idempotencyKey:"cancel-unreserve:"+deal.id,metadata});
       }

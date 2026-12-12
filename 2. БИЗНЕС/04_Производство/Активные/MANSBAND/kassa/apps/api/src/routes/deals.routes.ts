@@ -44,6 +44,7 @@ import * as taskFlow from "../services/taskFlow.js";
 import * as queueService from "../services/queue.js";
 import { eq } from "drizzle-orm";
 import { db } from "../db/index.js";
+import { checkAccessoryPrices } from "../services/catalog.js";
 import { dealItemState } from "../db/schema.js";
 import { ensureKassaLink } from "../services/amoMapping.js";
 
@@ -62,17 +63,31 @@ export async function validateReturnItems(deal: Deal): Promise<string | null> {
   if (!source) return "Исходная заявка не найдена";
   if (!isReturnSource(source)) return "Возврат возможен только по успешной выдаче товара";
   const available = new Map<string, number>();
+  const sourceRows = new Map<string, { priceKey: string; qty: number }>();
   const priceKey = (item: Deal["items"][number]) => `${item.productId}:${Math.round(cartLineTotal(item) * 100 / item.qty)}`;
-  for (const item of returnableItems(source, (await deals.listLocal()).filter(row => row.id !== deal.id))) {
-    available.set(priceKey(item), (available.get(priceKey(item)) ?? 0) + item.qty);
+  for (const item of returnableItems(source, (await deals.linkedReturns(source)).filter(row => row.id !== deal.id))) {
+    const key = priceKey(item);
+    available.set(key, (available.get(key) ?? 0) + item.qty);
+    if (item.lineId) sourceRows.set(item.lineId, {priceKey:key, qty:item.qty});
   }
   for (const item of selected) {
     const key = priceKey(item);
+    if (item.lineId) {
+      const row = sourceRows.get(item.lineId);
+      if (!row || row.priceKey !== key || row.qty < item.qty) return "Позиция возврата изменилась. Обновите исходную продажу.";
+      row.qty -= item.qty;
+    }
     const left = available.get(key) ?? 0;
     if (item.qty > left) return `Количество или цена «${item.name}» не совпадают с остатком исходной продажи после скидок. Обновите товары возврата.`;
     available.set(key, left - item.qty);
   }
   return null;
+}
+
+async function withReturnLock<T>(deal: Deal, fn: () => Promise<T>): Promise<T> {
+  if (!deal.linkedDealNumber || !["exchange","refund"].includes(deal.kind)) return fn();
+  const source = await deals.getByNumber(deal.linkedDealNumber) ?? await deals.getByAmoLeadId(deal.linkedDealNumber);
+  return source ? withOperationLock("return-source:" + source.id, fn) : fn();
 }
 
 function withTimeout<T>(p: Promise<T>, ms: number, fallback: T): Promise<T> {
@@ -203,7 +218,7 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
     const source = await openDeal(ref, req.user.role);
     if (!source) return reply.code(404).send({ message: "Исходная заявка не найдена" });
     if (!isReturnSource(source)) return reply.code(400).send({ message: "Возврат возможен только по успешной выдаче товара" });
-    return { ...source, items: returnableItems(source, await deals.listLocal()) };
+    return { ...source, items: returnableItems(source, await deals.linkedReturns(source)) };
   });
 
   // Создание/проведение заявки (фронт отправляет полный Deal + опционально photos).
@@ -246,6 +261,7 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
       const invalid = financialDealError(requested as Deal, photos?.length ?? 0);
       if (invalid) return reply.code(400).send({message:invalid});
     }
+    await checkAccessoryPrices(requested);
     const agreementError = newAgreementError(requested as Deal);
     if (agreementError) return reply.code(400).send({ message: agreementError });
     const returnError = await validateReturnItems(requested as Deal);
@@ -316,7 +332,7 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
     if (!initial) return reply.code(404).send({ message: "Заявка не найдена" });
     const initialError=completedDealEditError(initial.stage,req.user.role,parsed.data.reason);
     if(initialError) return reply.code(initialError.status).send({message:initialError.message});
-    return withOperationLock(`deal-edit:${initial.id}`, async () => {
+    return withReturnLock(initial, () => withOperationLock(`deal-edit:${initial.id}`, async () => {
       const existing = await openDeal(ref, req.user.role);
       if (!existing) return reply.code(404).send({ message: "Заявка не найдена" });
       const { expectedItems } = req.body as { expectedItems?: unknown };
@@ -354,6 +370,11 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
         }
       }
 
+      if (parsed.data.items) await checkAccessoryPrices(merged, existing.items);
+      if (merged.stage === "Успех" && (parsed.data.items || parsed.data.stage)) {
+        const error = await validateReturnItems(merged);
+        if (error) return reply.code(409).send({message:error});
+      }
       const financialError = financialDealError(merged);
       if (financialError) return reply.code(400).send({ message: financialError });
       const holdError = holdStageError(merged) || newAgreementError(merged, existing);
@@ -424,7 +445,7 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
         metadata: parsed.data.reason ? { reason: parsed.data.reason } : undefined,
       });
       return updated;
-    });
+    }));
   });
 
   // Отложку/обещание проводят как продажу, продажу компании или аренду —
@@ -477,8 +498,15 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
     const { ref } = req.params as { ref: string };
     const parsed = updateStageSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ message: parsed.error.issues[0]?.message ?? "Некорректный этап" });
+    const initial = await openDeal(ref, req.user.role);
+    if (!initial) return reply.code(404).send({ message: "Заявка не найдена" });
+    return withReturnLock(initial, async () => {
     const existing = await openDeal(ref, req.user.role);
     if (!existing) return reply.code(404).send({ message: "Заявка не найдена" });
+    if (parsed.data.stage === "Успех" && existing.stage !== "Успех") {
+      const error = await validateReturnItems(existing);
+      if (error) return reply.code(409).send({message:error});
+    }
     const editError = completedDealEditError(existing.stage, req.user.role, parsed.data.reason);
     if (editError) return reply.code(editError.status).send({ message: editError.message });
     const financialError = financialDealError({ ...existing, ...parsed.data });
@@ -531,6 +559,7 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
       metadata: parsed.data.reason ? { reason: parsed.data.reason } : undefined,
     });
     return updated;
+    });
   });
 
   // Счёт и оплата — Эдвин (и Максим), документы и ателье — Миша; консультанту только чтение.

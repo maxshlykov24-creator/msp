@@ -5,6 +5,8 @@ const runtime = (file) => import(pathToFileURL(resolve("dist", file)).href);
 const { sql } = await runtime("db/index.js");
 const { HttpClient } = await runtime("lib/http.js");
 const { withOperationLock, closeOperationLocks } = await runtime("lib/idempotency.js");
+const { accessoryCatalogRows } = await runtime("services/catalog.js");
+const accessoriesOnly = process.argv.includes("--accessories-only");
 const catalogId = 15336;
 const prefix = "mansband-kassa:";
 const base = process.env.AMOCRM_API_BASE;
@@ -30,8 +32,10 @@ async function run(){
     }
     if(!response._links?.next) break;
   }
-  const products = await sql`select ms_id,name,coalesce(nullif(article,''),nullif(code,''),'') sku, price
+  const accessories = (await accessoryCatalogRows()).map(p => ({ms_id:p.id,name:p.label,sku:"",price:p.priceRub*100}));
+  const products = accessoriesOnly ? [] : await sql`select ms_id,name,coalesce(nullif(article,''),nullif(code,''),'') sku, price
     from products order by ms_id`;
+  products.push(...accessories);
   const add=[], edit=[], mapping={};
   for(const p of products){
     const ext = prefix+p.ms_id;
@@ -60,6 +64,12 @@ async function run(){
   }
   if(!process.argv.includes("--sample") && Object.keys(mapping).length===products.length){
     await sql.begin(async tx=>{
+      if (accessoriesOnly) {
+        const updated = await tx`update app_settings set value=value || ${JSON.stringify(mapping)}::jsonb, updated_at=now()
+          where key='warehouse:catalog-map' returning key`;
+        if (!updated.length) throw Error("Основной каталог кассы ещё не настроен");
+        return;
+      }
       await tx`insert into app_settings(key,value,updated_by) values('warehouse:catalog-map',${JSON.stringify(mapping)}::jsonb,'Склад')
         on conflict(key) do update set value=excluded.value,updated_at=now(),updated_by=excluded.updated_by`;
       await tx`insert into app_settings(key,value,updated_by) values('warehouse:catalog-ready',${JSON.stringify(products.length)}::jsonb,'Склад')

@@ -542,7 +542,7 @@ export function isReturnSource(deal: Pick<Deal, "stage" | "kind">): boolean {
 
 /** Учитываем возвраты и обмены, включая ссылки по номеру amoCRM. */
 export function returnableItems(source: Deal, returns: Deal[]): Deal["items"] {
-  const available = settledItems(source).map(item => ({ ...item }));
+  const available = settledItems(source).map((item, index) => ({ ...item, lineId: item.lineId ?? `${item.productId}:${index}` }));
   for (const prior of returns) {
     if (isTestDeal(prior) !== isTestDeal(source)) continue;
     if (prior.stage !== "Успех" || !["refund", "exchange"].includes(prior.kind)) continue;
@@ -552,7 +552,8 @@ export function returnableItems(source: Deal, returns: Deal[]): Deal["items"] {
       let remaining = item.qty;
       const price = Math.round(cartLineTotal(item) * 100 / item.qty);
       const matching = available.filter(line => line.productId === item.productId)
-        .sort((a, b) => Number(Math.round((b.settledUnitPrice ?? 0) * 100) === price) - Number(Math.round((a.settledUnitPrice ?? 0) * 100) === price));
+        .sort((a, b) => Number(b.lineId === item.lineId) - Number(a.lineId === item.lineId)
+          || Number(Math.round((b.settledUnitPrice ?? b.price) * 100) === price) - Number(Math.round((a.settledUnitPrice ?? a.price) * 100) === price));
       for (const line of matching) {
         const used = Math.min(remaining, line.qty);
         line.qty -= used;

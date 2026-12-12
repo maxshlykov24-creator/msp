@@ -7,7 +7,7 @@ import { BarcodeScannerModal } from "./BarcodeScanner";
 import { Button } from "./ui";
 
 function keyOf(item: CartItem, index: number): string {
-  return `${item.productId || "no-barcode"}:${index}`;
+  return item.lineId ?? `${item.productId}:${index}`;
 }
 
 function codesOf(item: CartItem): string[] {
@@ -38,29 +38,14 @@ export function ReturnItemsSelector({
   const [error, setError] = useState<string | null>(null);
   const scanRef = useRef<HTMLInputElement>(null);
 
-  const selectedKeys = new Set(
-    selected.map((selectedItem) => {
-      const index = original.findIndex(
-        (item) => item.productId === selectedItem.productId && item.name === selectedItem.name
-      );
-      return keyOf(selectedItem, Math.max(0, index));
-    })
-  );
-
+  const selectedKeys = new Set(selected.map(item => item.lineId));
   useEffect(() => {
     const t = window.setTimeout(() => scanRef.current?.focus(), 120);
     return () => window.clearTimeout(t);
   }, [original.length, selected.length]);
 
   function emitManual(nextSelected: CartItem[]) {
-    const keys = new Set(
-      nextSelected.map((row) => {
-        const index = original.findIndex(
-          (item) => item.productId === row.productId && item.name === row.name
-        );
-        return keyOf(row, Math.max(0, index));
-      })
-    );
+    const keys = new Set(nextSelected.map(item => item.lineId));
     const manual = original
       .map((row, i) => ({ row, key: keyOf(row, i) }))
       .filter(({ row, key }) => !row.barcode?.trim() && keys.has(key))
@@ -77,7 +62,7 @@ export function ReturnItemsSelector({
       setError(null);
       return;
     }
-    const next = [...selected, { ...item, qty: item.qty }];
+    const next = [...selected, { ...item, lineId: key, qty: item.qty }];
     onChange(next);
     emitManual(next);
     setNotice(fromScan ? `Сошлось: ${item.name}` : `Выбрано вручную: ${item.name}`);
@@ -88,7 +73,7 @@ export function ReturnItemsSelector({
     const item = original[index];
     if (!item) return;
     const next = selected.filter(
-      (row) => !(row.productId === item.productId && row.name === item.name)
+      (row) => row.lineId !== keyOf(item, index)
     );
     onChange(next);
     emitManual(next);
@@ -101,7 +86,12 @@ export function ReturnItemsSelector({
     if (!code) return;
     setManualCode("");
     const normalized = code.toLowerCase();
-    const index = original.findIndex((item) => codesOf(item).includes(normalized));
+    const matches = original.flatMap((item, index) => codesOf(item).includes(normalized) ? [index] : []);
+    if (matches.length > 1) {
+      setError("Несколько строк с этим кодом. Выберите нужную по цене.");
+      return;
+    }
+    const index = matches[0] ?? -1;
     if (index < 0) {
       setError(`Штрихкод «${code}» не из этой продажи`);
       setNotice(null);
@@ -204,6 +194,16 @@ export function ReturnItemsSelector({
                       : " · без штрихкода — вручную"}
                 </span>
               </button>
+              {ok && item.qty > 1 && <input type="number" min={1} max={item.qty} step={1}
+                aria-label={`Количество к возврату: ${item.name}`}
+                className="w-16 rounded-md bg-ink-800 px-2 py-1 text-white"
+                value={selected.find(row => row.lineId === key)?.qty ?? item.qty}
+                onFocus={event => event.target.select()}
+                onChange={event => {
+                  const qty = event.target.valueAsNumber;
+                  if (Number.isSafeInteger(qty) && qty >= 1 && qty <= item.qty)
+                    onChange(selected.map(row => row.lineId === key ? {...row, qty} : row));
+                }} />}
               {ok ? (
                 <Check size={18} className="text-emerald-300 shrink-0 mt-0.5" />
               ) : (

@@ -10,6 +10,20 @@ import type {
 
 // Справочники, общие для фронта и бэка. Реальные значения из amoCRM / МойСклад / ТЗ.
 
+// Stable cash register IDs. Old stock items retain their original assortment IDs.
+export const SALE_ACCESSORY_DEFAULTS = [
+  { id: "accessory:tie", label: "Галстук", priceRub: 1500 },
+  { id: "accessory:bowtie", label: "Бабочка", priceRub: 1500 },
+  { id: "accessory:pocket-square", label: "Платок", priceRub: 700 },
+  { id: "accessory:belt", label: "Ремень", priceRub: 3500 },
+  { id: "accessory:cufflinks", label: "Запонки", priceRub: 1800 },
+  { id: "accessory:clip", label: "Зажимы", priceRub: 1200 },
+  { id: "accessory:cufflinks-and-clip", label: "Комплект запонки и зажимы", priceRub: 2500 },
+] as const;
+
+const accessoryIds = new Set<string>(SALE_ACCESSORY_DEFAULTS.map(row => row.id));
+export const isSaleAccessory = (productId: string) => accessoryIds.has(productId);
+
 export const STORES = ["На Бауманской", "На Пятницкой", "Онлайн-магазин"] as const;
 
 export const STORE_ADDRESS: Record<Store, string> = {

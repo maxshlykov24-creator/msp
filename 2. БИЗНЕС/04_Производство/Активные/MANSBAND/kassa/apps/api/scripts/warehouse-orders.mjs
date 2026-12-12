@@ -9,7 +9,7 @@ const {HttpClient} = await runtime("lib/http.js");
 const {withOperationLock,closeOperationLocks} = await runtime("lib/idempotency.js");
 const deals = await runtime("services/deals.js");
 const routing = await runtime("services/amoRouting.js");
-const {suitPartsByMsIds} = await runtime("services/catalog.js");
+const {suitPartsByMsIds,accessoryCatalogRows} = await runtime("services/catalog.js");
 const {priceGroupSuits} = await runtime("services/suitPricing.js");
 const {writeKassaLink} = await runtime("services/amoMapping.js");
 const {getLead} = await runtime("clients/amo.js");
@@ -20,6 +20,7 @@ const http = new HttpClient({baseUrl:base,headers:{Authorization:"Bearer "+proce
 const stockFields="with=catalog_elements,is_price_modified_by_robot";
 const prefix="warehouse:order:";
 let map,reverse;
+const accessoryProducts = new Map();
 const counts={inbound:0,outbound:0,unchanged:0,held:0,failed:0};
 async function getState(key) {
   const [row]=await sql`select value from app_settings where key=${key}`;
@@ -54,7 +55,7 @@ function crmBasket(lead) {
 }
 async function applyBasket(d,wanted) {
   const rows=await sql`select ms_id,name,category,barcode,price from products where ms_id in ${sql(Object.keys(wanted).map(id=>reverse.get(Number(id))).concat([""]))}`;
-  const products=new Map(rows.map(p=>[p.ms_id,p]));
+  const products=new Map([...accessoryProducts, ...rows.map(p=>[p.ms_id,p])]);
   const old=basket(d.items,d.kind), items=[];
   for(const item of d.items){
     if(d.kind==="rental"&&item.productId==="rent"){items.push({...item});continue;}
@@ -69,9 +70,10 @@ async function applyBasket(d,wanted) {
     if(old[id]) continue;
     const productId=reverse.get(Number(id)), p=products.get(productId);
     if(!p) throw Error("Нет товара в кассе");
+    if(accessoryProducts.has(productId) && d.kind!=="sale") throw Error("Быстрый выбор аксессуаров доступен в продаже");
     const rental=d.kind==="rental";
     items.push({productId,name:p.name,qty,price:rental?0:p.price/100,category:p.category??undefined,
-      barcode:p.barcode??undefined,itemStatus:"waiting",...(rental?{noPrice:true}:{})});
+      barcode:p.barcode??undefined,itemStatus:accessoryProducts.has(productId)?"in_store":"waiting",...(rental?{noPrice:true}:{})});
   }
   if(d.kind==="rental"){
     if(items.length && !items.some(i=>i.productId==="rent")){
@@ -212,6 +214,7 @@ async function reconcile(lead){
     if(!state.baseline && !state.pending && (locked || lead.price!==Math.abs(d.total))){
       const ids=Object.keys(cash).map(id=>reverse.get(Number(id)));
       const priced=await sql`select ms_id,price from products where ms_id in ${sql(ids.concat([""]))}`;
+      priced.push(...ids.filter(id=>accessoryProducts.has(id)).map(id=>accessoryProducts.get(id)));
       const gross=priced.reduce((s,p)=>s+p.price*cash[map[p.ms_id]]/100,0);
       if(gross!==lead.price) return hold("Товары не перенесены: сумма по каталогу отличается от бюджета сделки");
     }
@@ -247,6 +250,7 @@ async function discover(){
 async function run(){
   const c=await http.get("/catalogs/"+catalogId);
   if(c.account_id!==32417154||c.type!=="products") throw Error("Неверный каталог MANSBAND");
+  for(const p of await accessoryCatalogRows()) accessoryProducts.set(p.id,{ms_id:p.id,name:p.label,price:p.priceRub*100,category:"Аксессуары"});
   map=await getState("warehouse:catalog-map");
   if(!map || !Object.keys(map).length) throw Error("Справочник ещё не готов");
   reverse=new Map(Object.entries(map).map(([k,v])=>[v,k]));

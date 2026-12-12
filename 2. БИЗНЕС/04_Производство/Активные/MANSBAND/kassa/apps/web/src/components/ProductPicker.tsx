@@ -1,4 +1,4 @@
-import { cartLineTotal, catalogSearchTerms, matchesCatalogTerms } from "@kassa/shared";
+import { isSaleAccessory, cartLineTotal, catalogSearchTerms, matchesCatalogTerms } from "@kassa/shared";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRightLeft,
@@ -1032,16 +1032,18 @@ export function ProductPicker({
               }
 
               const it = row.item;
-              const avail = availableById[it.productId];
+              const accessory = isSaleAccessory(it.productId);
+              const avail = accessory ? undefined : availableById[it.productId];
               return (
                 <div key={itemKey(it)} data-reveal-product={it.productId} className="px-3 py-2.5 bg-ink-900/50">
                   <div className="product-cart-row">
                     <CatalogPhoto name={it.name} />
                     <button
                       type="button"
+                      disabled={accessory}
                       onClick={() => openStockModal(it)}
                       className="product-cart-name flex-1 text-left min-w-0 rounded-lg hover:bg-ink-800/60 -mx-1 px-1 py-0.5 transition"
-                      title="Остатки по складам"
+                      title={accessory ? undefined : "Остатки по складам"}
                     >
                       <div className="text-[14px] text-white break-words whitespace-normal leading-snug">{it.name}</div>
                       {(avail !== undefined || it.isGift || (it.suitGroupId && it.suitSplit)) && (
@@ -1173,7 +1175,7 @@ export function ProductPicker({
             })()}
           </div>
           <SuitBreakWarning items={items} store={activeStore} />
-          {showMovement && (
+          {showMovement && items.some(item => !isSaleAccessory(item.productId)) && (
             <div className="flex justify-end mt-2">
               <button
                 type="button"
@@ -1192,7 +1194,7 @@ export function ProductPicker({
         onClose={() => setMoveOpen(false)}
         dealNumber={dealNumber}
         store={movementStore || activeStore}
-        items={items}
+        items={items.filter(item => !isSaleAccessory(item.productId))}
         dealKind={dealKind}
         ensureDeal={ensureDeal}
         onCreated={onMovementCreated}

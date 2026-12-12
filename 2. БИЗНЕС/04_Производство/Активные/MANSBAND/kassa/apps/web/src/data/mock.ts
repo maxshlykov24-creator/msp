@@ -8,7 +8,7 @@ import type {
   SaryPayout,
   Store,
 } from "./types";
-import { AD_SOURCES } from "@kassa/shared";
+import { AD_SOURCES, SALE_ACCESSORY_DEFAULTS } from "@kassa/shared";
 
 // ── Справочники (реальные значения из amoCRM / ТЗ) ──────────────────
 
@@ -118,13 +118,8 @@ export const STAGES_BY_KIND: Record<DealKind, string[]> = {
 
 // ── Каталог товаров (категории — реальные из МойСклад) ──────────────
 
-const accessoryPrices: [string, number][] = [
-  ["Галстук", 1500], ["Бабочка", 1500], ["Платок", 700], ["Ремень", 3500],
-  ["Запонки", 1800], ["Зажимы", 1200], ["Комплект запонки и зажимы", 2500],
-];
-
-export const MOCK_SALE_ACCESSORIES = accessoryPrices.map(([label, price], index) => ({
-  label, product: { id: `demo-accessory-${index}`, name: label, category: "Аксессуары", price },
+export const MOCK_SALE_ACCESSORIES = SALE_ACCESSORY_DEFAULTS.map(({id, label, priceRub}) => ({
+  label, product: { id, name: label, category: "Аксессуары", price: priceRub },
 }));
 
 export const PRODUCTS: Product[] = [

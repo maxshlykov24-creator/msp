@@ -3,6 +3,7 @@ import { db } from "../db/index.js";
 import { dealItemState, deals as dealsTable, tasks, users } from "../db/schema.js";
 import type { Deal, Task, TaskAssigneeRole, TaskKind } from "@kassa/shared";
 import {
+  isSaleAccessory,
   CDEK_LOCATION,
   CENTRAL_WAREHOUSE,
   STORE_TO_WAREHOUSE,
@@ -215,6 +216,7 @@ export async function onDealStage(deal: Deal, who: string, depth = 0): Promise<v
   for (const rule of rules) {
     if (rule.kind === "promise_follow") continue;
     if (rule.kind === "call_courier" && deal.amoLeadId && getEnv().CRM_AUTOMATION_TASKS_ENABLED === "true") continue;
+    if ((rule.kind === "movement" || rule.kind === "reserve") && deal.items.length && deal.items.every(i => isSaleAccessory(i.productId))) continue;
     if (rule.kind === "movement") {
       // Перемещение уже оформляли по этой заявке — второй раз не напоминаем.
       if (await hasTaskForDeal(deal.number, ["movement", "movement_accept"])) continue;
@@ -424,7 +426,7 @@ async function setDealItemsLocation(
   if (!deal) return;
   const state = opts.state ?? "in_transit";
   for (const item of deal.items) {
-    if (!item.productId || item.productId === "rent") continue;
+    if (!item.productId || item.productId === "rent" || isSaleAccessory(item.productId)) continue;
     await db
       .insert(dealItemState)
       .values({
@@ -447,7 +449,7 @@ async function setDealItemsLocation(
  * разобрать отложку. Этап заявки при этом не меняем (решение владельца).
  */
 function dealPositionsMeta(deal: Deal) {
-  return deal.items.filter((item) => item.productId !== "rent").map((item) => ({
+  return deal.items.filter((item) => item.productId !== "rent" && !isSaleAccessory(item.productId)).map((item) => ({
     productId: item.productId,
     quantity: item.qty,
     name: item.name,
@@ -485,7 +487,7 @@ function deliveryTaskMeta(deal: Deal, extra?: Record<string, unknown>) {
 
 async function onReserveCallDone(task: Task, who: string): Promise<void> {
   const deal = await deals.getByNumber(task.dealNumber!);
-  if (!deal) return;
+  if (!deal || (deal.items.length && deal.items.every(i => isSaleAccessory(i.productId)))) return;
   const until = deal.reservedUntil ?? deal.deferredUntil;
   if (until && until >= todayYmd()) return; // срок продлили — снимать нечего
 
@@ -551,7 +553,7 @@ export async function scanOverdueReserves(): Promise<number> {
   let created = 0;
   for (const row of rows) {
     const deal = row.data as Deal;
-    if (isTestDeal(deal) || deal.moneyCancellation) continue;
+    if (isTestDeal(deal) || deal.moneyCancellation || (deal.items.length && deal.items.every(i => isSaleAccessory(i.productId)))) continue;
     const until = deal.reservedUntil ?? deal.deferredUntil;
     if (!until || until >= today) continue;
 

@@ -30,6 +30,7 @@ const suitSurchargeAmount = z.number().int().nonnegative().max(Number.MAX_SAFE_I
 
 export const cartItemSchema = z.object({
   productId: z.string(),
+  category: z.string().optional(),
   lineId: z.string().optional(),
   suitGroupId: z.string().optional(),
   suitSize: z.string().optional(),

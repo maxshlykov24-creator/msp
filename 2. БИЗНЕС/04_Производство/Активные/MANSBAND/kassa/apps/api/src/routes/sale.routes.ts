@@ -1,4 +1,5 @@
 import { withOperationLock } from "../lib/idempotency.js";
+import { checkAccessoryPrices } from "../services/catalog.js";
 import { validateReturnItems } from "./deals.routes.js";
 import type { FastifyInstance } from "fastify";
 import { createSaleSchema, financialDealError, cartLineTotal } from "@kassa/shared";
@@ -76,6 +77,7 @@ export default async function saleRoutes(app: FastifyInstance) {
     return withOperationLock(["refund", "exchange"].includes(deal.kind) && source ? `return-source:${source.id}` : `create:${deal.id}`, async () => {
     const financialError = financialDealError(deal, input.photos?.length ?? 0);
     if (financialError) return reply.code(400).send({ message: financialError });
+    await checkAccessoryPrices(deal);
     const returnError = await validateReturnItems(deal);
     if (returnError) return reply.code(400).send({ message: returnError });
     const { number: _number, createdAt, ...requested } = deal;

@@ -9,6 +9,8 @@ import * as ms from "../clients/ms.js";
 import * as deals from "./deals.js";
 import { attachPhotos } from "./files.js";
 import * as catalog from "./catalog.js";
+import { getEnv } from "../env.js";
+import { isSaleAccessory } from "@kassa/shared";
 import { resolveAssortment } from "./catalog.js";
 import { getMsRef, getWarehouseForStore, getStatusId, extractIdFromHref, getFieldIdByName } from "./bootstrap.js";
 import { buildLeadCustomFields, ensureLeadCompany, invalidateLeadFieldCache, paymentStatusLabel, writeKassaLink } from "./amoMapping.js";
@@ -746,7 +748,15 @@ async function buildMsPositions(
 ): Promise<{ positions: ms.SalePosition[]; stockDeltas: { productMsId: string; qty: number }[] }> {
   const positions: ms.SalePosition[] = [];
   const stockDeltas: { productMsId: string; qty: number }[] = [];
+  const serviceIds = items.some(item => isSaleAccessory(item.productId)) ? await catalog.accessoryServiceIds() : {};
   for (const item of items) {
+    if (isSaleAccessory(item.productId)) {
+      const id = serviceIds[item.productId];
+      if (!id || !/^[a-f0-9-]{36}$/i.test(id)) throw new Error("Не настроен обмен аксессуара " + item.productId);
+      positions.push({ assortmentHref: getEnv().MOYSKLAD_API_BASE.replace(/\/$/, "") + "/entity/service/" + id,
+        assortmentType: "service", quantity: item.qty, price: item.price });
+      continue;
+    }
     const a = await resolveAssortment(item.productId);
     if (!a) throw new Error(`Товар ${item.productId} отсутствует в каталоге МойСклад. Проведение остановлено.`);
     positions.push({
