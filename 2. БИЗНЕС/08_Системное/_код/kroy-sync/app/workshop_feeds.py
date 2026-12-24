@@ -112,8 +112,9 @@ class Reader:
         url = 'https://' + self.host + path + ('?' + urlencode(params) if params else '')
         request = Request(url, data=json.dumps(body).encode() if body is not None else None,
                           headers={**self.headers, 'Content-Type': 'application/json'})
+        interval = 0.8 if self.source == 'wb-fbs' else 2.2
         for attempt in range(5):
-            time.sleep(max(0, self.last + 2.2 - time.monotonic()))
+            time.sleep(max(0, self.last + interval - time.monotonic()))
             self.last = time.monotonic()
             try:
                 with self.opener.open(request, timeout=20) as response:
@@ -172,6 +173,21 @@ def linked(lookups, barcode, sku=None):
     return next(iter(ids)) if len(ids) == 1 else None
 
 
+def fbs_item(line, lookups, platform):
+    """Resolve old order lines without rewriting their stock or accounting history."""
+    if line.get('item_id'):
+        return line['item_id']
+    if line.get('mapping') == 'ambiguous':
+        return None
+    codes, skus, variants = lookups
+    if platform == 'ozon':
+        matches = set(skus.get(str(line.get('sku') or ''), ()))
+    else:
+        matches = set(variants.get(str(line.get('sku') or ''), ()))
+        matches.update(codes.get(str(line.get('barcode') or ''), ()))
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
 def ozon_fbs(engine, rows, account):
     # handed_at is the actual delivering_date; shipment_due is the planned date.
     from .workshop import month_bounds
@@ -193,15 +209,19 @@ def ozon_fbs(engine, rows, account):
         coverage = (history.data.get('history_from') or history.data.get('cursor')) if history else None
         if not coverage or str(coverage)[:10] > start:
             rows.problems['Начало периода требует сверки с актом Ozon'] += 1
+        lookups = index(s, account)
         for order in s.scalars(query):
             if not order.get('lines'):
                 rows.problems['Отправлений без состава'] += 1
             for line in order.get('lines',[]):
-                rows.add(day(order['handed_at']),order['external_id'],line.get('item_id'),line['quantity'])
+                rows.add(day(order['handed_at']),order['external_id'],fbs_item(line,lookups,'ozon'),line['quantity'])
 
 
 def wb_fbs(engine, rows, reader, account):
     cursor, seen, supplies, orders_seen = 0, set(), set(), set()
+    lookups = None
+    previous_month = (date.fromisoformat(rows.month+'-01')-timedelta(days=1)).strftime('%Y-%m')
+    confirmed = {'sorted','on_way_to_client','ready_for_pickup','accepted_by_client','sold'}
     while cursor not in seen:
         seen.add(cursor)
         page = reader.read('/api/v3/supplies', limit=1000, next=cursor)
@@ -210,23 +230,45 @@ def wb_fbs(engine, rows, reader, account):
             if sid in supplies: raise SourceError('Повтор поставки WB при чтении списка.')
             supplies.add(sid)
             when = day(supply.get('scanDt'))
-            if not when and day(supply.get('closedAt')).startswith(rows.month):
+            closed = day(supply.get('closedAt'))
+            if not when and closed[:7] in (rows.month, previous_month):
+                detail = reader.read('/api/v3/supplies/'+quote(sid,safe=''))
+                if detail.get('id') != sid:
+                    raise SourceError('WB вернул сведения о другой поставке.')
+                when = day(detail.get('scanDt'))
+            undated = not when and closed.startswith(rows.month)
+            if undated:
                 rows.problems['Закрытых поставок без даты сканирования WB'] += 1
-            if not when.startswith(rows.month): continue
+            elif not when.startswith(rows.month): continue
             info = reader.read('/api/marketplace/v3/supplies/'+quote(sid,safe='')+'/order-ids')
             ids = list(map(str,info['orderIds']))
             if len(ids)!=len(set(ids)) or orders_seen.intersection(ids): raise SourceError('Повтор сборочного задания WB.')
             orders_seen.update(ids)
             with Session(engine) as s:
+                if not undated and lookups is None:
+                    lookups = index(s,account)
                 orders={o['external_id']:o for o in s.scalars(select(Entity.data).where(
                     Entity.kind=='market_order',Entity.data['account'].as_string()==account,Entity.data['source'].as_string()=='wb-fbs',
                     Entity.data['external_id'].as_string().in_(ids)))}
             for key in ids:
                 o = orders.get(key)
-                if not o or not o.get('lines') or o.get('raw_status') not in ('sorted','on_way_to_client','ready_for_pickup','accepted_by_client','sold'):
+                if undated:
+                    # A downstream status does not establish a receipt date or a sewing rate.
+                    status = (o or {}).get('raw_status')
+                    if status == 'sold':
+                        label = 'выкуплены'
+                    elif status in confirmed:
+                        label = 'отсортированы или переданы дальше'
+                    elif status in ('canceled_by_client','canceled','cancelled','cancel'):
+                        label = 'отменены'
+                    else:
+                        label = 'другой или неизвестный статус'
+                    rows.problems['Задания без даты приёмки, вне расчёта · '+label] += 1
+                    continue
+                if not o or not o.get('lines') or o.get('raw_status') not in confirmed:
                     rows.problems['Заданий без подтверждения поштучной приёмки WB'] += 1
                     continue
-                for line in o['lines']: rows.add(when,sid,line.get('item_id'),line['quantity'])
+                for line in o['lines']: rows.add(when,sid,fbs_item(line,lookups,'wb'),line['quantity'])
         cursor = page['next']
         if not cursor or not page['supplies']: return
     raise SourceError('WB повторил страницу поставок.')

@@ -59,10 +59,52 @@ export function slaMidnight(ms, offset = 0) {
 
 // A date field is usable only with one real value; old placeholders predate 2020.
 export function slaDate(lead, id) {
-  const values = lead.custom_fields_values?.find(f => f.field_id === id)?.values;
+  const values = lead.custom_fields_values?.filter(f => f.field_id === id).flatMap(f => f.values || []);
   if (values?.length !== 1) return null;
   const ms = unixDate(values[0].value);
-  return ms >= Date.UTC(2020, 0, 1) ? slaMidnight(ms) : null;
+  return ms >= Date.UTC(2020, 0, 1, -3) ? slaMidnight(ms) : null;
+}
+
+// Times in this function are milliseconds. The bridge reports due times in seconds.
+export function reminderControl({rule, date, now, changed, jobs, enabled, stale}) {
+  const meeting = rule === "legacy-meeting_today";
+  const paid = rule === "legacy-paid_hold";
+  if (!date) return {reason:paid ? "Уточни дату окончания отложки" : "Уточни дату встречи"};
+  const target = new Date(date+3*3600000).toISOString().slice(0,10);
+  const due = slaMidnight(date, meeting ? 0 : paid ? -3 : 1) + (meeting || paid ? 600 : 630)*60000;
+  const j = jobs.find(row=>row.rule===rule && row.date===target);
+  if (j && ["sent","delivered"].includes(j.state)) return {wait:true};
+  if (now >= slaMidnight(due,1) && !paid) return {wait:true};
+  if (j && ["pending","inflight","uncertain"].includes(j.state)) {
+    if (j.state!=="uncertain" && now < due + 5*60000) return {wait:true};
+    return {reason:"Отправка не подтверждена. Проверь переписку, до проверки не повторяй"};
+  }
+  if (enabled && !enabled.includes(rule)) return {reason:"Автошаблон выключен. Проверь переписку"};
+  if (j && j.due*1000!==due) return {reason:"Плановое время отличается от согласованного. Проверь расписание"};
+  if (changed>due && !paid) return {reason:"Дата или этап изменились после времени напоминания. Проверь переписку"};
+  if (j?.reason) return {reason:j.reason};
+  if (j && j.state!=="ready") return {reason:"Напоминание не отправлено. Проверь причину в журнале"};
+  if (stale) return {reason:"Нет свежего отчёта от сервиса напоминаний. До проверки не повторяй"};
+  if (now<due || (!j && now<due+5*60000)) return {wait:true};
+  if (!j) return {reason:paid && changed>due ? "Отложка оформлена или изменена позже срока напоминания за три дня" :
+    "В очереди нет напоминания на эту дату. Проверь переписку и журнал"};
+  if (now<=due+(meeting ? 30 : 5)*60000) return {wait:true};
+  return {reason:"Напоминание задержано. Проверь журнал и переписку, до проверки не повторяй"};
+}
+
+export function holdControl(lead, link) {
+  const type = fieldValue(lead,3810737);
+  if (!["Бесплатная","Платная"].includes(type)) return "Уточни вид отложки";
+  const date = slaDate(lead,3810739);
+  if (!date) return "Уточни дату окончания отложки";
+  if (link && link.until!==new Date(date+3*3600000).toISOString().slice(0,10)) return "Сверь срок отложки в кассе и amoCRM";
+  if (type==="Платная") return "";
+  const shop = String(fieldValue(lead,3158921) || "").toLowerCase().trim();
+  if (!["на бауманской","на пятницкой"].includes(shop)) return "Уточни магазин у консультанта и заполни адрес в amoCRM";
+  if (!link || link.mirror || fieldValue(lead,3825941)!=="https://mansband-kassa.ru/#board/all/all/"+link.number)
+    return "Проверь наличие отложки в кассе. Ссылка в сделке не подтверждает оформление резерва";
+  if (shop!==link.store?.toLowerCase()) return "Сверь магазин заявки в кассе и amoCRM";
+  return "";
 }
 
 export function stageSla(lead, stage, entered, options = {}) {
@@ -411,7 +453,7 @@ export function normalizeLead(lead, users, extras = {}) {
 function readDue(lead, fieldId) {
   const due = unixDate(fieldValue(lead, fieldId));
   if (due == null) return null;
-  if ((fieldId === 3382311 || fieldId === 3185681) && calendarDay(due, "Europe/Moscow") === 20010101) return null;
+  if ((fieldId === 3382311 || fieldId === 3185681) && calendarDay(due, "Europe/Moscow") < 20200101) return null;
   return due;
 }
 
@@ -542,6 +584,41 @@ export function general(deals, mode, bounds, filters = {}) {
     if (outcome === "success" || (!spam && deal.qualAt != null && deal.qualAt <= at)) groups.qual.push(deal);
   }
   return groups;
+}
+
+// Use the same filtered cohort and historical outcome as the visible cards.
+export function qualifiedOutcome(groups, key) {
+  const qualified = new Set(groups.qual.map(deal => deal.id));
+  return groups[key].filter(deal => qualified.has(deal.id));
+}
+
+// Quality receives filtered results. A successful sale can count as a qual
+// without timestamps, but it cannot supply missing transition times.
+export function processingTimes(rows, period, manager) {
+  const samples = { target: [], qualification: [], result: [], cycle: [] };
+  const minute = ms => Math.floor(ms / 60000);
+  for (const deal of rows) {
+    if (manager !== "all" && deal.ownerId !== manager) continue;
+    const { created, closed, takenAt, qualAt } = deal;
+    const outcome = dealOutcome(deal, "results", period);
+    if (outcome !== "success" && outcome !== "fail") continue;
+    if (!Number.isFinite(created) || created <= 0 || !Number.isFinite(closed) || closed < created) continue;
+    samples.cycle.push({ deal, ms: closed - created });
+
+    // amoCRM records these fields to the minute, creation/closure to the second.
+    const within = ms => Number.isFinite(ms) && ms < period.cut &&
+      minute(created) <= minute(ms) && minute(ms) <= minute(closed);
+    const target = within(takenAt);
+    const qual = within(qualAt) && isQual(deal, period.cut - 1, "results");
+    if (target && qual && minute(qualAt) < minute(takenAt)) continue;
+    if (target) samples.target.push({ deal, ms: (minute(takenAt) - minute(created)) * 60000 });
+    if (target && qual) samples.qualification.push({ deal, ms: (minute(qualAt) - minute(takenAt)) * 60000 });
+    if (qual) samples.result.push({ deal, ms: (minute(closed) - minute(qualAt)) * 60000 });
+  }
+  return Object.fromEntries(Object.entries(samples).map(([key, entries]) => {
+    const total = entries.reduce((sum, entry) => sum + entry.ms, 0);
+    return [key, { entries, total, mean: entries.length ? total / entries.length : null }];
+  }));
 }
 
 export function qualOutsideTarget(groups, mode, bounds) {

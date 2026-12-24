@@ -1,3 +1,4 @@
+import { workspacePreview } from "./workspacePreview.js";
 import { z } from "zod";
 import { nextMoscowMidnight, phoneAgent } from "../plugins/auth.js";
 import { disconnectAccount } from "../ws/hub.js";
@@ -7,6 +8,7 @@ import { loginSchema, changePasswordSchema } from "@kassa/shared";
 import * as auth from "../services/auth.js";
 
 export default async function authRoutes(app: FastifyInstance) {
+  workspacePreview(app);
   function session(user: User, version: string | undefined, ua?: string) {
     const phone = phoneAgent(ua);
     const now = Math.floor(Date.now() / 1000);

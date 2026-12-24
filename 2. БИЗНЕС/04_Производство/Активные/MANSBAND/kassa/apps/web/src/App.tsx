@@ -1,12 +1,16 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState, useRef } from "react";
 import { TaskPushButton } from "./components/TaskPushButton";
-import { USE_MOCK } from "./api/client";
+import { api, ApiError, USE_MOCK } from "./api/client";
 import { StoreProvider, confirmFormLeave } from "./store";
 import { useAuth } from "./auth/AuthContext";
 import { Layout, SHOW_SHIFT_CLOSE, type Route } from "./components/Layout";
+import type { WorkspaceDraft, WorkspacePage, WorkspaceCatalog } from "./workspace/main";
+import type { Snapshot, State } from "./workspace/model";
 import type { DealKind } from "./data/types";
 import { parseAnalyticsPage, type AnalyticsPage } from "./lib/labels";
 
+const loadWorkspace = () => import("./workspace/main");
+const Workspace = lazy(loadWorkspace);
 const SettingsScreen = lazy(() => import("./views/SettingsScreen").then(m => ({ default: m.SettingsScreen })));
 const MessageTemplates = lazy(() => import("./views/MessageTemplates").then(m => ({ default: m.MessageTemplates })));
 const HistoryScreen = lazy(() => import("./views/AuditRoles").then(m => ({ default: m.HistoryScreen })));
@@ -23,6 +27,64 @@ const DealsBoard = lazy(() => import("./views/DealsBoard").then(m => ({ default:
 const NewDeal = lazy(() => import("./views/NewDeal").then(m => ({ default: m.NewDeal })));
 const CrmAnalytics = lazy(() => import("./views/CrmAnalytics").then(m => ({ default: m.CrmAnalytics })));
 const PhotoReview = lazy(() => import("./views/PhotoReview"));
+
+// The existing endpoint checks the individual account on both HEAD and GET.
+function useWorkspaceAccess() {
+  const { user } = useAuth();
+  const [result, setResult] = useState<{ id: string; allowed: boolean | "error" }>();
+  const [attempt, setAttempt] = useState(0);
+  const id = user?.role === "logist" ? user.id : null;
+  useEffect(() => {
+    if (!id || USE_MOCK) return;
+    const ctrl = new AbortController();
+    api.head("/stats/workspace-preview", ctrl.signal)
+      .then(() => { if (!ctrl.signal.aborted) setResult({ id, allowed: true }); })
+      .catch((err) => {
+        if (!ctrl.signal.aborted) setResult({ id, allowed: err instanceof ApiError && err.status === 403 ? false : "error" });
+      });
+    return () => ctrl.abort();
+  }, [id, attempt]);
+  return {
+    allowed: id && !USE_MOCK ? (result?.id === id ? result.allowed : undefined) : user?.role === "admin",
+    retry: () => { setResult(undefined); setAttempt(v => v + 1); },
+  };
+}
+
+type WorkspaceData =
+  | { snapshot: Snapshot; initialState: State }
+  | { message: string };
+
+function useWorkspaceData(userId: string | undefined, allowed: boolean) {
+  const [result, setResult] = useState<{ userId: string; value: WorkspaceData }>();
+  const [attempt, setAttempt] = useState(0);
+  const requestId = allowed ? userId : undefined;
+
+  useEffect(() => {
+    if (!requestId) return;
+    const controller = new AbortController();
+    // The compact snapshot is loaded once per session, as soon as access is known.
+    const done = (value: WorkspaceData) => {
+      if (!controller.signal.aborted) setResult({ userId: requestId, value });
+    };
+    const timer = window.setTimeout(() => {
+      Promise.all([api.getQuery<Snapshot>("/stats/workspace-preview", { view: "panel" }, controller.signal), loadWorkspace()])
+        .then(([snapshot, module]) => {
+          if (controller.signal.aborted) return;
+          if (snapshot.version !== 1) throw new Error("Unknown snapshot version");
+          done({ snapshot, initialState: module.prepareWorkspace(snapshot) });
+        })
+        .catch((err) => done({
+          message: err instanceof ApiError && err.status === 403 ? "Нет доступа" : "Не удалось загрузить панель",
+        }));
+    }, 0);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [requestId, attempt]);
+
+  return {
+    result: result?.userId === userId ? result?.value : undefined,
+    retry: () => { setResult(undefined); setAttempt(v => v + 1); },
+  };
+}
 
 function Screens({
   route,
@@ -114,6 +176,7 @@ function Screens({
 }
 
 const ROUTES: Route[] = [
+  "workspace",
   "board",
   "new",
   "certificates",
@@ -137,6 +200,7 @@ const LOGIST_ROUTES = new Set<Route>(["board", "products", "suits", "suit-front-
 
 interface HashState {
   route: Route;
+  workspacePage?: WorkspacePage;
   passwordFor?: string;
   analyticsPage: AnalyticsPage;
   kind: DealKind | null;
@@ -174,6 +238,10 @@ function parseHash(): HashState {
     return { ...EMPTY, route: "crm-analytics", analyticsPage: "mailings" };
   }
   const route = (ROUTES.includes(base as Route) ? base : "board") as Route;
+  if (route === "workspace") {
+    const page = parts[1];
+    return { ...EMPTY, route, workspacePage: page === "companies" || page === "finance" ? page : "queue" };
+  }
   if (route === "settings" && parts[1] === "passwords") {
     return { ...EMPTY, route, passwordFor: parts[2] ?? "" };
   }
@@ -207,8 +275,14 @@ export default function App() {
   const boardHome = isLogist || user?.role === "admin" ? "all" : "open";
   const [state, setState] = useState<HashState>(parseHash);
   const [navSeq, setNavSeq] = useState(0);
-  const blocked = isLogist && !LOGIST_ROUTES.has(state.route);
+  const workspace = useWorkspaceAccess();
+  const workspaceDraft = useRef<WorkspaceDraft>();
+  const workspaceCatalog = useRef<WorkspaceCatalog>();
+  const blocked = isLogist && state.route !== "workspace" && !LOGIST_ROUTES.has(state.route);
   const route = blocked ? "board" : state.route;
+  const workspaceData = useWorkspaceData(user?.id, workspace.allowed === true);
+  const workspaceResult = workspaceData.result;
+  const workspaceMessage = workspaceResult && "message" in workspaceResult ? workspaceResult.message : undefined;
 
   useEffect(() => {
     let accepted = location.hash;
@@ -265,13 +339,37 @@ export default function App() {
     <StoreProvider>
       <Layout
         route={route}
+        showWorkspace={workspace.allowed === true}
         setRoute={setRoute}
         onBoard={goBoard}
         onHome={() => goBoard("all", boardHome)}
       >
         {!USE_MOCK && <TaskPushButton inTasks={route === "tasks"} />}
         <Suspense fallback={<p className="text-mute" role="status">Загрузка…</p>}>
-        <Screens
+        {route === "workspace" && workspace.allowed !== true ? (
+          <p className="text-mute" role="status">
+            {workspace.allowed === "error" ? (
+              <>Не удалось проверить доступ. <button className="underline" onClick={workspace.retry}>Повторить</button></>
+            ) : workspace.allowed === false ? "Нет доступа" : "Загрузка…"}
+          </p>
+        ) : route === "workspace" ? (
+          workspaceResult && "snapshot" in workspaceResult ? (
+            <Workspace
+              page={state.workspacePage ?? "queue"}
+              draft={workspaceDraft}
+              catalogCache={workspaceCatalog}
+              d={workspaceResult.snapshot}
+              initialState={workspaceResult.initialState}
+            />
+          ) : (
+            <p className="text-mute" role="status">
+              {workspaceMessage ?? "Загрузка…"}
+              {workspaceMessage === "Не удалось загрузить панель" && (
+                <button className="ml-2 underline" onClick={workspaceData.retry}>Повторить</button>
+              )}
+            </p>
+          )
+        ) : <Screens
           route={route}
           analyticsPage={state.analyticsPage}
           passwordFor={state.passwordFor}
@@ -285,7 +383,7 @@ export default function App() {
           navSeq={navSeq}
           goBoard={goBoard}
           goNew={goNew}
-        />
+        />}
         </Suspense>
       </Layout>
     </StoreProvider>

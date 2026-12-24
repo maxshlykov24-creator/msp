@@ -21,7 +21,7 @@ import {
 import type { HallSectionId } from "@kassa/shared";
 import * as ms from "../clients/ms.js";
 import { extractIdFromHref } from "./bootstrap.js";
-import { SALE_ACCESSORY_DEFAULTS, isSaleAccessory } from "@kassa/shared";
+import { completeAccessoryIds, isSaleAccessory } from "@kassa/shared";
 import type { Deal, CatalogBrowseQuery, Product, SaleAccessory, SuitPart } from "@kassa/shared";
 import { catalogSuitModels, type CatalogSuitModel } from "./suitSets.js";
 
@@ -170,9 +170,8 @@ async function attachStock(rows: ProductRow[], storeName?: string): Promise<Prod
 export async function accessoryCatalogRows() {
   const [setting] = await pg<{ value: unknown }[]>`select value from app_settings where key = 'sale_accessories'`;
   const rows = setting?.value;
-  if (!Array.isArray(rows) || rows.length !== SALE_ACCESSORY_DEFAULTS.length ||
-      new Set(rows.map(row => row?.id)).size !== rows.length ||
-      rows.some(row => !row || !isSaleAccessory(row.id) || typeof row.label !== "string" || !row.label.trim() ||
+  if (!Array.isArray(rows) || !completeAccessoryIds(rows.map(row => row?.id)) ||
+      rows.some(row => !row || typeof row.label !== "string" || !row.label.trim() ||
         !Number.isSafeInteger(row.priceRub) || row.priceRub <= 0)) {
     throw Object.assign(new Error("Проверьте справочник аксессуаров кассы"), {statusCode: 503});
   }

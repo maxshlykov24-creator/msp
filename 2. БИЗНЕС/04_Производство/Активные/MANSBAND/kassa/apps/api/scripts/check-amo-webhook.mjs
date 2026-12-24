@@ -20,6 +20,23 @@ const check = (name) => {
   console.log(`ok ${checks}. ${name}`);
 };
 
+Object.assign(process.env, {DATABASE_URL:"postgres://unused", JWT_SECRET:"test-only-secret-at-least-16",
+  AMOCRM_API_BASE:"https://example.test/api/v4", AMOCRM_LONG_LIVED_TOKEN:"test-only-token-not-a-secret",
+  AMOCRM_PIPELINE_SALES:"9601214", AMOCRM_PIPELINE_COMPLAINTS:"9601246",
+  MOYSKLAD_API_BASE:"https://example.test", MOYSKLAD_API_TOKEN:"test-only-token-not-a-secret"});
+const { storeFromLead, requireDealStore } = await import("../src/services/deals.ts");
+const mappedStore = (...values) => storeFromLead({custom_fields_values:[{field_id:3158921,values}]},3158921);
+assert.equal(mappedStore(), "Не определён");
+assert.equal(mappedStore({value:"Не определен",enum_id:4893873}), "Не определён");
+assert.equal(mappedStore({value:"Бауманская",enum_id:123}), "Не определён");
+assert.equal(mappedStore({value:"Пятницкая"},{value:"Бауманская"}), "Не определён");
+assert.equal(mappedStore({value:"у Бауманской"}), "Не определён");
+assert.equal(mappedStore({value:"на Пятницкой",enum_id:4765787}), "На Пятницкой");
+assert.equal(mappedStore({value:"Новокузнецкая"}), "На Пятницкой");
+assert.equal(mappedStore({value:"на Бауманской",enum_id:4765789}), "На Бауманской");
+await assert.rejects(requireDealStore({store:"Не определён"}), {statusCode:409});
+check("Магазин для отложки подтверждается однозначно");
+
 const early = planAmoStatus({ ...sales, stage: "Новый лид", deal: null });
 assert.equal(early.type, "skip");
 assert.equal(early.reason, "no_local_effect");

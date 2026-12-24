@@ -29,6 +29,7 @@ import {
   mansbandPayoutAmount,
   paymentKindOf as paymentKind,
   paymentMethodLabel,
+  PAYMENT_METHODS,
   SARY_BONUS,
   selfPayouts,
   taskTitle,
@@ -957,14 +958,19 @@ async function processPayments(
       } else if (kind === "certificate") {
         // оплата сертификатом гасится в ledger/сертификатах, не как денежный платёж МС
       } else {
-        const doc = (await withIdempotency(`ms:${deal.id}:payment:${p.id}`, "ms", () => ms.createPaymentIn({
-          organization: org,
-          agent,
-          sum,
-          organizationAccount: account?.meta,
-          orderMeta: linkMeta,
-          description: `Касса #${deal.number} (${paymentMethodLabel(p.methodId)})`,
-        }))).result;
+        const doc = (await withIdempotency(`ms:${deal.id}:payment:${p.id}`, "ms", () => {
+          const method = PAYMENT_METHODS.find(m => m.id === p.methodId && (m.kind === "account" || m.kind === "card"));
+          if (!method) throw new HttpError(422, "Неизвестный способ безналичной оплаты. Платёж не отправлен в МойСклад.", null);
+          return ms.createPaymentIn({
+            organization: org,
+            agent,
+            sum,
+            methodLabel: method.label,
+            organizationAccount: account?.meta,
+            orderMeta: linkMeta,
+            description: `Касса #${deal.number} (${method.label})`,
+          });
+        })).result;
         msPaymentId = doc.id;
       }
     } catch (error) {

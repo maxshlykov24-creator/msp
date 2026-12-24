@@ -1547,19 +1547,19 @@ html.theme-light .mail-layout { --mail-panel: rgb(var(--ink-900)); --mail-row: r
 
 .mail-panel { min-width: 0; padding: 16px; border: 1px solid var(--mail-border); border-radius: 16px; background: var(--mail-panel); }
 .mail-panel h3 { font-size: 16px; font-weight: 600; }
-.mail-content:has(> .mail-metrics[aria-label="Результаты FRIDAY"]) > .mail-panel > p {
+.mail-content:has(> .mail-promo-metrics) > .mail-panel > p {
   margin-top: 4px;
   color: rgb(var(--mute-soft));
   font-size: 13px;
 }
 
 @container (min-width: 46rem) {
-  .mail-content:has(> .mail-metrics[aria-label="Результаты FRIDAY"]) {
+  .mail-content:has(> .mail-promo-metrics) {
     grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.1fr);
     align-items: start;
   }
-  .mail-metrics[aria-label="Результаты FRIDAY"] { grid-column: 1 / -1; }
-  .mail-metrics[aria-label="Результаты FRIDAY"] + .mail-panel + .mail-panel {
+  .mail-promo-metrics { grid-column: 1 / -1; }
+  .mail-promo-metrics + .mail-panel + .mail-panel {
     grid-column: 2;
     grid-row: 2 / span 2;
   }

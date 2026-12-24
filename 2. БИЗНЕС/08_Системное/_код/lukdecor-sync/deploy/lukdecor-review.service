@@ -1,0 +1,36 @@
+[Unit]
+Description=Lukdecor shared warehouse review
+After=network.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=lukdecor-review
+StateDirectoryMode=0700
+UMask=0077
+WorkingDirectory=/opt/lukdecor-review/app
+LoadCredential=users:/etc/lukdecor-review/users.json
+LoadCredential=source:/etc/lukdecor-review/source.json
+Environment=LUK_REVIEW_SOURCE=%d/source
+Environment=LUK_REVIEW_USERS=%d/users
+Environment=LUK_REVIEW_DB=/var/lib/lukdecor-review/review.sqlite
+ExecStart=/opt/lukdecor-review/venv/bin/python -B -m uvicorn review:app --host 127.0.0.1 --port 8776 --no-access-log
+Restart=on-failure
+RestartSec=4
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelModules=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=300M
+TasksMax=48
+
+[Install]
+WantedBy=multi-user.target

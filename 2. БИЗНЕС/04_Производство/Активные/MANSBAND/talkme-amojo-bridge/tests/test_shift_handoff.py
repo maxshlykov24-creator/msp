@@ -54,12 +54,12 @@ class CRM:
                 next(r for r in self.data[kind] if r["id"] == change["id"]).update(change)
             return httpx.Response(200, json={"_embedded": {kind: changes}})
         params = req.url.params
-        for key in ("id", "responsible_user_id", "entity_id", "entity_type", "is_completed"):
+        for key in ("id", "responsible_user_id", "entity_id", "entity_type", "is_completed", "pipeline_id", "status_id"):
             choices = {v for k, v in params.items() if k == f"filter[{key}]" or k.startswith(f"filter[{key}][")}
+            if key in ("pipeline_id", "status_id"):
+                choices = {v for k, v in params.items() if k.endswith(f"[{key}]")}
             if choices:
                 rows = [r for r in rows if str(int(r[key]) if isinstance(r[key], bool) else r[key]) in choices]
-        if "filter[statuses][0][status_id]" in params:
-            rows = [r for r in rows if r["status_id"] == 12]
         return httpx.Response(200, json={"_embedded": {kind: rows}})
 
 
@@ -171,3 +171,129 @@ def test_roster_uses_moscow_date_and_one_checkbox(monkeypatch, today, expected):
             campaign.duty(instant)
     else:
         assert campaign.duty(instant) == expected
+
+
+def add_inbound(crm, owner=h.ROUTER, pipeline=9601214, stage=12):
+    card = lead(6, owner, stage, [16])
+    card.update(pipeline_id=pipeline, created_by=0, updated_at=100)
+    crm.data["leads"].append(card)
+    crm.data["contacts"].append({"id": 16, "responsible_user_id": owner,
+                                 "_embedded": {"leads": [{"id": 6}]}})
+    crm.data["events"] = []
+    original = crm.get
+    def catalog(path):
+        data = original(path)
+        if path.endswith("/pipelines"):
+            data["_embedded"]["pipelines"].append({"id": pipeline,
+                "_embedded": {"statuses": [{"id": stage, "type": 0}]}})
+        return data
+    crm.get = catalog
+    return card
+
+
+def test_admin_work_transfer_preserves_custom_deadline_and_reverse(crm, monkeypatch):
+    card = add_inbound(crm)
+    task = dict(crm.data["tasks"][0], id=26, entity_id=6, responsible_user_id=h.ROUTER,
+                complete_till=1797541140, created_by=0)
+    crm.data["tasks"].append(task)
+    h.reconcile(crm, True)
+    assert all(obj["responsible_user_id"] == ANGELINA for obj in (card, task, crm.data["contacts"][-1]))
+    assert all(set(row) == {"id", "responsible_user_id"} for _, batch in crm.calls for row in batch)
+    crm.calls.clear()
+    h.reconcile(crm, True)
+    assert not crm.calls
+    monkeypatch.setattr(h, "duty", lambda _: NINA)
+    h.reconcile(crm, True)
+    assert task["responsible_user_id"] == card["responsible_user_id"] == NINA
+    assert task["complete_till"] == 1797541140
+
+
+def test_admin_assignment_protected_and_race_checked(crm):
+    card = add_inbound(crm)
+    crm.data["events"] = [dict(id=1, entity_type="lead", entity_id=6,
+        type="entity_responsible_changed", created_at=90, created_by=NINA)]
+    assert 6 not in h.collect(crm, NINA).targets["leads"]
+    crm.data["events"].clear()
+    plan = h.collect(crm, NINA)
+    card["updated_at"] += 1
+    h.apply_batch(crm, "leads", [6], plan, ANGELINA, NINA)
+    assert not crm.calls
+
+
+def test_supervisor_only_after_shift_activity(crm):
+    add_inbound(crm, h.SUPERVISOR)
+    assert 6 not in h.collect(crm, NINA).targets["leads"]
+    crm.data["events"] = [dict(id=1, entity_type="lead", entity_id=6,
+        type="lead_status_changed", created_at=91, created_by=NINA)]
+    assert 6 in h.collect(crm, NINA).targets["leads"]
+    crm.data["events"].append(dict(id=2, entity_type="lead", entity_id=6,
+        type="entity_responsible_changed", created_at=92, created_by=NINA))
+    assert 6 not in h.collect(crm, NINA).targets["leads"]
+
+
+def test_promo_requires_live_work(crm):
+    add_inbound(crm, h.ROUTER, *h.PROMO)
+    assert 6 not in h.collect(crm, NINA).targets["leads"]
+    crm.data["talks"].append(dict(talk_id=101, entity_id=None, entity_type=None, contact_id=16, is_in_work=True))
+    p = h.collect(crm, NINA)
+    assert 6 in p.targets["leads"] and 16 in p.targets["contacts"]
+
+
+def test_closed_lead_open_chat_keeps_historic_owner(crm):
+    crm.data["contacts"].append({"id": 16, "responsible_user_id": NINA,
+                                 "_embedded": {"leads": [{"id": 3}]}})
+    crm.data["tasks"].clear()
+    crm.data["talks"].append(dict(talk_id=101, entity_type="lead", entity_id=3, contact_id=16, is_in_work=True))
+    h.reconcile(crm, True)
+    assert crm.data["contacts"][-1]["responsible_user_id"] == ANGELINA
+    assert crm.data["leads"][2]["responsible_user_id"] == NINA
+
+
+def test_changed_deadline_or_private_task_never_overwritten(crm):
+    add_inbound(crm)
+    task = dict(crm.data["tasks"][0], id=26, entity_id=6, responsible_user_id=h.SUPERVISOR,
+                complete_till=100, created_by=h.SUPERVISOR)
+    crm.data["tasks"].append(task)
+    plan = h.collect(crm, NINA)
+    assert 26 not in plan.targets["tasks"]
+    crm.data["tasks"][0]["complete_till"] = 200
+    h.apply_batch(crm, "tasks", [21], plan, ANGELINA, NINA)
+    assert not crm.calls
+
+
+def test_read_throttled_then_recovered(crm, monkeypatch):
+    original = crm.amo.get
+    calls = []
+    def get(path, **kw):
+        calls.append(path)
+        if len(calls) == 1:
+            return httpx.Response(429, request=httpx.Request("GET", "https://example.test"))
+        return original(path, **kw)
+    monkeypatch.setattr(crm.amo, "get", get)
+    assert len(list(h.rows(crm, "tasks", {}))) == 4
+    assert len(calls) == 2
+
+
+def test_closed_inbox_transfers_only_live_contact(crm):
+    card = add_inbound(crm)
+    card["status_id"] = 143
+    chat = dict(talk_id=101, entity_type="lead", entity_id=6, contact_id=16, is_in_work=True)
+    crm.data["talks"].append(chat)
+    plan = h.collect(crm, NINA)
+    assert 16 in plan.chat_only and 6 not in plan.targets["leads"]
+    chat["is_in_work"] = False
+    h.apply_batch(crm, "contacts", [16], plan, ANGELINA, NINA)
+    assert not crm.calls
+    chat["is_in_work"] = True
+    h.reconcile(crm, True)
+    assert crm.data["contacts"][-1]["responsible_user_id"] == ANGELINA
+    assert card["responsible_user_id"] == h.ROUTER
+
+
+def test_direct_chat_after_closed_promo(crm):
+    card = add_inbound(crm, h.ROUTER, *h.PROMO)
+    card["status_id"] = 142
+    crm.data["talks"].append(dict(talk_id=101, entity_type=None, entity_id=None, contact_id=16, is_in_work=True))
+    h.reconcile(crm, True)
+    assert card["responsible_user_id"] == h.ROUTER
+    assert crm.data["contacts"][-1]["responsible_user_id"] == ANGELINA

@@ -187,7 +187,8 @@ export interface Deal {
   clientPhone: string;
   contactDeclined?: boolean;
   email?: string;
-  store: Store;
+  /** У карточки из amoCRM точка может ещё не быть подтверждена. */
+  store: Store | "Не определён";
   storeAddress?: string;
   channel?: string;
   purpose?: string;

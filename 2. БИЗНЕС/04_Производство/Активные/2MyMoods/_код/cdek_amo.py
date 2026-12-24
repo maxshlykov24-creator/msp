@@ -140,10 +140,18 @@ def fields(lead):
     return out
 
 
+def sales_lead(lead):
+    return (lead.get('pipeline_id') == SALES and not lead.get('is_deleted')
+            and not any('тест' in t.get('name', '').lower()
+                        for t in (lead.get('_embedded') or {}).get('tags') or []))
+
+
 def active(lead):
-    return (lead.get('pipeline_id') == SALES and lead.get('status_id') not in (WON, LOST)
-            and not lead.get('is_deleted') and not any('тест' in t.get('name', '').lower()
-            for t in (lead.get('_embedded') or {}).get('tags') or []))
+    return sales_lead(lead) and lead.get('status_id') not in (WON, LOST)
+
+
+def closed_shipment(lead):
+    return sales_lead(lead) and lead.get('status_id') == WON and shipment_candidate(lead)
 
 
 def source(lead):
@@ -157,6 +165,15 @@ def shipping_via_cdek(lead):
                for f in lead.get('custom_fields_values') or [] if f.get('field_id') == SHIPPING_METHOD
                for v in f.get('values') or []]
     return len(methods) == 1 and ('сдэк' in methods[0] or 'cdek' in methods[0])
+
+
+def shipment_candidate(lead):
+    # Missing method is admissible only with a track. The worker must still
+    # resolve that exact parcel through the merchant's CDEK account.
+    has_method = any(str(v.get('value') or '').strip()
+                     for f in lead.get('custom_fields_values') or [] if f.get('field_id') == SHIPPING_METHOD
+                     for v in f.get('values') or [])
+    return bool(source(lead)) and (not has_method or shipping_via_cdek(lead))
 
 
 def missing_shipment_track(lead):
@@ -196,6 +213,29 @@ def open_shipments(api, stages, missing=None):
         if not (data.get('_links') or {}).get('next') and len(group) < 250:
             return rows
     raise SyncError('incomplete_sales_scan')
+
+
+def closed_shipments(api, now):
+    # Bootstrap recent closures, then scan overlapping updates. Once found, an
+    # unfinished shipment stays in the durable watch list regardless of its age.
+    last = get('closed_scan')
+    field = 'updated_at' if last else 'closed_at'
+    since = int(last - 1800 if last else now - 45 * 86400)
+    result = {}
+    for page in range(1, 1001):
+        data = crm(api, 'GET', f'leads?filter[statuses][0][pipeline_id]={SALES}'
+                   f'&filter[statuses][0][status_id]={WON}&filter[{field}][from]={since}'
+                   f'&filter[{field}][to]={now}&limit=250&page={page}')
+        group = data.get('_embedded', {}).get('leads', [])
+        for lead in group:
+            if (lead.get('pipeline_id') != SALES or lead.get('status_id') != WON
+                    or not since <= lead.get(field, 0) <= now):
+                raise SyncError('closed_filter_mismatch')
+            if closed_shipment(lead):
+                result[lead['id']] = lead
+        if not data.get('_links', {}).get('next') and len(group) < 250:
+            return result
+    raise SyncError('incomplete_closed_scan')
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -324,11 +364,12 @@ def fresh(api, lid):
 
 
 def fingerprint(lead):
-    return lead.get('pipeline_id'), lead.get('status_id'), active(lead), fields(lead)
+    return (lead.get('pipeline_id'), lead.get('status_id'), active(lead), closed_shipment(lead),
+            shipping_via_cdek(lead), linked_order(lead), fields(lead))
 
 
 def write_changes(api, lead, changes, won, notice=None):
-    if not changes and not won:
+    if not changes and not won and not notice:
         return
     lid = lead['id']
     if fingerprint(fresh(api, lid)) != fingerprint(lead):
@@ -343,19 +384,24 @@ def write_changes(api, lead, changes, won, notice=None):
     if won:
         body['status_id'] = WON
     if notice:
-        # Reserve the shipment before the external write. A concurrent close or a lost
-        # PATCH response must never be interpreted as a confirmed automatic handover.
         key, payload = notice
+        # The primary key covers CDEK UUID. Serialize the second identity
+        # (track number) in the same transaction, even across different orders.
         with database() as db:
             db.execute('begin immediate')
-            order_id=payload.get('order') or ''
-            if order_id=='ambiguous':
-                order_id=''
-            existing=db.execute("select k from kv where k like 'handover:%' and "
-                                "(json_extract(v,'$.lead')=? or (?!='' and json_extract(v,'$.order')=?)) and "
-                                "coalesce(json_extract(v,'$.pilot'),0)=0 limit 1",(lid,order_id,order_id)).fetchone()
-            if existing is None:
-                db.execute('insert or ignore into kv values (?,?)', (key, json.dumps(payload)))
+            existing = db.execute(
+                "select 1 from kv where k like 'handover:%' and "
+                "(k=? or (json_extract(v,'$.number')=? and coalesce(json_extract(v,'$.pilot'),0)=0)) limit 1",
+                (key, payload['number']),
+            ).fetchone()
+            if existing:
+                notice = None
+            else:
+                db.execute('insert into kv values (?,?)', (key, json.dumps(payload)))
+    if not body:
+        if notice:
+            move_notice(key, lid, 'stage_pending', 'ready')
+        return
     # Reconcile a lost HTTP response before attempting another write.
     code, _ = api.req('PATCH', '/api/v4/leads/' + str(lid), body)
     after = fresh(api, lid)
@@ -659,6 +705,17 @@ def one_phone(contact):
     return next(iter(numbers)) if len(numbers) == 1 else None
 
 
+def recipient_matches(key, job, phone):
+    if not phone or not job.get('number'):
+        return False
+    entity = Carrier().order(job['number'])
+    if key != 'handover:' + entity['uuid'] or not delivery(entity)[2]:
+        return False
+    phones = (entity.get('recipient') or {}).get('phones') or []
+    return len(phones) == 1 and one_phone({'custom_fields_values': [
+        {'field_code': 'PHONE', 'values': [{'value': phones[0].get('number')}]}]}) == phone
+
+
 def deal_contact(api, job):
     lead = crm(api, 'GET', f'leads/{job["lead"]}?with=contacts')
     if (
@@ -668,17 +725,63 @@ def deal_contact(api, job):
         or (not job.get('pilot') and (lead.get('status_id') != WON or source(lead) != job['number']))
     ):
         raise SyncError('sale_changed')
-    contacts = lead.get('_embedded', {}).get('contacts', [])
-    main = [c['id'] for c in contacts if c.get('is_main') or len(contacts) == 1]
-    if len(main) != 1:
-        raise SyncError('no_unique_contact')
-    person = crm(api, 'GET', f'contacts/{main[0]}?with=leads')
-    if person.get('id') != main[0] or (job.get('contact') and person['id'] != job['contact']):
+    cid = main_contact(lead)
+    person = crm(api, 'GET', f'contacts/{cid}?with=leads')
+    if person.get('id') != cid or (job.get('contact') and person['id'] != job['contact']):
         raise SyncError('contact_changed')
     return lead, person
 
 
-def talk_history(api, lid, cid, ignore=()):
+def main_contact(lead):
+    contacts = lead.get('_embedded', {}).get('contacts', [])
+    main = [c['id'] for c in contacts if c.get('is_main') or len(contacts) == 1]
+    if len(main) != 1:
+        raise SyncError('no_unique_contact')
+    return main[0]
+
+
+def verify_group(api, members, number, cid=None):
+    # Only a shared shipment AND the same primary CRM contact allow reuse of a chat.
+    confirmed = {}
+    for lid in sorted(members):
+        lead = crm(api, 'GET', f'leads/{lid}?with=contacts')
+        if not lead or source(lead) != number:
+            continue  # a stale local binding after track replacement
+        if (lead.get('id') != lid or not (active(lead) or closed_shipment(lead))
+                or not shipment_candidate(lead) or linked_order(lead) == 'ambiguous'
+                or get('hold:' + str(lid)) == number):
+            raise SyncError('shared_track_conflict')
+        owner = main_contact(lead)
+        if cid is not None and owner != cid:
+            raise SyncError('shared_track_conflict')
+        cid = owner
+        confirmed[lid] = lead
+    return confirmed
+
+
+def shipment_group(api, lead, cid, number):
+    # A closed sibling can be outside the polling window. Search again before
+    # every send, and require an exact match in the dedicated field.
+    members = {lead['id']}
+    members.update(lid for lid, state in tracked().items() if state.get('number') == number)
+    for page in range(1, 101):
+        data = crm(api, 'GET', f'leads?query={urllib.parse.quote(number)}&limit=250&page={page}')
+        group = data.get('_embedded', {}).get('leads', [])
+        members.update(q['id'] for q in group if q.get('pipeline_id') == SALES and source(q) == number)
+        if not data.get('_links', {}).get('next') and len(group) < 250:
+            break
+    else:
+        raise SyncError('incomplete_track_search')
+    if len(members) == 1:
+        return {lead['id']: lead}
+    verified = verify_group(api, members, number, cid)
+    if lead['id'] not in verified or fingerprint(verified[lead['id']]) != fingerprint(lead):
+        raise SyncError('sale_changed')
+    return verified
+
+
+def talk_history(api, lid, cid, ignore=(), related=()):
+    allowed = {lid, *related}
     talks = {}
     recipient_chats = collections.defaultdict(set)
     for page in range(1, 101):
@@ -690,7 +793,7 @@ def talk_history(api, lid, cid, ignore=()):
             if t.get('source_id') in HANDOVER_CHANNELS and t.get('chat_id'):
                 recipient_chats[t['source_id']].add(t['chat_id'])
             if (
-                t.get('entity_id') == lid
+                t.get('entity_id') in allowed
                 and t.get('entity_type') in ('lead', 'leads')
                 and t.get('chat_id')
                 and t.get('source_id') in HANDOVER_CHANNELS
@@ -705,7 +808,9 @@ def talk_history(api, lid, cid, ignore=()):
         raise SyncError('no_previous_chat')
     # amo indexes chat events under the contact, then returns the linked lead.
     # Verify the actual lead and talk again for contacts with multiple orders.
-    lower = min(int(t['created_at']) for t in talks.values())
+    # amo may register the message a few seconds before the talk itself.
+    # Matching still requires the exact talk, contact, lead and source.
+    lower = max(0, min(int(t['created_at']) for t in talks.values()) - 60)
     upper = int(time.time())
     latest = {}
     inbound_ig = {}
@@ -726,7 +831,7 @@ def talk_history(api, lid, cid, ignore=()):
                 last_stamp = stamp
                 if e.get('linked_talk_contact_id') not in (None, cid):
                     raise SyncError('message_contact_mismatch')
-                if e.get('entity_type') != 'lead' or e.get('entity_id') != lid:
+                if e.get('entity_type') != 'lead' or e.get('entity_id') not in allowed:
                     continue
                 for val in e.get('value_after') or []:
                     msg = val.get('message', {})
@@ -734,6 +839,7 @@ def talk_history(api, lid, cid, ignore=()):
                     if (
                         not t
                         or msg.get('origin') != t['origin']
+                        or t.get('entity_id') != e.get('entity_id')
                         or (typ == 'outgoing_chat_message' and msg.get('id') in ignore)
                     ):
                         continue
@@ -772,6 +878,7 @@ def talk_history(api, lid, cid, ignore=()):
     if len(recipient_chats[selected]) != 1:
         raise SyncError('multiple_recipient_chats')
     return {
+        'lead': talks[tid]['entity_id'],
         'source': talks[tid]['source_id'],
         'talk': tid,
         'message': mid,
@@ -884,6 +991,9 @@ def crm_ticket(api, key, job):
         'whatsapp_first_contact_consent_unconfirmed': 'Проверь согласие на первое сообщение в WhatsApp.',
         'other_fresh_deal_may_be_promoted': 'У контакта есть другая новая сделка. Проверь её этап и переписку.',
         'late_handover': 'После вручения прошло больше суток.',
+        'shared_track_conflict': 'У сделок с одним треком различаются получатели или условия доставки.',
+        'no_verified_telegram_chat': 'Нет однозначного Telegram ID или подтверждённого номера получателя СДЭК.',
+        'no_verified_messages': 'Переписка есть, но сообщения по этой накладной не подтверждены.',
         'no_previous_chat': 'У основного контакта нет подтверждённой переписки по заказу.',
         'multiple_recipient_chats': 'У контакта несколько диалогов в этом канале. Уточни получателя.',
         'other_unresolved_instagram_attempt': 'В этой сделке есть незавершённая отправка в Instagram.',
@@ -1012,7 +1122,7 @@ def next_attempt(api, key, job):
         move('needs_review', reason='ambiguous_sales_order')
         return
     lead, person = deal_contact(api, job)
-    if not job.get('pilot') and (not shipping_via_cdek(lead) or linked_order(lead) != job.get('order', '')):
+    if not job.get('pilot') and (not closed_shipment(lead) or linked_order(lead) != job.get('order', '')):
         move('needs_review', reason='shipping_method_or_order_changed')
         return
     if job.get('pilot'):
@@ -1024,7 +1134,23 @@ def next_attempt(api, key, job):
             attempt[field] for attempt in known_attempts for field in ('message_id', 'amo_message_id')
             if attempt.get(field)
         }
-        hist = talk_history(api, lid, person['id'], own_messages)
+        group = shipment_group(api, lead, person['id'], job['number'])
+        hist = talk_history(api, lid, person['id'], own_messages, group)
+        if hist['lead'] != lid:
+            if state != 'ready' or job.get('attempts'):
+                move('needs_review', reason='dialog_or_phone_changed')
+                return
+            selected = group[hist['lead']]
+            if selected['status_id'] != WON:
+                move('ready', retry_at=time.time() + 60, reason='waiting_for_linked_sale')
+                return
+            # Rebind this same reservation before any POST. Bot echoes and
+            # fallback decisions must refer to the deal owning the conversation.
+            if not move('ready', lead=selected['id'], order=linked_order(selected),
+                        contact=person['id'], original_lead=lid):
+                return
+            lid = selected['id']
+            job = get(key)
     reserve = state in ('reserve_tg', 'reserve_wa')
     phone = one_phone(person)
     if reserve and (hist != job['history'] or phone != job.get('phone')):
@@ -1079,10 +1205,13 @@ def next_attempt(api, key, job):
                 if f.get('field_id') == 936125
                 for v in f.get('values') or []
             }
-            if len(ids) != 1 or not re.fullmatch(r'[1-9]\d{3,19}', next(iter(ids), '')):
+            if len(ids) == 1 and re.fullmatch(r'[1-9]\d{3,19}', next(iter(ids))):
+                data['chatId'] = ids.pop()
+            elif not ids and not job.get('pilot') and recipient_matches(key, job, phone):
+                data['phone'] = phone
+            else:
                 move('needs_review', reason='no_verified_telegram_chat')
                 return
-            data['chatId'] = ids.pop()
         elif phone:
             if channel == WA and reserve and not (job.get('pilot') or whatsapp_consent(api, job, phone)):
                 move('needs_review', reason='whatsapp_first_contact_consent_unconfirmed')
@@ -1147,9 +1276,12 @@ def dispatch_handovers(api):
             reason = exc.code if isinstance(exc, SyncError) else 'source_read_failed'
             transient = reason in (
                 'amo_unavailable',
+                'cdek_unavailable',
+                'cdek_http_429',
+                'amo_http_0',
                 'source_read_failed',
                 'amo_http_429',
-            ) or reason.startswith('amo_http_5')
+            ) or reason.startswith(('amo_http_5', 'cdek_http_5'))
             move_notice(
                 key,
                 job['lead'],
@@ -1167,7 +1299,8 @@ def managed_values(saved):
 def sync_one(api, carrier, lead, duplicates, apply):
     lid = lead['id']
     state = get(lid, {})
-    if not active(lead):
+    closed = closed_shipment(lead)
+    if not active(lead) and not closed:
         if apply and state.get('watch'):
             put(lid, dict(state, watch=False))
         return 'skipped'
@@ -1184,20 +1317,30 @@ def sync_one(api, carrier, lead, duplicates, apply):
             write_changes(api, lead, clear, False)
             put(lid, {'number': number, 'owned': {}, 'watch': bool(number)})
             lead = fresh(api, lid)
-            if fields(lead).get(TRACK, '') != number or not active(lead):
+            if fields(lead).get(TRACK, '') != number or not (active(lead) or closed_shipment(lead)):
                 raise SyncError('source_changed')
+            closed = closed_shipment(lead)
             vals = fields(lead)
         state, owned = {}, {}
     if not number:
         if apply and state.get('watch'):
             put(lid, {'number': '', 'watch': False})
         return 'empty'
+    if closed and state.get('finished') == number and not state.get('watch'):
+        return 'unchanged'
     if not re.fullmatch(r'[0-9]{5,20}', number) or number in duplicates:
         raise SyncError('duplicate_or_invalid_track')
     uid, handed_at, target = desired(carrier, lid, number, owned)
     handed = handed_at is not None
     if state.get('uuid') and state['uuid'] != uid:
         raise SyncError('shipment_identity_changed')
+    config = get('handover_bot') or {}
+    if closed and handed and (config.get('mode') != 'live' or handed_at < config['since']):
+        # Historical delivery. No CRM edits and no catch-up message.
+        if apply:
+            put(lid, dict(state, number=number, uuid=uid, stage=WON, watch=False, finished=number,
+                          error=None, pending={}))
+        return 'historical'
     changes = {}
     for fid, val in target.items():
         current = normalized(fid, vals.get(fid))
@@ -1211,25 +1354,34 @@ def sync_one(api, carrier, lead, duplicates, apply):
     # Allow a historical shipment to be held without suppressing a later replacement.
     day = target[DATE]
     before_sale = handed and day and lead.get('created_at') and day < dt.datetime.fromtimestamp(lead['created_at'], MSK).date().isoformat()
-    won = handed and not before_sale and get('hold:' + str(lid)) != number
+    eligible = handed and not before_sale and get('hold:' + str(lid)) != number
+    won = eligible and not closed
     if apply:
         state.update(number=number, uuid=uid, owned=owned, pending=changes, watch=True)
         put(lid, state)
         notice = None
-        config = get('handover_bot') if won else None
-        if (config and config.get('mode') == 'live' and handed_at >= config['since']
-                and shipping_via_cdek(lead)):
+        if (eligible and config.get('mode') == 'live' and handed_at >= config['since']
+                and shipment_candidate(lead)):
             notice = ('handover:' + uid, {'state': 'stage_pending', 'lead': lid, 'number': number,
                       'bot': config['id'], 'order': linked_order(lead), 'handed_at': handed_at, 'created_at': int(time.time())})
         write_changes(api, lead, changes, won, notice)
         owned.update(changes)
-        put(lid, dict(state, owned=owned, pending={}, watch=not won, stage=WON if won else lead['status_id'],
+        done = won or (closed and handed)
+        put(lid, dict(state, owned=owned, pending={}, watch=not done, finished=number if done else None,
+                      stage=WON if won else lead['status_id'],
                       error='delivery_predates_lead' if before_sale else None))
     return ('won' if won else 'fields') if changes or won else 'unchanged'
 
 
+EVENT_WRITE = threading.Lock()
+
+
 def enqueue(ids):
-    with database() as db:
+    if not ids:
+        return
+    # Serialize short writes within this process instead of competing for
+    # SQLite's writer lock during bursts. Acknowledge only after commit.
+    with EVENT_WRITE, database() as db:
         db.executemany('insert into events values (?,1) on conflict(lead) do update set revision=revision+1',
                        [(i,) for i in set(ids) if type(i) is int and i > 0])
 
@@ -1240,6 +1392,7 @@ def batch(api, carrier, stages, hourly, apply):
     if not hourly and not events:
         return {}
     watched = tracked()
+    scan_at = int(time.time())
     if not hourly:
         events = {lid: rev for lid, rev in events.items() if watched.get(lid, {}).get('retry_at', 0) <= time.time()}
         if not events:
@@ -1268,14 +1421,30 @@ def batch(api, carrier, stages, hourly, apply):
     needs_index = hourly or any(lid not in settled and active(l) and source(l) for lid, l in candidates.items())
     missing = []
     indexed = open_shipments(api, stages, missing) if needs_index else {}
-    dup = {n for n, count in collections.Counter(indexed.values()).items() if count > 1}
+    closed = closed_shipments(api, scan_at) if hourly else {}
+    groups = collections.defaultdict(set)
     for lid, number in indexed.items():
-        if any(other != lid and s.get('number') == number and s.get('stage') == WON for other, s in watched.items()):
-            dup.add(number)
+        groups[number].add(lid)
+    for lid, lead in {**closed, **candidates}.items():
+        if closed_shipment(lead):
+            groups[source(lead)].add(lid)
+    for lid, saved in watched.items():
+        if saved.get('number') and (saved.get('stage') == WON or saved.get('watch')):
+            groups[saved['number']].add(lid)
+    dup = set()
     ids = set(events)
     if hourly:
         ids.update(indexed)
+        ids.update(lid for lid, lead in closed.items() if watched.get(lid, {}).get('finished') != source(lead))
         ids.update(k for k, s in watched.items() if s.get('watch'))
+    for number, members in groups.items():
+        if len(members) > 1 and ids.intersection(members):
+            try:
+                verify_group(api, members, number)
+            except SyncError as exc:
+                if exc.code not in ('shared_track_conflict', 'no_unique_contact'):
+                    raise
+                dup.add(number)
     counts = collections.Counter()
     issues = {}
     for lid in sorted(ids):
@@ -1287,7 +1456,7 @@ def batch(api, carrier, stages, hourly, apply):
                 if apply and lid in watched:
                     put(lid, dict(watched[lid], watch=False))
             else:
-                lead = candidates.get(lid) or fresh(api, lid)
+                lead = candidates.get(lid) or closed.get(lid) or fresh(api, lid)
                 if active(lead) and source(lead) and indexed.get(lid) != source(lead):
                     raise SyncError('source_changed_during_scan')
                 result = sync_one(api, carrier, lead, dup, apply)
@@ -1313,6 +1482,7 @@ def batch(api, carrier, stages, hourly, apply):
         put('last_hour' if hourly else 'last_event', result)
         if hourly:
             put('missing_tracks', sorted(missing))
+            put('closed_scan', scan_at)
     return result
 
 def record_poll(slot, result):
@@ -1464,7 +1634,10 @@ def route(handler, method):
         except sqlite3.Error:
             handler._json(503, {'error': 'queue_unavailable'})
             return True
-        handler._json(200, {'ok': True})
+        try:
+            handler._json(200, {'ok': True})
+        except (BrokenPipeError, ConnectionResetError):
+            print('CDEK hook: disconnected after commit', flush=True)
         return True
     if method != 'GET':
         handler._json(405, {})
@@ -1632,7 +1805,7 @@ def main():
         threading.Thread(target=messaging_worker,daemon=True).start()
         while True:
             slot = int(time.time() // POLL_SECONDS)
-            full = get('completed_poll') != slot
+            full = get('completed_poll') != slot or not get('closed_scan')
             try:
                 if full:
                     stages = catalog(api)

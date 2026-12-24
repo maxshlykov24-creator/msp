@@ -321,7 +321,7 @@ export function DeliveryForm({ onDone, onBack = onDone }: { onDone: () => void; 
 
       <Card>
         <SectionTitle>Товары, стоимость и скидка</SectionTitle>
-        <ProductPicker items={items} onChange={setItems} />
+        <ProductPicker items={items} onChange={setItems} allowAccessories />
         <SuitSurchargeField fee={fee} />
         <div className="mt-3 max-w-[220px]">
           <div className="field-label">Доставка</div>

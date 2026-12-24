@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import {
-  DICTIONARY, QUALITY_SOURCES, stageSla, SALES, OFFLINE, ONLINE, TEST_TAG, acceptance,
+  DICTIONARY, QUALITY_SOURCES, stageSla, reminderControl, holdControl, slaDate, SALES, OFFLINE, ONLINE, TEST_TAG, acceptance,
   catalogProblems, chain, checkboxDisagreements, cohort, dailyQueueHistory, digestOverdue,
-  dealOutcome, funnel, general, isKassaWeekSuccess, kassaCases, kassaNumberFromLink, kassaStatus, liveStageNames, logisticsFunnel, medianHours, normalizeLead, outcomeAt, overdueStages, reopenGate, replyAudit, responseSummary, restrictDeals, slowReplyCutoff, wazzupReplies,
+  dealOutcome, funnel, general, processingTimes, qualifiedOutcome, isKassaWeekSuccess, kassaCases, kassaNumberFromLink, kassaStatus, liveStageNames, logisticsFunnel, medianHours, normalizeLead, outcomeAt, overdueStages, reopenGate, replyAudit, responseSummary, restrictDeals, slowReplyCutoff, wazzupReplies,
   overdueTasks, periodBounds, periodCovered, qualOutsideTarget, queueArchiveStart, queueAt, queueHistory, stageAt, zonedParts, zonedTimeToUtc,
 } from "../reports/crm-analytics-calc.mjs";
 import { collectTouch } from "./crm-analytics-touch.mjs";
@@ -10,6 +10,46 @@ import { makeProviderSnapshot, relateCalls, providerCall, crmNote } from "./crm-
 import { callbackMetrics } from "../reports/crm-analytics-calc.mjs";
 
 const TZ = "Europe/Moscow";
+{
+  const date=Date.parse("2026-12-12T00:00:00+03:00");
+  const due=date+10*3600000;
+  const today="legacy-meeting_today";
+  const ready={rule:today,date:"2026-12-12",state:"ready",due:due/1000};
+  const control=(min, patch={})=>reminderControl({rule:today,date,now:due+min*60000,jobs:[ready],changed:due-5000,...patch});
+  assert.ok(control(21).wait && control(30).wait);
+  assert.match(control(31).reason,/задержано/);
+  assert.match(control(1,{changed:due+1000}).reason,/изменились/);
+  assert.match(control(1,{stale:true}).reason,/свежего/);
+  assert.match(control(1,{enabled:[]}).reason,/выключен/);
+  assert.ok(control(4,{jobs:[]}).wait);
+  assert.match(control(5,{jobs:[]}).reason,/очереди/);
+  assert.match(control(6,{jobs:[{...ready,state:"pending"}]}).reason,/не повторяй/);
+  assert.match(control(0,{jobs:[{...ready,state:"uncertain"}]}).reason,/не повторяй/);
+  assert.ok(control(120,{jobs:[{...ready,state:"delivered"}]}).wait);
+  assert.ok(control(1500,{jobs:[]}).wait);
+  assert.match(control(10,{jobs:[{...ready,date:"2026-12-05",state:"delivered"}]}).reason,/очереди/);
+  assert.equal(control(-90,{jobs:[{...ready,reason:"Проверь чат"}]}).reason,"Проверь чат");
+  const paid="legacy-paid_hold";
+  const d3=due-3*86400000;
+  assert.ok(control(0,{now:d3+4*60000,rule:paid,jobs:[{...ready,rule:paid,state:"delivered",due:d3/1000}]}).wait);
+  assert.match(control(0,{now:d3+6*60000,rule:paid,jobs:[],changed:d3+1}).reason,/позже/);
+  const cf=(field_id,value)=>({field_id,values:[{value}]});
+  const card={custom_fields_values:[cf(3810737,"Бесплатная"),cf(3810739,date/1000),cf(3158921,"Не определен"),
+    cf(3825941,"https://mansband-kassa.ru/#board/all/all/42")]};
+  const link={number:42,until:"2026-12-12",store:"На Пятницкой"};
+  assert.match(holdControl(card),/магазин/);
+  card.custom_fields_values[2]=cf(3158921,"на Пятницкой");
+  assert.match(holdControl(card),/кассе/);
+  assert.match(holdControl(card,{...link,mirror:true}),/кассе/);
+  assert.match(holdControl(card,{...link,store:"На Бауманской"}),/магазин/);
+  assert.match(holdControl(card,{...link,until:"2026-12-13"}),/срок/);
+  assert.equal(holdControl(card,link),"");
+  card.custom_fields_values[0]=cf(3810737,"Платная");
+  card.custom_fields_values[2]=cf(3158921,"Не определен");
+  assert.equal(holdControl(card),"");
+  assert.equal(slaDate({custom_fields_values:[cf(3382311,Date.parse("2001-10-01")/1000)]},3382311),null);
+  assert.equal(slaDate({custom_fields_values:[cf(3382311,date/1000),cf(3382311,date/1000)]},3382311),null);
+}
 const users = new Map([[1, "Менеджер"]]);
 const monday = zonedTimeToUtc(2026, 11, 16, 0, 0, 0, TZ);
 assert.equal(monday, Date.parse("2026-11-15T21:00:00Z"));
@@ -88,6 +128,38 @@ const brokenGroups = general([broken], "sources", bounds, {});
 assert.equal(brokenGroups.success.length, 0);
 assert.equal(brokenGroups.target.length, 0);
 assert.equal(brokenGroups.unknown.length, 1);
+
+{
+  const min = 60000;
+  const lost = { ...spam, id: 15, reason: "Другое", created: monday + 25000,
+    takenAt: monday, qualAt: monday + 10 * min, closed: monday + 40 * min };
+  const noQual = { ...lost, id: 16, qualAt: null, ownerId: 2 };
+  const cohort = general([lost, noQual, spam, won, qualOnly], "results", bounds, { ready: true });
+  assert.equal(cohort.qual.length, 3);
+  assert.deepEqual(qualifiedOutcome(cohort, "fail"), [lost]);
+  assert.deepEqual(qualifiedOutcome(cohort, "success"), [won]);
+  assert.deepEqual(qualifiedOutcome(sourceGroups, "fail"), []);
+  const reopened = { ...lost, result: "Успех", closed: bounds.cut + min };
+  const historical = general([reopened, broken, qualOnly], "sources", bounds);
+  assert.deepEqual(qualifiedOutcome(historical, "fail"), [reopened]);
+  assert.deepEqual(qualifiedOutcome(historical, "success"), []);
+  assert.equal(historical.qual.length, 2);
+
+  const times = processingTimes([lost, noQual, won, spam, open, broken], bounds, 1);
+  assert.equal(times.target.mean, 0);
+  assert.equal(times.qualification.mean, 10 * min);
+  assert.equal(times.result.mean, 30 * min);
+  assert.equal(times.cycle.entries.length, 3);
+  assert.equal(times.cycle.total, 3 * 86400000 + 40 * min - 25000);
+  assert.equal(times.cycle.mean, times.cycle.total / 3);
+  const gaps = processingTimes([noQual, { ...lost, takenAt: null },
+    { ...lost, takenAt: lost.qualAt + min }, { ...lost, qualAt: bounds.cut },
+    { ...lost, created: 0 }, { ...lost, closed: lost.created - 1 }], bounds, "all");
+  assert.equal(gaps.cycle.entries.length, 4);
+  assert.equal(gaps.target.entries.length, 2);
+  assert.equal(gaps.qualification.mean, null);
+  assert.equal(gaps.result.entries.length, 1);
+}
 
 const placeholder = deal({ id: 8, fields: [field(3382311, Math.floor(Date.parse("2001-01-01T00:00:00+03:00") / 1000))] }, { stage: "Встреча назначена" });
 assert.equal(placeholder.stageDue, null);

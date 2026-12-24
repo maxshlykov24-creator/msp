@@ -11,7 +11,7 @@ import type {
 // Справочники, общие для фронта и бэка. Реальные значения из amoCRM / МойСклад / ТЗ.
 
 // Stable cash register IDs. Old stock items retain their original assortment IDs.
-export const SALE_ACCESSORY_DEFAULTS = [
+const originalAccessories = [
   { id: "accessory:tie", label: "Галстук", priceRub: 1500 },
   { id: "accessory:bowtie", label: "Бабочка", priceRub: 1500 },
   { id: "accessory:pocket-square", label: "Платок", priceRub: 700 },
@@ -21,8 +21,24 @@ export const SALE_ACCESSORY_DEFAULTS = [
   { id: "accessory:cufflinks-and-clip", label: "Комплект запонки и зажимы", priceRub: 2500 },
 ] as const;
 
+export const SALE_ACCESSORY_DEFAULTS = [
+  ...originalAccessories,
+  { id: "accessory:socks", label: "Носки", priceRub: 750 },
+  { id: "accessory:underwear", label: "Трусы", priceRub: 1500 },
+  { id: "accessory:suspenders", label: "Подтяжки", priceRub: 2500 },
+] as const;
+
 const accessoryIds = new Set<string>(SALE_ACCESSORY_DEFAULTS.map(row => row.id));
 export const isSaleAccessory = (productId: string) => accessoryIds.has(productId);
+
+// During rollout the server may still have the complete previous catalogue.
+// A partial update or a duplicate must never silently replace a valid entry.
+export function completeAccessoryIds(ids: readonly string[]): boolean {
+  const found = new Set(ids);
+  return found.size === ids.length && [originalAccessories, SALE_ACCESSORY_DEFAULTS].some(
+    catalog => catalog.length === found.size && catalog.every(row => found.has(row.id))
+  );
+}
 
 export function onlySaleAccessories(items: readonly {productId: string}[]): boolean {
   return items.length > 0 && items.every(item => isSaleAccessory(item.productId));
@@ -319,6 +335,7 @@ export const AD_SOURCES = [
   "Ютуб",
   "TikTok",
   "Pinterest",
+  "ChatGPT",
   "Промокод Чат невест",
   "Промокод Osoba",
   "Промокод Онливед",

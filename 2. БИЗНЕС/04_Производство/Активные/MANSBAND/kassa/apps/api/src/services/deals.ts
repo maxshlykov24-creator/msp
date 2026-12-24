@@ -269,6 +269,13 @@ export async function applyInboundAmoStage(
 ): Promise<{ deal: Deal; changed: boolean }> {
   const fields = await readAmoEditableFields(lead);
   const merged = mergeInboundAmoStage(deal, fields, stage, kind);
+  if (deal.id === `amo-${lead.id}` && !deal.moneyCancellation && !deal.amoEditOutbox && deal.syncStatus !== "failed") {
+    const store = storeFromLead(lead, await getFieldIdByName(AMO_LEAD_FIELDS.storeAddress));
+    if (store !== deal.store) {
+      merged.deal = { ...merged.deal, store, storeAddress: store === "Не определён" ? undefined : store };
+      merged.changed = true;
+    }
+  }
   if (!merged.changed) return merged;
   return { deal: await persist(merged.deal), changed: true };
 }
@@ -381,7 +388,10 @@ export async function reserveServerDeal(
     if (existing[0]) return { deal: existing[0].data as Deal, duplicate: true };
 
     if (options?.checkoutDay && options.checkoutDay !== moscowTodayYmd()) throw Object.assign(new Error("Начался новый день. Подтвердите магазин перед сохранением."), {statusCode:409});
-    if (options?.checkoutUserId) await checkCheckoutStore(tx, options.checkoutUserId, requested);
+    if (options?.checkoutUserId) {
+      await checkCheckoutStore(tx, options.checkoutUserId, requested);
+      requested.storeAddress = requested.store;
+    }
 
     const removed = await tx.execute(sql`select 1 from removed_test_deals where operation_key = ${idempotencyKey}
       or amo_id = ${requested.amoLeadId ?? null} union all select 1 from removed_test_crm where amo_id=${requested.amoLeadId ?? null} limit 1`);
@@ -479,6 +489,10 @@ async function updateDealFieldsLocked(
   if(deal.moneyCancellation)throw Object.assign(new Error("По заявке подтверждена денежная отмена"),{statusCode:409});
   const { reason, ...fields } = patch;
   const nextStage = fields.stage ?? deal.stage;
+  if ((deal.stage !== nextStage || fields.reservedUntil !== undefined && fields.reservedUntil !== deal.reservedUntil)
+      && ["Ждет товар", "Товар в пути", "Товар в магазине", "Товар отложен"].includes(nextStage)) {
+    await requireDealStore(deal);
+  }
   // The first queue release accepts descriptive edits only. Financial and workflow
   // mutations must finish through their existing synchronous handlers.
   const descriptive = new Set(["consultant", "purpose", "channel", "comment", "referredBy", "callManager"]);
@@ -530,6 +544,10 @@ export async function updateStage(
   const deal = await resolve(ref);
   if (!deal) return null;
   if(deal.moneyCancellation)throw Object.assign(new Error("По заявке подтверждена денежная отмена"),{statusCode:409});
+  if (!patch?.skipAmoWriteback && deal.stage !== stage &&
+      ["Ждет товар", "Товар в пути", "Товар в магазине", "Товар отложен"].includes(stage)) {
+    await requireDealStore(deal);
+  }
   if (stage === "Товар отложен") {
     const error = holdPaymentError(deal.paid);
     if (error) throw new Error(error);
@@ -1036,26 +1054,43 @@ function stageNameFor(statusId: number, pipelineId: number, statuses: StatusRow[
   );
 }
 
-function storeFromLead(lead: amo.AmoLead, storeFieldId: number | null): Store {
-  if (storeFieldId) {
-    const raw = lead.custom_fields_values?.find((f) => f.field_id === storeFieldId)?.values?.[0]?.value;
-    const v = String(raw ?? "").toLowerCase();
-    if (v.includes("онлайн")) return "Онлайн-магазин";
-    if (v.includes("пятниц") || v.includes("новокузнец")) return "На Пятницкой";
-    if (v.includes("бауман")) return "На Бауманской";
-  }
-  return "На Бауманской";
+export function storeFromLead(lead: amo.AmoLead, storeFieldId: number | null): Deal["store"] {
+  const values = lead.custom_fields_values?.filter(f => f.field_id === storeFieldId).flatMap(f => f.values ?? []);
+  if (!storeFieldId || values?.length !== 1) return "Не определён";
+  const { enum_id, value } = values[0]!;
+  if (enum_id === 4893873) return "Не определён";
+  if (enum_id === 4765787) return "На Пятницкой";
+  if (enum_id === 4765789) return "На Бауманской";
+  const name = String(value ?? "").trim().toLowerCase();
+  if (/^онлайн([- ]магазин)?$/.test(name)) return "Онлайн-магазин";
+  if (enum_id != null) return "Не определён";
+  if (/^(на )?(пятницкой|пятницкая|новокузнецкой|новокузнецкая)$/.test(name)) return "На Пятницкой";
+  if (/^(на )?(бауманской|бауманская)$/.test(name)) return "На Бауманской";
+  return "Не определён";
 }
 
-function funnelFromStore(store: Store): FunnelType {
+function funnelFromStore(store: Deal["store"]): FunnelType {
   return store === "Онлайн-магазин" ? "online" : "offline";
+}
+
+export async function requireDealStore(deal: Deal): Promise<void> {
+  const conflict = (message: string) => Object.assign(new Error(message), { statusCode: 409 });
+  if (!deal.store || deal.store === "Не определён") {
+    throw conflict("Уточните магазин в amoCRM и обновите заявку.");
+  }
+  if (!deal.amoLeadId) return;
+  const lead = await amo.getLead(deal.amoLeadId);
+  const field = await getFieldIdByName(AMO_LEAD_FIELDS.storeAddress);
+  if (!lead || lead.id !== Number(deal.amoLeadId) || storeFromLead(lead, field) !== deal.store) {
+    throw conflict("Проверьте магазин в кассе и amoCRM. Для этой заявки нужен один подтверждённый магазин.");
+  }
 }
 
 /**
  * Тип (онлайн/оффлайн) — по магазину.
  * Вид: жалобы/возвраты/обмены → defect; иначе sale.
  */
-function funnelAndKind(pipelineId: number, store: Store): { funnel: FunnelType; kind: DealKind } {
+function funnelAndKind(pipelineId: number, store: Deal["store"]): { funnel: FunnelType; kind: DealKind } {
   if (pipelineId === AMO_PIPELINE_COMPLAINTS) {
     return { funnel: funnelFromStore(store), kind: "defect" };
   }
@@ -1148,7 +1183,7 @@ async function mapLeadToDeal(
     clientName,
     clientPhone,
     store,
-    storeAddress: store,
+    storeAddress: store === "Не определён" ? undefined : store,
     items: [],
     payments: [],
     stage: stageNameFor(lead.status_id, lead.pipeline_id, statuses),

@@ -209,7 +209,7 @@ export function RefundForm({
             onManualWithoutBarcode={setManualCheck}
           />
           ) : (
-            <ProductPicker items={items} onChange={setItems} />
+            <ProductPicker items={items} onChange={setItems} allowAccessories />
           )}
           {manualCheck.length > 0 && (
             <div className="mt-3 text-[12px] text-mute">

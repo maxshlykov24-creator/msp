@@ -59,7 +59,7 @@ export function PaymentLines({
                 {when && <span>{when}</span>}
                 {typeof rem === "number" && (
                   <span className="text-emerald-300/90">
-                    остаток по серт. {moneyWithKopecks(rem)}
+                    после списания {moneyWithKopecks(rem)}
                   </span>
                 )}
               </div>
@@ -96,6 +96,9 @@ export function PaymentBlock({
   const [methodId, setMethodId] = useState("");
   const [amount, setAmount] = useState("");
   const [certNo, setCertNo] = useState("");
+  const numberInput = useRef<HTMLInputElement>(null);
+  // Только для подсказок в чеке. Новое списание требует проверки номера.
+  const [draftBalances, setDraftBalances] = useState<ReadonlyMap<string, number>>(() => new Map());
   const [certError, setCertError] = useState<string | null>(null);
   const [lookup, setLookup] = useState<{ number: string; cert?: Certificate; error?: string }>();
   const [lookupAttempt, setLookupAttempt] = useState(0);
@@ -162,21 +165,34 @@ export function PaymentBlock({
 
   /** Для каждой строки оплаты сертификатом — остаток после неё (нарастающим итогом). */
   const certRemainders = useMemo(() => {
-    const running: Record<string, number> = {};
+    const running = new Map<string, number>();
     const out: Record<string, number> = {};
     for (const p of payments) {
       const n = paymentCertificate(p);
       if (!n || savedPaymentIds.has(p.id)) continue;
-      if (running[n] == null) {
+      if (!running.has(n)) {
         const current = cert?.number === n ? cert : certificates.find(x => x.number === n);
-        if (!current || certificateSpendingError(current)) continue;
-        running[n] = Math.round(current.balance * 100);
+        if (current && certificateSpendingError(current)) continue;
+        const balance = current?.balance ?? draftBalances.get(n);
+        if (balance == null) continue;
+        const elsewhere = spentOnCertInForm(otherDraftPayments ?? [], n);
+        running.set(n, Math.round((balance - elsewhere) * 100));
       }
-      running[n] = Math.max(0, running[n]! - Math.round(p.amount * 100));
-      out[p.id] = running[n]! / 100;
+      const left = Math.max(0, running.get(n)! - Math.round(p.amount * 100));
+      running.set(n, left);
+      out[p.id] = left / 100;
     }
     return out;
-  }, [payments, certificates, cert, savedPaymentIds]);
+  }, [payments, certificates, cert, savedPaymentIds, draftBalances, otherDraftPayments]);
+
+  function changeNumber(next: string) {
+    if (canonicalCertificateNumber(next) !== number) {
+      setAmount("");
+      setLookup(undefined);
+    }
+    setCertNo(next);
+    setCertError(null);
+  }
 
   function add() {
     const a = amountNum;
@@ -189,6 +205,7 @@ export function PaymentBlock({
         setCertError(`Максимальная сумма списания в этом чеке: ${moneyWithKopecks(chargeLimit)}`);
         return;
       }
+      setDraftBalances(prev => new Map(prev).set(cert.number, cert.balance));
       setCertError(null);
     }
     const id = crypto.randomUUID();
@@ -242,6 +259,7 @@ export function PaymentBlock({
             value={methodId}
             placeholder="— выбрать —"
             onChange={(next) => {
+              if (next !== methodId && (isCert || findPaymentMethod(next)?.kind === "certificate")) setAmount("");
               setMethodId(next);
               setCertError(null);
             }}
@@ -287,6 +305,7 @@ export function PaymentBlock({
           />
         </div>
         <button
+          type="button"
           onClick={add}
           disabled={addBlocked}
           title={
@@ -312,14 +331,12 @@ export function PaymentBlock({
             <div>
               <div className="field-label">№ сертификата</div>
               <input
+                ref={numberInput}
                 className={`input ${number && problem ? "border-red-400/60" : ""}`}
                 aria-label="Номер сертификата"
                 placeholder=""
                 value={certNo}
-                onChange={(e) => {
-                  setCertNo(e.target.value);
-                  setCertError(null);
-                }}
+                onChange={(e) => changeNumber(e.target.value)}
               />
             </div>
             <div className="min-w-0">
@@ -367,6 +384,18 @@ export function PaymentBlock({
               )}
             </div>
           </div>
+          {remainder > otherDraftPaid && payments.some(p => paymentCertificate(p)) && (
+            <div className="flex flex-wrap items-center gap-3 text-[13px]">
+              <button
+                type="button"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-ink-700 hover:bg-ink-600 px-3 py-2 font-semibold text-white"
+                onClick={() => { changeNumber(""); numberInput.current?.focus(); }}
+              >
+                <Plus size={15} /> Ещё сертификат
+              </button>
+              <span className="text-mute">К доплате {moneyWithKopecks(remainder - otherDraftPaid)}</span>
+            </div>
+          )}
         </div>
       )}
 

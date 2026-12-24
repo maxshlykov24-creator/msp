@@ -118,6 +118,44 @@ def active_sale(row):
     return row["pipeline_id"] in SALES and row["status_id"] not in CLOSED
 
 
+def require_active(amo, on_id):
+    status, user = amo.req("GET", f"/api/v4/users/{on_id}")
+    if (not shift_roster.other(on_id) or status != 200 or user.get("id") != on_id
+            or user.get("rights", {}).get("is_active") is not True):
+        raise RuntimeError("Дежурный пользователь amoCRM не подтверждён")
+
+
+def from_new_stages(amo):
+    """Только рабочие этапы «Продаж» начиная с «Новой заявки», включая добавленные в CRM."""
+    pipeline = lib.PIPELINE_SALES_NEW
+    code, body = amo.req("GET", f"/api/v4/leads/pipelines/{pipeline}")
+    if code != 200 or body.get("id") != pipeline:
+        raise RuntimeError("Не подтверждена воронка Продажи")
+    stages = body["_embedded"]["statuses"]
+    start = next((s["sort"] for s in stages if s["id"] == lib.ST["new"] and s["type"] == 0), None)
+    if start is None:
+        raise RuntimeError("Не найден этап Новая заявка")
+    return {s["id"] for s in stages if s["type"] == 0 and s["id"] not in CLOSED and s["sort"] >= start}
+
+
+def polina_sales(amo):
+    pipeline = lib.PIPELINE_SALES_NEW
+    stages = from_new_stages(amo)
+    if not stages:
+        return set()
+    filters = [id_filter("responsible_user_id", [lib.USER_POLINA])]
+    for i, status in enumerate(sorted(stages)):
+        filters.extend([f"filter[statuses][{i}][pipeline_id]={pipeline}",
+                        f"filter[statuses][{i}][status_id]={status}"])
+    ids = set()
+    for row in records(amo, "leads", "&".join(filters)):
+        if (row["pipeline_id"] != pipeline or row["status_id"] not in stages
+                or row["responsible_user_id"] != lib.USER_POLINA):
+            raise RuntimeError("Ответ amoCRM не соответствует фильтру сделок Полины")
+        ids.add(row["id"])
+    return ids
+
+
 def sales(amo, on_id, off_id):
     for pipeline in sorted(SALES):
         code, body = amo.req("GET", f"/api/v4/leads/pipelines/{pipeline}")
@@ -215,17 +253,23 @@ def plan(amo, on_id, off_id):
 
 
 def apply_group(amo, kind, ids, on_id, off_id):
+    polina = off_id == lib.USER_POLINA
+    if polina and kind != "leads":
+        raise ValueError("У Полины передаём только сделки")
+    stages = from_new_stages(amo) if polina else set()
     related = kind in ("contacts", "companies")
     rows = list(by_ids(amo, kind, ids, include="leads" if related else None))
     shared = safe_relations(amo, rows, on_id, off_id) if related else set()
     update = [{"id": r["id"], "responsible_user_id": on_id} for r in rows
               if r["responsible_user_id"] == off_id and r["id"] not in shared
+              and (not polina or (r["pipeline_id"] == lib.PIPELINE_SALES_NEW and r["status_id"] in stages))
               and (kind != "leads" or active_sale(r))
               and (kind != "tasks" or not r["is_completed"])]
     if not update:
         return
     if roster(force=True)[0] != on_id:
         raise RuntimeError("График изменился во время передачи")
+    require_active(amo, on_id)
     expected = {r["id"] for r in update}
     print(f"Передача {kind} {off_id} -> {on_id}, ID: {sorted(expected)}", flush=True)
     code, body = amo.req("PATCH", f"/api/v4/{kind}", update)
@@ -241,6 +285,10 @@ def apply_group(amo, kind, ids, on_id, off_id):
 def nudge_lead(amo: lib.Amo, lead: dict) -> int | None:
     on_id, _ = roster()
     off_id = shift_roster.other(on_id)
+    if (off_id and lead["responsible_user_id"] == lib.USER_POLINA
+            and lead["pipeline_id"] == lib.PIPELINE_SALES_NEW and active_sale(lead)
+            and lead["status_id"] != lib.ST["unsorted"]):
+        off_id = lib.USER_POLINA
     if not off_id or not active_sale(lead) or lead["responsible_user_id"] != off_id:
         return None
     # Вебхук мог прийти до ручной смены владельца или закрытия.
@@ -253,6 +301,8 @@ def nudge_lead(amo: lib.Amo, lead: dict) -> int | None:
     except RuntimeError as exc:
         print(f"Передачу сделки {lead_id} проверит очередная сверка: {exc}", flush=True)
         return None
+    if off_id == lib.USER_POLINA:
+        return on_id
     try:
         query = f"filter[entity_type]=leads&filter[entity_id]={lead_id}&filter[is_completed]=0"
         tasks = [r["id"] for r in records(amo, "tasks", query)
@@ -277,9 +327,15 @@ def run(apply: bool, pretend: int | None = None) -> str:
     status, account = amo.req("GET", "/api/v4/account")
     if status != 200 or account.get("subdomain") != "2my":
         raise RuntimeError("Аккаунт 2MY не подтверждён")
-    status, user = amo.req("GET", f"/api/v4/users/{on_id}")
-    if status != 200 or user.get("rights", {}).get("is_active") is not True:
-        raise RuntimeError("Дежурный пользователь amoCRM не подтверждён")
+    require_active(amo, on_id)
+    # Отдельно от плана сменщиц, чтобы не передавать задачи и контакты Полины.
+    pending = polina_sales(amo)
+    print(f"Продажи Полины с Новой заявки включительно: {len(pending)}", flush=True)
+    if apply and pending:
+        for group in batches(pending):
+            apply_group(amo, "leads", group, on_id, lib.USER_POLINA)
+        if polina_sales(amo):
+            raise RuntimeError("Остались сделки Полины с Новой заявки включительно")
     changes = plan(amo, on_id, off_id)
     print("К передаче:", {kind: len(ids) for kind, ids in changes.items()}, flush=True)
     if apply and any(changes.values()):

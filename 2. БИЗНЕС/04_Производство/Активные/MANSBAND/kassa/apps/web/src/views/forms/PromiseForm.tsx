@@ -1,6 +1,6 @@
 import { api, USE_MOCK } from "../../api/client";
 import { DatePicker } from "../../components/DatePicker";
-import { isApproxDateStage } from "@kassa/shared";
+import { isApproxDateStage, onlySaleAccessories } from "@kassa/shared";
 import { useEffect, useState } from "react";
 import { UserCheck } from "lucide-react";
 import { useStore } from "../../store";
@@ -93,7 +93,7 @@ export function PromiseForm({ onDone, onBack = onDone }: { onDone: () => void; o
     !actualUntil && "Актуально до",
     !comment.trim() && "Комментарий",
     isApproxDateStage(stage) && !approxMeetingDate && "Примерная дата встречи или заказа",
-    movementRequiredGap(stage, movementCreated),
+    !onlySaleAccessories(items) && movementRequiredGap(stage, movementCreated),
   ].filter(Boolean) as string[];
   const fieldsFilled = missingRequired.filter((item) => item !== "Задача на перемещение").length === 0;
   const baseFilled = missingRequired.length === 0;
@@ -185,6 +185,7 @@ export function PromiseForm({ onDone, onBack = onDone }: { onDone: () => void; o
       <Card>
         <SectionTitle>Интересующие товары</SectionTitle>
         <ProductPicker
+          allowAccessories
           items={items}
           onChange={setItems}
           dealNumber={persistedNumber ?? undefined}

@@ -298,6 +298,10 @@ test("promise-to-reserve logistics preserves kind, source queue and idempotency"
       const services = {};
       const dealService = {
         getByNumber: async () => deal,
+        requireDealStore: async row => {
+          if (row.store === "Не определён") throw new Error("Уточните магазин");
+          assert.equal(row.store,deal.store);
+        },
         updateStage: async (_ref, stage) => {
           if (stage === "Товар отложен" && stage !== deal.stage) deal.reservedUntil = shared.defaultHoldUntil(deal.paid);
           deal.stage = stage; return { ...deal };
@@ -339,6 +343,11 @@ test("promise-to-reserve logistics preserves kind, source queue and idempotency"
       assert.equal(promiseTask.createdBy, "Тест");
       assert.equal(promiseTask.assigneeRole, "crm");
       deal.stage = "Ждет товар";
+      const originalStore = deal.store;
+      deal.store = "Не определён";
+      await services.taskFlow.onDealStage(deal, "Тест");
+      assert.equal(state.tasks.filter(t => t.kind === "movement").length,0);
+      deal.store = originalStore;
       await services.taskFlow.onDealStage(deal, "Тест");
       await services.taskFlow.onDealStage(deal, "Тест");
       assert.equal(state.tasks.filter((t) => t.kind === "movement").length, 1, "one setup reminder");
@@ -372,6 +381,10 @@ test("promise-to-reserve logistics preserves kind, source queue and idempotency"
       assert.equal(deal.stage, "Товар в магазине");
       const reserve = state.tasks.find((t) => t.kind === "reserve");
       assert.ok(reserve, "acceptance creates reserve task");
+      deal.store = "На Пятницкой";
+      await assert.rejects(() => services.tasks.completeTask(reserve.id, "Тест"), /Магазин задачи/);
+      assert.equal(reserve.status, "pending");
+      deal.store = originalStore;
       deal.paid = 2999;
       await assert.rejects(() => services.tasks.completeTask(reserve.id, "Тест"), /3 000/);
       assert.equal(reserve.status, "pending", "insufficient payment must not close the reserve task");
@@ -619,6 +632,55 @@ test("receipt and referral discounts stay in full and partial returns, including
 });
 
 
+test("безналичный платёж передаёт только точную активную ссылку МойСклад", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { createRequire } = await import("node:module");
+  const { runInNewContext } = await import("node:vm");
+  const api = new URL("../../../apps/api/", import.meta.url);
+  const ts = createRequire(new URL("package.json", api))("typescript");
+  const code = readFileSync(new URL("src/clients/ms.ts", api), "utf8");
+  const field = { name: "Способ оплаты", type: "customentity", meta: { href: "field", type: "attributemetadata" },
+    customEntityMeta: { href: "/entity/customentity/00000000-0000-0000-0000-000000000001/metadata" } };
+  const option = { name: "РС Бауманская", meta: { href: "account-method", type: "customentity" } };
+  const input = { methodLabel: option.name, sum: 4370000, organization: {}, agent: {}, orderMeta: { href: "order" } };
+  let options = [option];
+  let failure;
+  const sent = [];
+  class HttpError extends Error {
+    constructor(status, message, body) { super(message); Object.assign(this, { status, body }); }
+  }
+  class HttpClient {
+    async get(path) {
+      const rows = path.includes("/metadata/attributes") ? [field] : options;
+      return { rows, meta: { size: rows.length } };
+    }
+    async post(path, body) {
+      assert.equal(path, "/entity/paymentin");
+      sent.push(body);
+      if (failure) throw failure;
+      return { id: "doc" };
+    }
+  }
+  const exports = {};
+  runInNewContext(ts.transpile(code, { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }),
+    { exports, require: () => ({ HttpClient, HttpError, getEnv: () => ({}) }) });
+  assert.equal((await exports.createPaymentIn(input)).id, "doc");
+  assert.equal(sent[0].attributes[0].meta.href, field.meta.href);
+  assert.equal(sent[0].attributes[0].value.meta.href, option.meta.href);
+  assert.equal(sent[0].sum, input.sum);
+  assert.equal(sent[0].operations[0].meta.href, "order");
+  for (options of [[], [option, option], [{ ...option, archived: true }], [{ ...option, name: "РС Бауманская 2" }]]) {
+    await assert.rejects(exports.createPaymentIn(input), { status: 422 });
+  }
+  assert.equal(sent.length, 1);
+  options = [option];
+  failure = new HttpError(412, "POST", { errors: [{ code: 1001 }] });
+  await assert.rejects(exports.createPaymentIn(input), { status: 412, message: /1001.*Не добавляйте/ });
+  failure = new HttpError(0, "network");
+  await assert.rejects(exports.createPaymentIn(input), { status: 0 });
+  assert.equal(sent.length, 3);
+});
+
 test("server rejects unpaid success, forged totals, duplicate payments and missing defect evidence", async () => {
   const {financialDealError} = await import('../dist/index.js');
   const complete={...baseDeal,stage:'Успех',clientPhone:'+79990000000',channel:'Сайт',purpose:'Работа',items:[{productId:'a',name:'A',price:100,qty:1}],total:100,paid:100,payments:[{id:'p',methodId:'cash',amount:100}]};
@@ -698,8 +760,24 @@ test("mixed-size suit surcharge survives edits and is allocated only to its suit
 
 test("безостаточные аксессуары сохраняют платную и подарочную строки при частичном возврате", async () => {
   const { SALE_ACCESSORY_DEFAULTS, isSaleAccessory, returnableItems, cartLineTotal } = await import("../dist/index.js");
-  assert.equal(SALE_ACCESSORY_DEFAULTS.length, 7);
-  assert.equal(new Set(SALE_ACCESSORY_DEFAULTS.map(p => p.id)).size, 7);
+  assert.equal(SALE_ACCESSORY_DEFAULTS.length, 10);
+  assert.equal(new Set(SALE_ACCESSORY_DEFAULTS.map(p => p.id)).size, 10);
+  const { onlySaleAccessories, AD_SOURCES, completeAccessoryIds } = await import("../dist/index.js");
+  const ids = SALE_ACCESSORY_DEFAULTS.map(p => p.id);
+  assert.ok(completeAccessoryIds(ids.slice(0, 7)));
+  assert.ok(completeAccessoryIds([...ids].reverse()));
+  assert.equal(completeAccessoryIds(ids.slice(0, 8)), false);
+  assert.equal(completeAccessoryIds(ids.slice(1, 8)), false);
+  assert.equal(completeAccessoryIds([...ids.slice(0, 6), ids[0]]), false);
+  assert.equal(AD_SOURCES.filter(source => source === "ChatGPT").length, 1);
+  const extras = SALE_ACCESSORY_DEFAULTS.slice(7);
+  assert.deepEqual(extras.map(p => [p.label, p.priceRub]), [["Носки", 750], ["Трусы", 1500], ["Подтяжки", 2500]]);
+  const items = extras.map(p => ({ productId: p.id, name: p.label, price: p.priceRub, qty: 1 }));
+  assert.equal(onlySaleAccessories(items), true);
+  assert.equal(onlySaleAccessories([...items, { productId: "stock-socks" }]), false);
+  for (const kind of ["company", "delivery", "deferred", "promise"]) {
+    assert.equal(recalculateDealTotals({ ...baseDeal, kind, items: [], total: 0 }, { items }).total, 4750);
+  }
   const [tie,, square] = SALE_ACCESSORY_DEFAULTS;
   const line = (p, qty) => ({ productId:p.id, name:p.label, price:p.priceRub, qty });
   assert.ok(isSaleAccessory(square.id));

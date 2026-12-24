@@ -744,10 +744,15 @@ export function DealWorkspace({
             </Field>
           </Card>
         )}
+        {live.store === "Не определён" && <p role="status" className="text-sm text-amber-200">
+          Уточните магазин в amoCRM и обновите заявку, чтобы оформить отложку или перемещение.
+          {live.amoLeadId && <a className="ml-2 underline" target="_blank" rel="noreferrer"
+            href={"https://mansband.amocrm.ru/leads/detail/" + live.amoLeadId}>Открыть сделку</a>}
+        </p>}
         <DealActionsBar
-          tasks={{
+          tasks={live.store === "Не определён" ? undefined : {
             dealNumber: live.number,
-            store: live.store || "На Бауманской",
+            store: live.store,
             onCreated: readOnly ? undefined : (task) => {
               addDealComment(
                 live.id,
@@ -873,9 +878,10 @@ export function DealWorkspace({
             readOnly={readOnly || posted}
             noPrice={live.kind === "rental"}
             dealNumber={live.number}
-            allowAccessories={canEdit}
+            allowAccessories={canEdit && ["sale", "company", "delivery", "deferred", "promise", "cert_plastic", "cert_digital", "exchange"].includes(live.kind)}
             dealKind={live.kind}
-            movementStore={live.store || "На Бауманской"}
+            showMovement={live.store !== "Не определён"}
+            movementStore={live.store}
             onMovementCreated={(summary) => {
               setMovementCreated(true);
               void (async () => {

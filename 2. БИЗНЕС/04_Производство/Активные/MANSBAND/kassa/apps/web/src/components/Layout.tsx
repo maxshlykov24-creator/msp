@@ -5,6 +5,7 @@ import {
   PanelLeft,
   PlusCircle,
   LayoutList,
+  PanelsTopLeft,
   Boxes,
   ClipboardList,
   Ticket,
@@ -31,6 +32,7 @@ import { BrandLogo } from "./BrandLogo";
 export const SHOW_SHIFT_CLOSE = true;
 
 export type Route =
+  | "workspace"
   | "board"
   | "new"
   | "certificates"
@@ -86,6 +88,7 @@ export function Layout({
   setRoute,
   onBoard,
   onHome,
+  showWorkspace,
   children,
 }: {
   route: Route;
@@ -93,6 +96,7 @@ export function Layout({
   onBoard: (group: string, status: string) => void;
   /** Клик по логотипу — на главную (все заявки). */
   onHome: () => void;
+  showWorkspace: boolean;
   children: ReactNode;
 }) {
   const { setActiveConsultant, queue } = useStore();
@@ -104,9 +108,12 @@ export function Layout({
   ).length;
   const canSeeMoney = canSeeFinanceQueues(user?.role);
   const isLogist = user?.role === "logist";
-  const mobileNav: typeof MOBILE_NAV_BASE = isLogist
+  const regularNav: typeof MOBILE_NAV_BASE = isLogist
     ? [...MOBILE_NAV_BASE.filter(item => item.id !== "new"), STATISTICS_NAV]
     : canSeeMoney ? [...MOBILE_NAV_BASE, MOBILE_NAV_FINANCE] : MOBILE_NAV_BASE;
+  const mobileNav: typeof MOBILE_NAV_BASE = showWorkspace
+    ? [...regularNav, { id: "workspace", label: "Панель", icon: <PanelsTopLeft {...ICO} /> }]
+    : regularNav;
 
   // Дефолт консультанта в формах = имя залогиненного, если он в справочнике.
   useEffect(() => {
@@ -201,6 +208,13 @@ export function Layout({
   ] : work;
 
   const backoffice: RailItem[] = [
+    ...(showWorkspace ? [{
+      id: "workspace",
+      label: "Рабочая панель",
+      icon: <PanelsTopLeft {...ICO} />,
+      active: route === "workspace",
+      onClick: () => setRoute("workspace"),
+    }] : []),
     ...(canSeeMoney
       ? [
           {
@@ -340,7 +354,7 @@ export function Layout({
           <nav
             aria-label="Основное меню"
             className={`kassa-mobile-nav kassa-chrome md:hidden border-t grid shrink-0 ${
-              mobileNav.length === 5 ? "grid-cols-5" : "grid-cols-4"
+              mobileNav.length === 6 ? "grid-cols-6" : mobileNav.length === 5 ? "grid-cols-5" : "grid-cols-4"
             }`}
           >
             {mobileNav.map((n) => {

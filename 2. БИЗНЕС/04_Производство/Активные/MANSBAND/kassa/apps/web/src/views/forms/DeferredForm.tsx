@@ -1,6 +1,6 @@
 import { api, USE_MOCK } from "../../api/client";
 import { DatePicker } from "../../components/DatePicker";
-import { defaultHoldUntil, holdPaymentError, isPaidHold } from "@kassa/shared";
+import { defaultHoldUntil, holdPaymentError, isPaidHold, onlySaleAccessories } from "@kassa/shared";
 import { useEffect, useState } from "react";
 import { UserCheck } from "lucide-react";
 import { useStore } from "../../store";
@@ -144,7 +144,7 @@ export function DeferredForm({ onDone, onBack = onDone }: { onDone: () => void; 
     ...changeTipsMissing(paid, total, changeInfo, tips),
     ...changeTipsMissing(topUpPaid, Math.max(0, remainder), topUp.changeInfo, topUp.tips),
   ].filter(Boolean) as string[];
-  const missingRequired = [...fieldGaps, movementRequiredGap(stage, movementCreated)].filter(Boolean) as string[];
+  const missingRequired = [...fieldGaps, !onlySaleAccessories(items) && movementRequiredGap(stage, movementCreated)].filter(Boolean) as string[];
   const fieldsFilled = fieldGaps.length === 0;
   const baseFilled = missingRequired.length === 0;
 
@@ -247,6 +247,7 @@ export function DeferredForm({ onDone, onBack = onDone }: { onDone: () => void; 
       <Card>
         <SectionTitle>Товары, стоимость и скидка</SectionTitle>
         <ProductPicker
+          allowAccessories
           items={items}
           onChange={setItems}
           dealNumber={persistedNumber ?? undefined}

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { ReactNode } from "react";
 import {
   LayoutList,
@@ -135,7 +135,7 @@ export function Layout({
       {/* Main */}
       <div className="flex-1 flex flex-col min-w-0">
         <header className="sticky top-0 z-30 border-b border-ink-800 bg-ink-950/70 backdrop-blur">
-          <div className="px-4 md:px-8 py-3.5 flex items-center gap-3">
+          <div className="px-3 sm:px-4 md:px-8 py-3.5 flex items-center gap-2 sm:gap-3">
             <img src={logoFull} alt="MANSBAND" className="md:hidden h-7 w-auto select-none" />
             <div className="flex-1" />
             <Selector
@@ -224,9 +224,12 @@ function NavGroup({
   const childActive = items.some((i) => i.group === activeGroup);
   const [open, setOpen] = useState(defaultOpen || childActive);
 
-  useEffect(() => {
+  // При входе в группу раскрываем её один раз, дальше выбор за пользователем.
+  const [wasActive, setWasActive] = useState(childActive);
+  if (childActive !== wasActive) {
+    setWasActive(childActive);
     if (childActive) setOpen(true);
-  }, [childActive]);
+  }
 
   return (
     <div>
@@ -273,10 +276,11 @@ function Selector({
   onChange: (v: string) => void;
 }) {
   return (
-    <div className="relative inline-flex items-center gap-2 rounded-lg border border-ink-700 bg-ink-900 pl-3 pr-2 py-2 hover:border-gold/40 transition">
-      <span className="text-mute">{icon}</span>
+    <div className="relative inline-flex min-w-0 items-center gap-2 rounded-lg border border-ink-700 bg-ink-900 pl-3 pr-2 py-2 hover:border-gold/40 transition">
+      <span className="hidden min-[360px]:inline text-mute">{icon}</span>
       <select
-        className="bg-transparent text-[13px] text-white font-medium focus:outline-none appearance-none pr-4 cursor-pointer"
+        aria-label="Магазин"
+        className="min-w-0 truncate bg-transparent text-[13px] text-white font-medium focus:outline-none appearance-none pr-4 cursor-pointer"
         value={value}
         onChange={(e) => onChange(e.target.value)}
       >
@@ -321,12 +325,14 @@ function UserMenu({
     <div className="relative">
       <button
         onClick={() => setOpen((v) => !v)}
+        aria-label={`Меню пользователя, ${active}`}
+        aria-expanded={open}
         className="inline-flex items-center gap-2 rounded-lg border border-ink-700 bg-ink-900 pl-2 pr-2.5 py-2 hover:border-gold/40 transition"
       >
         <span className="w-6 h-6 rounded-full bg-gold/20 text-gold-soft grid place-items-center text-[11px] font-bold">
           {active[0]}
         </span>
-        <span className="text-[13px] text-white font-medium max-w-[120px] truncate">{active}</span>
+        <span className="sr-only min-[490px]:not-sr-only min-[490px]:truncate text-[13px] text-white font-medium max-w-[120px]">{active}</span>
         <ChevronDown size={14} className="text-mute" />
       </button>
 

@@ -85,6 +85,8 @@ function timeoutFor(method: string, path: string): number {
   if (path === "/auth/login" && method === "POST") return LOGIN_TIMEOUT_MS;
   if (path.split("?")[0] === "/auth/me") return ME_TIMEOUT_MS;
   if (isAuthPath(path)) return ME_TIMEOUT_MS;
+  if (path === "/stats/workspace-preview?view=panel" || (method === "HEAD" && path === "/stats/workspace-preview")) return 10_000;
+  if (path === "/stats/workspace-preview?view=catalog") return 20_000;
   if (path === "/deals" || path.startsWith("/deals?")) return DEALS_TIMEOUT_MS;
   return REQUEST_TIMEOUT_MS;
 }
@@ -134,6 +136,7 @@ async function requestOnce<T>(
     signal?.removeEventListener("abort", cancel);
   }
 
+  if (method === "HEAD" && res.ok) return undefined as T;
   let data: unknown = null;
   try {
     data = text ? JSON.parse(text) : null;
@@ -183,7 +186,7 @@ export async function warmupApi(): Promise<void> {
 }
 
 async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-  if (method !== "GET") reads.clear();
+  if (method !== "GET" && method !== "HEAD") reads.clear();
   const timeoutMs = timeoutFor(method, path);
   const maxAttempts =
     method === "POST" && path === "/auth/login" ? 3 : method === "GET" && path === "/auth/me" ? 1 : 1;
@@ -269,6 +272,7 @@ function read<T>(path: string, signal?: AbortSignal): Promise<T> {
 }
 export const api = {
   get: read,
+  head: (path: string, signal?: AbortSignal) => request<void>("HEAD", path, undefined, signal),
   getQuery: <T>(
     path: string,
     params: Record<string, string | number | boolean | null | undefined>, signal?: AbortSignal

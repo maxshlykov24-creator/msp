@@ -222,7 +222,7 @@ def order_for(source, routing=None):
     raise ValueError("unknown_conversation_origin")
 
 
-def resolve_plan(db, c, lead, contact, s, r, *, calendar=False, calendar_job=None, routing=None):
+def resolve_plan(db, c, lead, contact, s, r, *, calendar=False, calendar_job=None, routing=None, meeting=False):
     from app.reservation_reminders import first, recipient
     talks = c.get("/api/v4/talks", **{"filter[contact_id]": contact["id"], "limit": 250}).get("_embedded", {}).get("talks", [])
     if len(talks) >= 250:
@@ -231,10 +231,18 @@ def resolve_plan(db, c, lead, contact, s, r, *, calendar=False, calendar_job=Non
     data = c.get("/api/v4/events", **{"filter[entity]": "contact", "filter[entity_id]": contact["id"],
         "filter[type]": "incoming_chat_message", "limit": 100})
     latest = []
+    native_inbound = {}
     for event in data.get("_embedded", {}).get("events", []):
         for value in event.get("value_after") or []:
             msg = value.get("message") or {}
             if msg.get("talk_id") in talks:
+                talk = talks[msg["talk_id"]]
+                if meeting and (talk.get("entity_type"), talk.get("entity_id")) != ("lead", lead["id"]):
+                    continue
+                if (meeting and msg.get("origin") == "instagram_business"
+                        and (event.get("entity_type"), event.get("entity_id")) == ("lead", lead["id"])):
+                    native_inbound[talk["talk_id"]] = max(
+                        native_inbound.get(talk["talk_id"], 0), int(event["created_at"]))
                 latest.append((int(event["created_at"]), msg.get("origin")))
     def origin_transport(origin):
         if calendar and origin == "instagram_business":
@@ -257,16 +265,21 @@ def resolve_plan(db, c, lead, contact, s, r, *, calendar=False, calendar_job=Non
         else:
             source = mapped.pop()
     elif talks:
-        origins = {origin_transport(t.get("origin")) for t in talks.values()}
+        origins = {origin_transport(t.get("origin")) for t in talks.values()
+                   if not meeting or (t.get("entity_type"), t.get("entity_id")) == ("lead", lead["id"])}
         if len(origins) != 1 or "unknown" in origins:
             if routing is None:
                 raise ValueError("no_unique_conversation_origin")
             source = None
         else:
             source = origins.pop()
-    channels_response = c.wz.get("/channels")
-    channels_response.raise_for_status()
-    channels = channels_response.json()
+    native_only = meeting and source == "instagram" and not any(recipient(contact, t, r) for t in DIRECT) and bool(native_inbound)
+    if native_only:
+        channels = []
+    else:
+        channels_response = c.wz.get("/channels")
+        channels_response.raise_for_status()
+        channels = channels_response.json()
     if not isinstance(channels, list):
         raise ValueError("invalid_channels_response")
     plan = []
@@ -282,6 +295,21 @@ def resolve_plan(db, c, lead, contact, s, r, *, calendar=False, calendar_job=Non
                 preferred = next((route for route in yesterday.plan or [] if route["transport"] == source), None)
     for transport in (order_for(None if source == "website" else source, routing) if routing is not None or not calendar or source != "vk" else list(routing["order"]) if routing else list(DIRECT)):
         if calendar and routing is None and transport == "vk":
+            continue
+        if meeting and transport == "instagram" and any(t.get("origin") == "instagram_business" for t in talks.values()):
+            # A native amoCRM chat ID is never a Wazzup recipient.
+            candidates = [t for t in talks.values() if t.get("origin") == "instagram_business"]
+            route = {"transport": transport, "recipient": None, "channelId": "", "native": True}
+            if len(candidates) == 1:
+                talk = candidates[0]
+                incoming = native_inbound.get(talk["talk_id"])
+                if (talk.get("status") == "in_work" and talk.get("chat_id") and talk.get("source_id")
+                        and incoming and incoming == max(x[0] for x in latest)
+                        and all(x[1] == "instagram_business" for x in latest if x[0] == incoming)):
+                    route.update(source_id=talk["source_id"], talk_id=talk["talk_id"],
+                                 contact_id=contact["id"], last_incoming=incoming,
+                                 chat_hash=hashlib.sha256(talk["chat_id"].encode()).hexdigest())
+            plan.append(route)
             continue
         channel = getattr(r, transport + "_channel") if transport in DIRECT else getattr(s, transport + "_channel")
         dest = recipient(contact, transport, r) if transport in DIRECT else ({"chatId": first(contact, SOCIAL_FIELDS[transport]).strip()} if first(contact, SOCIAL_FIELDS[transport]).strip() else None)

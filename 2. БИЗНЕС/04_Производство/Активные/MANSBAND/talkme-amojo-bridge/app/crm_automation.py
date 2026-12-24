@@ -49,7 +49,7 @@ def field_values(lead: dict, field: int) -> list:
 
 
 def placeholder_meeting_date(field: int, day: date) -> bool:
-    return field in (3382311, 3185681) and day == date(2001, 1, 1)
+    return field in (3382311, 3185681) and day < date(2020, 1, 1)
 
 
 def field_date(lead: dict, field: int, *, include_placeholder=False) -> datetime | None:

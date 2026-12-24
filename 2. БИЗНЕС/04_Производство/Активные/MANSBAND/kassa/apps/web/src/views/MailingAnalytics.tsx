@@ -31,10 +31,10 @@ type Report = Partial<FridaySnapshot> & {
 
 const labels = {
   all: "Все получатели", sent: "Отправлено", reply: "Ответили",
-  buyer: "Купили после отправки", review: "Ответы на разбор", refusal: "Отказались",
+  buyer: "Купили после отправки", paid_buyer: "Оплатили по данным кассы", review: "Ответы на разбор", refusal: "Отказались",
   unsubscribe: "Отписались", moved: "Перешли в продажи",
 };
-const metrics = ["sent", "reply", "buyer"] as const;
+const metrics = ["sent", "reply", "buyer", "paid_buyer"] as const;
 const isCollection = (report: Report) => Array.isArray(report.people_rows);
 const outcomes = ["moved", "review", "refusal", "unsubscribe"] as const;
 type Result = keyof typeof labels;
@@ -46,10 +46,11 @@ function campaignStatus(campaign: Campaign) {
   if (campaign.finished || ["Завершена", "Очередь обработана", "Срок предложения завершён"].includes(campaign.status)) return "Завершена";
   if (campaign.status === "Статус не указан") return campaign.status;
   if (campaign.status === "На паузе" || campaign.status.startsWith("Пауза связи")) return "На паузе";
-  if (/^(Остановлена|Нет связи|Остались записи)/.test(campaign.status)) return "Требует внимания";
+  if (/^(Остановлена|Нет связи|Остались записи|Ожидает окна)/.test(campaign.status)) return campaign.status;
   return "Идёт";
 }
-const campaignName = (campaign: Campaign) => campaign.name.replace(/\s+по вебхуку(?: amoCRM)?$/i, "");
+const promoKey = "promo/friday-2026";
+const campaignName = (campaign: Campaign) => campaign.key === promoKey ? "Промокоды" : campaign.name.replace(/\s+по вебхуку(?: amoCRM)?$/i, "");
 export const mailingAnalyticsEndpoint = "/message-templates/mailing-analytics";
 export const collectionMailingKey = "audience/collection-2026-11-10";
 const moscow = "Europe/Moscow";
@@ -78,6 +79,8 @@ function useRead<T>(url: string, retry: number) {
 }
 
 function CampaignOverview({ report, openList }: { report: Report; openList: (result: Result, segment?: string) => void }) {
+  const stopped = /^(Остановлена|Нет связи|На паузе|Пауза связи|Остались записи)/.test(report.item.status);
+  const conditions = report.conditions.filter(c => !stopped || !/^(План на сегодня|Окна по Москве)/.test(c));
   const shownOutcomes = outcomes.filter(key => {
     if (key === "moved") return report.stats.moved != null;
     if (key === "review" && report.stats.review === report.stats.attention) return false;
@@ -85,7 +88,7 @@ function CampaignOverview({ report, openList }: { report: Report; openList: (res
   });
   return <div className="mail-content">
     <div className="mail-metrics" aria-label="Результаты">
-      {metrics.map(key => {
+      {metrics.filter(key => key !== "paid_buyer" || isCollection(report)).map(key => {
         const value = report.stats[key];
         let foot = value == null ? "Нет данных" : "";
         if (key === "sent") foot = "из " + count.format(report.stats.all ?? 0);
@@ -97,16 +100,17 @@ function CampaignOverview({ report, openList }: { report: Report; openList: (res
           foot = report.sent_people ? ratio.format(value / report.sent_people) + " · «Успех» в любой воронке" : "«Успех» в любой воронке";
         }
         return <button key={key} type="button" className="mail-metric" disabled={value == null} onClick={() => openList(key)}>
-          <span>{labels[key]}</span>
+          <span>{key === "buyer" && isCollection(report) ? "Успех в CRM" : labels[key]}</span>
           <strong>{value == null ? "—" : count.format(value)}</strong>
           <small>{foot}</small>
         </button>;
       })}
     </div>
 
-    {(report.conditions.length > 0 || report.segments.length > 1) && <section className="mail-panel">
+    {(conditions.length > 0 || report.segments.length > 1) && <section className="mail-panel">
       <h3>Ход рассылки</h3>
-      {report.conditions.length > 0 && <ul className="mail-conditions">{report.conditions.map(condition =>
+      {stopped && <p role="status">{report.item.status}. Новые сообщения не отправляются.</p>}
+      {conditions.length > 0 && <ul className="mail-conditions">{conditions.map(condition =>
         <li key={condition}>{condition}</li>,
       )}</ul>}
       {report.segments.length > 1 && <div className="mail-segments">
@@ -152,7 +156,7 @@ export function MailingAnalytics() {
   const campaign = campaigns.find(item => item.key === selection) ?? campaigns[0];
   const campaignKey = campaign?.key;
   useEffect(() => {
-    if (campaignKey !== "promo/friday-2026" && campaignKey !== collectionMailingKey) return;
+    if (campaignKey !== promoKey && campaignKey !== collectionMailingKey) return;
     let checked = Date.now();
     const refresh = () => {
       if (document.visibilityState === "visible" && Date.now() - checked >= 15 * 60_000) {
@@ -168,9 +172,9 @@ export function MailingAnalytics() {
   const overview = useRead<Report>(reportUrl, retry);
   const report = overview.data;
   const showAttention = tab === "attention";
-  const peopleReport = !showAttention && tab === "recipients" && (view === "buyer" || view === "reply") ?
+  const peopleReport = !showAttention && tab === "recipients" && (view === "buyer" || view === "paid_buyer" || view === "reply") ?
     (pinnedPeople?.key === campaignKey ? pinnedPeople?.report : report) : undefined;
-  const people = peopleReport?.people_rows?.filter(row => (view === "buyer" ? row.buyer : row.reply && row.reply_counted !== false) &&
+  const people = peopleReport?.people_rows?.filter(row => (view === "buyer" ? row.buyer : view === "paid_buyer" ? row.paid_buyer : row.reply && row.reply_counted !== false) &&
     (segment === "0" || row.segment === Number(segment)) && (!search || row.lead_id === Number(search)));
   const defaultList = !showAttention && view === "all" && page === 1 && segment === "0" && !search;
   const listUrl = reportUrl && tab !== "overview" && !defaultList && !people
@@ -262,6 +266,7 @@ export function MailingAnalytics() {
                     <span className="mail-status" title={campaign.status}>{campaignStatus(campaign)}</span>
                   </div>
                   <div className="mail-campaign-dates">
+                    {campaign.key === promoKey && <span>FRIDAY до 15.12.2026 · NEW27 с 19.12 по 31.12.2026</span>}
                     {campaign.created && <span>Создана <time dateTime={campaign.created}>{formatted(campaign.created)}</time></span>}
                     {campaign.finished && <span>Завершена <time dateTime={campaign.finished}>{formatted(campaign.finished)}</time></span>}
                   </div>
@@ -282,7 +287,7 @@ export function MailingAnalytics() {
                     <div className="mail-list-filters">
                       {!showAttention && <label>Результат
                         <Select ariaLabel="Результат" value={view} options={Object.entries(labels)
-                          .filter(([key]) => report.stats[key] != null).map(([value, label]) => ({ value, label }))}
+                          .filter(([key]) => report.stats[key] != null).map(([value, label]) => ({ value, label: value === "buyer" && isCollection(report) ? "Успех в CRM" : label }))}
                         onChange={value => { setView(value as Result); setPage(1); }} />
                       </label>}
                       {report.segments.length > 1 && <label>Сегмент
@@ -307,7 +312,7 @@ export function MailingAnalytics() {
                       </div>}
                     </MailingRecipients>}
                   </div>)}
-                {report && <p className="mail-updated">Данные на {formatted(peopleReport?.source_at || report.source_at || report.at, times)} МСК</p>}
+                {report && <p className="mail-updated">Данные на {formatted(peopleReport?.source_at || report.source_at || report.at, times)} МСК{isCollection(report) && (report.payment_at ? " · Касса " + formatted(report.payment_at, times) + " МСК" : " · Нет свежих данных кассы")}</p>}
                 </>}
               </article>}
           </div>}

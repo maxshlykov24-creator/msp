@@ -19,7 +19,10 @@ type Field = { id: number; name: string; type: string; enums?: { id: number; val
 type Pipeline = { id: number; name: string; sort?: number; _embedded?: { statuses?: { id: number; name: string; sort?: number }[] } };
 type Remote = { id: number; name: string; content: string; source_hash: string; type: string; external_id?: string | null };
 type Check = { sample_limit?: number; total?: number; samples?: { lead_id: number; text?: string; due_at?: string; channels?: string[]; reason?: string }[]; overlaps?: { id: string; name: string }[]; text?: string };
-type Journal = { state?: string; gift_lead_id?: number; id: number; rule_id: string; lead_id: number; due_at: string; label: string; reason: string; attempts: { channel: string; state: string; reason: string }[] };
+const journalTime = (value: string) => new Date(value).toLocaleString("ru-RU", {
+  timeZone: "Europe/Moscow", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit",
+});
+type Journal = { target_date?: string; sent_at?: string; send_confirmed_at?: string; delivery_confirmed_at?: string; next_action?: string; state?: string; gift_lead_id?: number; id: number; rule_id: string; lead_id: number; due_at: string; label: string; reason: string; attempts: { channel: string; state: string; reason: string }[] };
 type Revision = { version: number; actor: string; action: string; at: string; payload: Payload | { document: Payload } };
 const channelNames: Record<Channel, string> = { telegram: "Telegram", whatsapp: "WhatsApp", max: "MAX" };
 const input = "w-full rounded-xl border border-ink-600 bg-ink-900 px-3 py-2 text-white disabled:opacity-60";
@@ -45,6 +48,17 @@ export function MessageTemplates() {
   const [catalog, setCatalog] = useState<{ fields: Field[]; pipelines: Pipeline[] }>({ fields: [], pipelines: [] });
   const [remote, setRemote] = useState<Remote[]>([]);
   const [journal, setJournal] = useState<Journal[]>([]);
+  const [journalStatus, setJournalStatus] = useState<"loading" | "ready" | "error">("loading");
+  const readJournal = async () => {
+    setJournalStatus("loading");
+    try {
+      setJournal((await api.get<{items:Journal[]}>(root+"/journal")).items);
+      setJournalStatus("ready");
+    } catch (e) {
+      setJournalStatus("error");
+      throw e;
+    }
+  };
   const [executor, setExecutor] = useState("preview");
   const [selected, setSelected] = useState<Doc | null>(null);
   const [dirty, setDirty] = useState(false);
@@ -80,10 +94,10 @@ export function MessageTemplates() {
     setDocs(result.rules); setExecutor(result.executor);
   };
   useEffect(() => { void action(async () => {
-    await refresh();
+    await Promise.all([refresh(), readJournal()]);
     setCatalog(await api.get(root + "/catalog"));
     setRemote((await api.get<{ items: Remote[] }>(root + "/manual")).items);
-    setJournal((await api.get<{ items: Journal[] }>(root + "/journal")).items);
+
   }); }, []);
   const open = async (doc: Doc, discardConfirmed = false) => {
     if (dirty && !discardConfirmed && !await ask("Есть несохранённые изменения. Перейти без сохранения?", "Перейти")) return;
@@ -190,7 +204,7 @@ export function MessageTemplates() {
 
   if (campaignOpen) return <CampaignPanel editable={editable} back={() => setCampaignOpen(false)} />;
   return <div className="space-y-5 text-white">
-    <div className="flex flex-wrap items-center justify-between gap-3"><h1 className="text-2xl font-extrabold">Шаблоны сообщений</h1><button className={button} disabled={dirty} onClick={() => setCampaignOpen(true)}>Рассылка от 11.11</button><button className={button} disabled={busy} onClick={() => void action(async () => { await refresh(); setJournal((await api.get<{ items: Journal[] }>(root + "/journal")).items); setRemote((await api.get<{ items: Remote[] }>(root + "/manual")).items); })}>Обновить</button></div>
+    <div className="flex flex-wrap items-center justify-between gap-3"><h1 className="text-2xl font-extrabold">Шаблоны сообщений</h1><button className={button} disabled={dirty} onClick={() => setCampaignOpen(true)}>Рассылка от 11.11</button><button className={button} disabled={busy} onClick={() => void action(async () => { await Promise.all([refresh(), readJournal()]); setRemote((await api.get<{ items: Remote[] }>(root + "/manual")).items); })}>Обновить</button></div>
     <div className="flex flex-wrap gap-2">{([ ["rule", "Автоматические"], ["manual", "Ручные"], ["routing", "Порядок отправки"] ] as const).map(([key, label]) => <button key={key} className={`${button} ${tab === key ? "bg-gold/20 text-gold-soft" : ""}`} onClick={() => switchTab(key)}>{label}</button>)}</div>
     {!editable && <p className="text-mute">Просмотр. Изменять настройки может только администратор.</p>}
     {tab !== "manual" && executor !== "live" && <div className="rounded-xl border border-amber-600 p-3 text-amber-200">Сохранённые версии пока не подключены к отправке. Можно подготовить и проверить изменения; для применения требуется подключить управление рассылкой.</div>}
@@ -263,18 +277,28 @@ export function MessageTemplates() {
           {stepHint && <p className="text-sm text-mute">{stepHint}</p>}
           <div className="flex flex-wrap gap-2">{editable && !manualReadOnly && (manual ? <><button className={`${button} bg-gold/20`} disabled={saveManualDisabled} onClick={saveManual}>Сохранить в amoCRM</button>{manual.remote_id && <button className={`${button} text-red-300`} disabled={busy} onClick={removeManual}>Удалить из amoCRM</button>}</> : <><button className={button} disabled={busy || !dirty && selected.version > 0} onClick={save}>Сохранить черновик</button><button className={button} disabled={busy || dirty || !selected.version} onClick={check}>Проверить без отправки</button><button className={`${button} bg-gold/20`} disabled={busy || dirty || !checked || Boolean(checked.overlaps?.length && !confirmOverlap)} onClick={publish}>Опубликовать</button></>)}<button className={button} disabled={busy || !selected.version} onClick={() => void action(async () => setHistory((await api.get<{ items: Revision[] }>(root + "/history/" + selected.id)).items))}>История версий</button></div>
           {manual && error && <p role="alert" className="text-sm text-red-300">{error}</p>}
-          {editable && rule && checked && <div className="space-y-2 rounded-xl border border-ink-600 p-3"><h2 className="font-semibold">Тестовая отправка</h2><p className="text-sm text-mute">Отдельное сообщение с пометкой ТЕСТ. Укажи ID сделки для заполнения переменных и свой тестовый адресат.</p><TemplateSelect className={input} value={testChannel} onChange={e => { setTestChannel(e.target.value as Channel); setTestOperation(crypto.randomUUID()); }}>{Object.entries(channelNames).map(([v, label]) => <option value={v} key={v}>{label}</option>)}</TemplateSelect><input className={input} aria-label="Тестовый получатель" placeholder="Телефон или Telegram username" value={testDestination} onChange={e => { setTestDestination(e.target.value); setTestOperation(crypto.randomUUID()); }} /><button className={button} disabled={busy || dirty || (!isGift && !leadId) || !testDestination} onClick={() => void action(async () => { if (!await ask(`Отправить ТЕСТ через ${channelNames[testChannel]} получателю ${testDestination}?`, "\u041e\u0442\u043f\u0440\u0430\u0432\u0438\u0442\u044c \u0442\u0435\u0441\u0442")) return; const result = await api.post<{ job_id: number; state: string }>((isGift ? root + "/gift/test" : root + "/test/" + selected.id), { version: selected.version, lead_id: Number(leadId), transport: testChannel, destination: testDestination, operation_id: testOperation, confirmed: true }); setNotice(`Тестовое задание ${result.job_id}: ${result.state}. Повтор не запускается автоматически.`); setJournal((await api.get<{ items: Journal[] }>(root + "/journal")).items); })}>Отправить тест</button></div>}
+          {editable && rule && checked && <div className="space-y-2 rounded-xl border border-ink-600 p-3"><h2 className="font-semibold">Тестовая отправка</h2><p className="text-sm text-mute">Отдельное сообщение с пометкой ТЕСТ. Укажи ID сделки для заполнения переменных и свой тестовый адресат.</p><TemplateSelect className={input} value={testChannel} onChange={e => { setTestChannel(e.target.value as Channel); setTestOperation(crypto.randomUUID()); }}>{Object.entries(channelNames).map(([v, label]) => <option value={v} key={v}>{label}</option>)}</TemplateSelect><input className={input} aria-label="Тестовый получатель" placeholder="Телефон или Telegram username" value={testDestination} onChange={e => { setTestDestination(e.target.value); setTestOperation(crypto.randomUUID()); }} /><button className={button} disabled={busy || dirty || (!isGift && !leadId) || !testDestination} onClick={() => void action(async () => { if (!await ask(`Отправить ТЕСТ через ${channelNames[testChannel]} получателю ${testDestination}?`, "\u041e\u0442\u043f\u0440\u0430\u0432\u0438\u0442\u044c \u0442\u0435\u0441\u0442")) return; const result = await api.post<{ job_id: number; state: string }>((isGift ? root + "/gift/test" : root + "/test/" + selected.id), { version: selected.version, lead_id: Number(leadId), transport: testChannel, destination: testDestination, operation_id: testOperation, confirmed: true }); setNotice(`Тестовое задание ${result.job_id}: ${result.state}. Повтор не запускается автоматически.`); await readJournal(); })}>Отправить тест</button></div>}
           {checked && <div className="space-y-3 rounded-xl border border-ink-600 p-3"><h2 className="font-semibold">Проверка без отправки</h2>{checked.total !== undefined && <p>Подходящих сделок: {checked.total}. Ниже показано до {checked.sample_limit ?? 10} примеров.</p>}{checked.text && <p className="whitespace-pre-wrap">{checked.text}</p>}{Boolean(checked.overlaps?.length) && <label className="block text-amber-200"><input type="checkbox" disabled={!editable} checked={confirmOverlap} onChange={e => setConfirmOverlap(e.target.checked)} /> Подтверждаю намеренное пересечение: {checked.overlaps?.map(x => x.name).join(", ")}</label>}{checked.samples?.map(s => <div className="border-t border-ink-600 pt-2" key={s.lead_id}><p>Сделка {s.lead_id} · {s.due_at ? new Date(s.due_at).toLocaleString("ru-RU", { timeZone: "Europe/Moscow" }) + " МСК" : "новый переход"}</p>{s.reason && <p className="text-amber-200">{s.reason}</p>}<p className="text-xs text-mute">{s.channels?.join(" → ")}</p><p className="whitespace-pre-wrap">{s.text}</p></div>)}</div>}
           {history.length > 0 && <div className="space-y-2"><h2 className="font-semibold">История</h2>{history.map((h, i) => <div key={i} className="rounded-xl border border-ink-600 p-3"><p>Версия {h.version} · {h.actor} · {h.action} · {new Date(h.at).toLocaleString("ru-RU", { timeZone: "Europe/Moscow" })}</p>{editable && <button className={button} onClick={() => { const payload = "document" in h.payload ? h.payload.document : h.payload; if (selected.kind === "manual") { setError("Для ручного шаблона открой актуальную версию amoCRM и перенеси прежний текст, чтобы сохранить проверку конфликтов."); return; } edit(payload as Payload); }}>Восстановить в черновик</button>}</div>)}</div>}
         </>}
       </section>
     </div>
     {tab === "rule" && <section className="overflow-hidden rounded-xl border border-ink-600">
-      <button className="flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-ink-800" aria-expanded={journalOpen} aria-controls="template-journal" onClick={() => setJournalOpen(v => !v)}><ChevronDown size={18} className={`transition-transform ${journalOpen ? "rotate-180" : ""}`} /><span className="flex-1 text-sm font-semibold">Журнал отправок</span><span className="text-xs text-mute">{journal.length} записей</span></button>
-      {journalOpen && <div id="template-journal" className="max-h-80 overflow-y-auto border-t border-ink-600 px-4">{!journal.length && <p className="py-3 text-sm text-mute">Пока нет заданий.</p>}{journal.map(j => <details key={j.id} className="group border-b border-ink-600 last:border-0"><summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-3 gap-y-1 py-2 text-xs"><ChevronDown size={14} className="shrink-0 transition-transform group-open:rotate-180" /><time className="text-mute">{new Date(j.due_at).toLocaleString("ru-RU", { timeZone: "Europe/Moscow", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}</time><span className="min-w-0 flex-1">{(docs.find(d => d.id === j.rule_id)?.draft as Rule | undefined)?.name ?? j.rule_id}</span><span className="text-mute">Сделка {j.lead_id}</span><span className="rounded-md bg-ink-700 px-2 py-1">{j.label}</span></summary><div className="space-y-1 pb-3 pl-6 text-xs text-mute">{j.reason && <p>{j.reason}</p>}{editable && j.state==="partial" && j.gift_lead_id && j.gift_lead_id>0 && <button className={button} disabled={busy} onClick={()=>void action(async()=>{
+      <button className="flex w-full items-center gap-3 px-4 py-3 text-left hover:bg-ink-800" aria-expanded={journalOpen} aria-controls="template-journal" onClick={() => setJournalOpen(v => !v)}><ChevronDown size={18} className={`transition-transform ${journalOpen ? "rotate-180" : ""}`} /><span className="flex-1 text-sm font-semibold">Журнал отправок</span><span className="text-xs text-mute">Записей {journal.length}</span></button>
+      {journalOpen && <div id="template-journal" className="max-h-80 overflow-y-auto border-t border-ink-600 px-4">{journalStatus==="loading" && <p role="status">Загружаем журнал…</p>}
+        {journalStatus==="error" && <p role="alert">Не удалось обновить журнал. {journal.length>0 && "Показаны предыдущие данные. "}Нажми «Обновить».</p>}
+        {journalStatus==="ready" && !journal.length && <p className="py-3 text-sm text-mute">Пока нет заданий.</p>}{journal.map(j => <details key={j.id} className="group border-b border-ink-600 last:border-0"><summary className="flex cursor-pointer list-none flex-wrap items-center gap-x-3 gap-y-1 py-2 text-xs"><ChevronDown size={14} className="shrink-0 transition-transform group-open:rotate-180" /><time className="text-mute">План {journalTime(j.due_at)} МСК</time>
+        {j.target_date && <span>{j.rule_id === "legacy-paid_hold" ? "Отложка до" : "Встреча"} {j.target_date.split("-").reverse().join(".")}</span>}
+        <span className="min-w-0 basis-full break-words sm:flex-1">{(docs.find(d => d.id === j.rule_id)?.draft as Rule | undefined)?.name ?? j.rule_id}</span><span className="text-mute">Сделка {j.lead_id}</span><span className="rounded-md bg-ink-700 px-2 py-1">{j.label}</span></summary><div className="space-y-1 break-words pb-3 pl-6 text-xs text-mute">
+        {j.lead_id > 0 && <a className="underline" href={"https://mansband.amocrm.ru/leads/detail/" + j.lead_id} target="_blank" rel="noreferrer">Открыть сделку в amoCRM</a>}
+        {j.sent_at ? <p>Отправлено {journalTime(j.sent_at)} МСК</p> : j.send_confirmed_at && <p>Отправка подтверждена {journalTime(j.send_confirmed_at)} МСК</p>}
+        {j.delivery_confirmed_at && <p>Доставка подтверждена {journalTime(j.delivery_confirmed_at)} МСК</p>}
+        {j.reason && <p>{j.reason}</p>}
+        {j.next_action && <p className="text-gold-soft">{j.next_action}</p>}
+        {editable && j.state==="partial" && j.gift_lead_id && j.gift_lead_id>0 && <button className={button} disabled={busy} onClick={()=>void action(async()=>{
               if(!await ask("Дослать только PDF в уже выбранный мессенджер? Текст повторно не отправится.","Дослать PDF"))return;
-              await api.post(root+"/gift/retry-pdf/"+j.gift_lead_id,{confirmed:true});setNotice("Досылка PDF поставлена в очередь.");setJournal((await api.get<{items:Journal[]}>(root+"/journal")).items);
-            })}>Дослать PDF</button>}{!j.attempts.length && <p>Попыток отправки пока нет.</p>}{j.attempts.map((a, i) => <p key={i}>{channelNames[a.channel as Channel] ?? a.channel}: {a.state} {a.reason}</p>)}</div></details>)}</div>}
+              await api.post(root+"/gift/retry-pdf/"+j.gift_lead_id,{confirmed:true});setNotice("Досылка PDF поставлена в очередь.");await readJournal();
+            })}>Дослать PDF</button>}{!j.attempts.length && <p>{["sent", "delivered"].includes(j.state ?? "") ? "Сообщение подтверждено без попытки этого сценария." : "Попыток отправки пока нет."}</p>}{j.attempts.map((a, i) => <p key={i}>{channelNames[a.channel as Channel] ?? a.channel}: {a.state} {a.reason}</p>)}</div></details>)}</div>}
     </section>}
   </div>;
 }

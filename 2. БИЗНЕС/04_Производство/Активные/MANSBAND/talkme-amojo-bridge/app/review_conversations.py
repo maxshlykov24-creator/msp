@@ -17,6 +17,9 @@ PREFIX = "review-talk-close-"
 
 
 ROUTING = "review-native-routing-v1"
+# amoCRM timestamps the Salesbot launch before Wazzup records the WhatsApp
+# message. The two confirmed slow callbacks were 5 and 7 seconds behind.
+WHATSAPP_REVIEW_LAG = 10
 
 
 def native_route(c, lead, route, config):
@@ -25,6 +28,13 @@ def native_route(c, lead, route, config):
     choice = config["channels"].get(transport)
     if not choice or choice["channel"] != route["channelId"]:
         return None, "native_channel_unmapped"
+    # Salesbot can report a successful launch even when Wazzup cannot open
+    # Telegram by phone. Skip BEFORE launch so the next route is safe. This
+    # helper also serves open campaign leads, whose policy must not change.
+    recipient = route.get("recipient") or {}
+    if (lead.get("status_id") == 142 and transport == "telegram"
+            and recipient.get("phone") and not (recipient.get("chatId") or recipient.get("username"))):
+        return None, "review_telegram_phone_only"
     cid = primary_contact(lead)
     if not cid:
         raise ValueError("Для запроса отзыва нужен один основной контакт")
@@ -61,11 +71,17 @@ def prepare_native_text(c, lead, field_id, body, rule):
         raise ValueError("Перед запуском Salesbot изменились сделка, контакт или текст")
 
 
-def native_echo_owner(c, job, echo, trace):
+def native_echo_owner(c, job, echo, trace, *, rejection=False):
     start = int(datetime.fromisoformat(trace["started_at"]).timestamp())
     at = int(templates.aware(echo.at).timestamp())
     width = 62 if echo.transport == "whatsapp" else 5
     floor, ceiling = max(start - 2, at - 3), at + width
+    # Only extend positive review proofs. Never use the wider window for a
+    # rejection, which could release a second send on another channel.
+    if (not rejection and echo.transport == "whatsapp" and job.rule_id == "legacy-review"
+            and trace.get("bot_id") and trace.get("lead_id") == job.lead_id
+            and echo.status not in {"error", "changed"}):
+        floor = max(start - 2, at - WHATSAPP_REVIEW_LAG)
     if floor > ceiling:
         return False
     events = templates.all_pages(c, "/api/v4/events", "events", **{
@@ -99,7 +115,7 @@ def rejected_native_echo(db, c, job, attempt, trace):
     states = {item.status, *db.scalars(select(ReminderEvent.status).where(ReminderEvent.message_id == item.id))}
     if states & SUCCESS or templates.review_used_for_other_sale(db, job, item.id):
         return None
-    return item.id if native_echo_owner(c, job, item, trace) else None
+    return item.id if native_echo_owner(c, job, item, trace, rejection=True) else None
 
 
 def review_anchor(db, job):

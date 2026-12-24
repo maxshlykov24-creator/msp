@@ -501,6 +501,12 @@
   .toolbar .combo{flex:1.6 1 220px;min-width:180px}
   .toolbar .combo input{height:34px;padding:7px 10px}
   .toolbar .tcount{margin-left:auto;font-size:11px;color:var(--mute);white-space:nowrap}
+  .client-export-actions{margin-left:auto;display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:8px 10px;max-width:100%}
+  .client-export-actions .tcount{margin-left:0}
+  #c-export{min-height:34px}
+  #c-export:focus-visible{outline:2px solid var(--ink);outline-offset:2px}
+  #c-export:disabled{opacity:.45;cursor:default;background:transparent;color:var(--body);border-color:var(--line)}
+  #c-export-error{flex-basis:100%;margin:0}
   .toolbar .tclear{font-family:var(--sans);font-size:10px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--mute);background:none;border:none;border-bottom:1px solid var(--line);cursor:pointer;padding:0 0 3px;transition:color .3s,border-color .3s}
   .toolbar .tclear:hover{color:var(--ink);border-color:var(--ink)}
   .toolbar .tclear:disabled{opacity:.35;cursor:default}
@@ -764,7 +770,7 @@
     </div>
     <div class="actions">
       <button class="reset" id="reset">Сбросить фильтры</button>
-      <button class="xls" type="button" title="Скачать книгу Excel">Excel</button>
+      <button class="xls" id="report-export" type="button" title="Скачать книгу Excel">Excel</button>
     </div>
   </div>
 
@@ -1006,7 +1012,11 @@
         <option value="freq">По частоте покупок</option>
       </select>
       <button class="tclear" id="c-clear">Сбросить</button>
-      <span class="tcount" id="c-count"></span>
+      <div class="client-export-actions">
+        <span class="tcount" id="c-count"></span>
+        <button class="xls" id="c-export" type="button" title="Скачать найденных клиентов в Excel" disabled>Экспортировать</button>
+      </div>
+      <p id="c-export-error" class="hint" role="alert" hidden></p>
     </div>
     <div class="scroll-x"><table>
       <thead><tr><th>Клиент</th><th>Сегмент</th><th>Покупок</th><th>LTV</th><th>Первая</th><th>Последняя</th><th>Тишина</th><th>Размер</th><th>Чаще берёт</th><th>Последний канал</th></tr></thead>
@@ -1427,6 +1437,7 @@ function orderRev(o,lines){const lineSum=sum(lines,l=>l.rev);if(state.cat.length
 function favorite(orders,key){const totals=group(orders.flatMap(o=>o.lines).filter(l=>!l.delivery),l=>l[key]);return Object.entries(totals).sort((a,b)=>sum(b[1],l=>l.qty)-sum(a[1],l=>l.qty))[0]?.[0]||'нет данных'}
 // Stable identity: phone when known, otherwise the exact MoySklad card (never a name).
 let clientKeys=new Map(),clientPage=0;
+let displayedClientRows=[];
 const CLIENT_PAGE_SIZE=20;
 function clientKey(o){
  return clientKeys.get(o.original_order)||clientKeys.get(o.id)||(o.phone?'phone:'+o.phone:o.agent_id?'agent:'+o.agent_id:'order:'+o.id);
@@ -1814,6 +1825,9 @@ function renderClients(cs){
  };
  let rows=(el('c-base').value==='all'?clients.map(showClient):cs).filter(c=>matchesSearch(c)&&(!tier||c.tier===tier)&&(!buys||(buys==='1'?c.buys===1:c.buys>=+buys))&&(!sil||(c.silence!==null&&(sil==='l30'?c.silence<30:c.silence>+sil.slice(1)))));
  const sort=el('c-sort').value;rows.sort((a,b)=>sort==='last'?b.last.localeCompare(a.last):sort==='silence'?(b.silence??-1)-(a.silence??-1):sort==='buys'?b.buys-a.buys:sort==='freq'?(b.freq??-1)-(a.freq??-1):b.ltv-a.ltv);
+ displayedClientRows=rows;
+ el('c-export').disabled=!rows.length;
+ el('c-export-error').hidden=true;
  el('c-count').textContent=num(rows.length)+' клиентов';
  const pages=Math.max(1,Math.ceil(rows.length/CLIENT_PAGE_SIZE));clientPage=Math.max(0,Math.min(clientPage,pages-1));
  const offset=clientPage*CLIENT_PAGE_SIZE;
@@ -2261,7 +2275,47 @@ function downloadExcel(){
  a.click();
  setTimeout(()=>URL.revokeObjectURL(a.href),1500);
 }
-document.querySelector('.xls').onclick=downloadExcel;
+el('report-export').onclick=downloadExcel;
+
+function downloadClientExcel(event){
+ const rows=displayedClientRows;
+ const button=el('c-export'),error=el('c-export-error');
+ if(!rows.length||button.disabled||event.detail>1)return;
+ button.disabled=true;
+ error.hidden=true;
+ try{
+  const headers=['Клиент','Телефон','Сегмент','Покупок','LTV, ₽','Первая покупка','Последняя покупка',
+                 'Тишина, дней','Размер','Чаще берёт','Последний канал','Статус телефона'];
+  const widths=[34,23,15,12,20,19,21,16,17,28,22,32];
+  const textCell=value=>({t:value??'',s:X.text});
+  const body=rows.map(c=>[
+   textCell(c.name),c.phone?textCell(c.phone):null,textCell(c.tier),{n:c.buys,s:X.int},moneyCell(c.ltv,X.money),
+   dateCell(c.first,X.date),dateCell(c.last,X.date),c.silence==null?null:{n:c.silence,s:X.int},
+   textCell(c.size),textCell(c.category),textCell(c.channel),c.phone?null:textCell('Нет подтверждённого номера')
+  ]);
+  const total=blankTotal(headers.length);
+  total[0]={t:'Итого по списку',s:X.totalI};
+  total[3]=sumFormula('D',2,rows.length+1,sum(rows,c=>c.buys),X.totalI);
+  total[4]=sumFormula('E',2,rows.length+1,sum(rows,c=>c.ltv),X.totalM);
+  const sheet=worksheetXml([headRow(headers),...body,total],widths,{
+   first:true,freeze:true,filter:true,total:true,header:'Клиенты'
+  });
+  const stamp=new Intl.DateTimeFormat('sv-SE',{timeZone:'Europe/Moscow'}).format(
+   data.generated?new Date(data.generated):new Date()
+  );
+  const scope=el('c-base').value==='all'?'Вся_база':'Период_'+dmy(state.from)+'_'+dmy(state.to);
+  const link=document.createElement('a');
+  link.download='2MY_Клиенты_'+scope+'_'+stamp+'.xlsx';
+  link.href=URL.createObjectURL(xlsxBlob([{name:'Клиенты',xml:sheet}]));
+  try{link.click()}finally{setTimeout(()=>URL.revokeObjectURL(link.href),1500)}
+ }catch{
+  error.textContent='Не удалось сформировать Excel. Нажми «Экспортировать» ещё раз.';
+  error.hidden=false;
+ }finally{
+  button.disabled=!displayedClientRows.length;
+ }
+}
+el('c-export').onclick=downloadClientExcel;
 
 el('delivery-toggle').onchange=e=>{includeDelivery=e.target.checked;refresh()};
 el('returns-toggle').onchange=e=>{includeReturns=e.target.checked;refresh()};

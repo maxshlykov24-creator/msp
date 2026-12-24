@@ -25,10 +25,16 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models import Base
 from app.database import get_engine, get_session_factory
+from app.certificate_mail import MSK
 from app.pipeline_guard import messaging_allowed, valid_certificate_rule_scope, migration_blocked
 
 log = logging.getLogger(__name__)
 LOCK = 674001929
+MEETING = "legacy-meeting_today"
+FOLLOWUP = "legacy-meeting_followup"
+PAID_HOLD = "legacy-paid_hold"
+MEETING_RULES = (MEETING, FOLLOWUP)
+CALENDAR_RULES = (*MEETING_RULES, PAID_HOLD)
 VALIDATION_REJECTIONS = {"INVALID_MESSAGE_DATA", "WRONG_TRANSPORT", "VALIDATION_ERROR",
     "MESSAGE_NOTHING_TO_SEND", "MESSAGES_TEXT_CAN_NOT_BE_BLANK", "MESSAGE_TEXT_TOO_LONG",
     "MESSAGES_TOO_LONG_TELEGRAM", "MESSAGES_TOO_LONG_INSTAGRAM", "MESSAGES_TOO_LONG_VK",
@@ -277,6 +283,8 @@ def confirmed_copy(db, j, c=None):
     from app.reservation_reminders import ReminderEvent, SUCCESS
     if not j.rendered.strip() or not j.plan: return None
     start = aware(j.source_at or j.due_at)
+    if j.rule_id in CALENDAR_RULES:
+        start = aware(j.due_at).astimezone(MSK).replace(hour=0, minute=0, second=0, microsecond=0)
     native = None
     if j.rule_id == "legacy-review":
         for attempt in db.scalars(select(Attempt).where(Attempt.job_id == j.id).order_by(Attempt.position.desc())):
@@ -295,11 +303,23 @@ def confirmed_copy(db, j, c=None):
     for e in db.scalars(select(OutboundEvidence).where(OutboundEvidence.body_hash.in_(hashes),
             OutboundEvidence.at >= start, OutboundEvidence.at <= now()).order_by(OutboundEvidence.at)):
         if e.status == "changed": continue
+        if j.rule_id in CALENDAR_RULES:
+            if aware(e.at).astimezone(MSK).date() != start.date():
+                continue
+            if review_used_for_other_sale(db, j, e.id):
+                continue
         states = {e.status} | set(db.scalars(select(ReminderEvent.status).where(ReminderEvent.message_id == e.id)))
         if not states & SUCCESS: continue
         for route in j.plan:
             keys = {recipient_hash(k,v) for k,v in (route.get("recipient") or {}).items() if k in {"phone","username","chatId"}}
             if e.channel == route.get("channelId") and e.transport == route.get("transport") and keys & set(e.recipients):
+                if j.rule_id in CALENDAR_RULES and not db.scalar(select(Attempt.id).where(
+                        Attempt.job_id == j.id, Attempt.message_id == e.id)):
+                    from app.review_conversations import native_echo_owner
+                    cid = (j.snapshot or {}).get("verified_contact")
+                    if not cid or not c or not native_echo_owner(c, j, e, {
+                            "started_at": aware(e.at).isoformat(), "contact_id": cid}):
+                        raise ValueError("Нужно сверить исходящее сообщение с перепиской сделки")
                 if j.rule_id == "legacy-review" and review_used_for_other_sale(db, j, e.id):
                     break
                 if native:
@@ -319,6 +339,8 @@ def apply_confirmed_copy(db, j, c=None):
     if not match: return False
     e, state = match
     j.state, j.reason = state, "confirmed_outgoing_copy"
+    for attempt in db.scalars(select(Attempt).where(Attempt.job_id == j.id, Attempt.message_id == e.id)):
+        attempt.state, attempt.reason = "sent", ""
     opid = f"outgoing-proof-{j.id}"
     op = db.get(Operation, opid)
     result = {"message_id":e.id, "sent_at":aware(e.at).isoformat(), "proof":"recipient_channel_text_time"}
@@ -399,8 +421,11 @@ def attempt_trace(db, a, **details):
 def delivery_attention(db):
     """Deterministic operational queue; absence of proof is never a delivery failure."""
     items = []
-    for j in db.scalars(select(Job).where(Job.state.in_(["uncertain", "inflight", "pending", "blocked", "failed"]))):
-        if j.state == "failed" and db.scalar(select(Job.id).where(Job.rule_id==j.rule_id,
+    for j in db.scalars(select(Job).where(Job.state.in_(["uncertain", "inflight", "pending", "blocked", "failed", "expired"]))):
+        if j.state == "expired" and (j.rule_id not in CALENDAR_RULES or
+                aware(j.due_at) < now() - timedelta(days=7)):
+            continue
+        if j.state == "failed" and j.rule_id not in CALENDAR_RULES and db.scalar(select(Job.id).where(Job.rule_id==j.rule_id,
                 Job.lead_id==j.lead_id, Job.due_at>=j.due_at, Job.state.in_(["sent","delivered"])).limit(1)):
             # Preserve the failed attempt in the journal, but an explicitly
             # recovered task is no longer an operational incident.
@@ -411,8 +436,11 @@ def delivery_attention(db):
         since = max(starts) if starts else aware(j.due_at)
         age = max(0, int((now() - since).total_seconds()))
         if j.state in {"inflight", "pending"} and age < 1800: continue
-        action = ("Сверить requestId/crmMessageId у Wazzup; повтор запрещён до подтверждения"
+        action = ("Сверить запуск бота и переписку в amoCRM. До проверки не повторять"
+                  if any(t and t.result.get("bot_id") for t in traces) else
+                  "Сверить идентификаторы сообщения в Wazzup. До подтверждения повтор запрещён"
                   if j.state in {"uncertain", "inflight", "pending"} else
+                  "Проверить актуальность вручную. Срок отправки прошёл" if j.state == "expired" else
                   "Исправить данные сделки или шаблон" if j.state == "blocked" else
                   "Устранить подтверждённую причину отказа")
         items.append({"job_id":j.id, "lead_id":j.lead_id, "state":j.state, "reason":j.reason,
@@ -586,7 +614,7 @@ def scan_leads(c, r):
     return result
 
 
-def make_plan(db, c, lead, r, routing):
+def make_plan(db, c, lead, r, routing, rule_id=None):
     from app.stage_notifications import resolve_plan, StageSettings, CalendarSettings, certificate_plan, certificate_phone
     from app.reservation_reminders import primary_contact, ReminderSettings, recipient, first
     s, rs = StageSettings(), ReminderSettings()
@@ -598,15 +626,16 @@ def make_plan(db, c, lead, r, routing):
     cid = primary_contact(lead)
     if not cid: raise ValueError("Не определён основной контакт")
     contact = c.get(f"/api/v4/contacts/{cid}")
-    plan = resolve_plan(db, c, lead, contact, s, rs, calendar=True, routing=routing)
+    plan = resolve_plan(db, c, lead, contact, s, rs, calendar=True, routing=routing,
+                        meeting=rule_id in MEETING_RULES)
     return plan, digest(["contact", cid, [(t,recipient(contact,t,rs)) for t in ("telegram","whatsapp","max")],
         [(t,first(contact,f)) for t,f in (("instagram",3816137),("avito",3642125))] +
         ([("vk", first(contact,3642123))] if any(p["transport"] == "vk" for p in plan) else [])])
 
 
 FRIDAY_ID = "friday-2026"
-FRIDAY_UNTIL = date(2026, 12, 15)
-FRIDAY_TEXT = "Здравствуйте! Магазин мужских костюмов Mansband👋🏻\nПоздравляем, вы получили скидку 30% на коллекцию костюмов и верхней одежды по промокоду “FRIDAY”🎁\n\nПромокод действителен до 15.12.2026. Подскажите, когда планируете визит к нам?😉"
+FRIDAY_UNTIL = date(2026, 12, 31)
+FRIDAY_TEXT = "Здравствуйте! Магазин мужских костюмов Mansband❄️\nПоздравляем, вы получили скидку 30% на коллекцию костюмов и верхней одежды по промокоду “NEW27”🎁\n\nПромокод действителен до 31.12.2026. Подскажите, когда планируете визит к нам?😉"
 FRIDAY_ROUTING = {"order": ["telegram", "max", "whatsapp"], "previous_first": False, "social_fallback": False}
 
 
@@ -885,6 +914,66 @@ def recover_stage_events(db, c, stamp):
     return count
 
 
+def instagram_problem(db, route, stamp):
+    if not all(route.get(k) for k in ("talk_id", "chat_hash", "contact_id", "last_incoming", "source_id")):
+        return "instagram_chat_ambiguous"
+    age = stamp.timestamp() - route["last_incoming"]
+    if not 0 <= age < 86400:
+        return "instagram_window_closed"
+    mapping = db.get(Operation, "meeting-instagram-v1")
+    if not mapping or mapping.state != "active":
+        return "instagram_bot_unverified"
+    settings = mapping.result
+    if (route["source_id"] != settings.get("source") or
+            not all(type(settings.get(k)) is int and settings[k] > 0 for k in ("field", "bot"))):
+        return "instagram_source_changed"
+    return ""
+
+
+def check_upcoming_contact(db, c, job, lead, stamp):
+    """Warn while it is still possible to agree on another channel. Never freeze a future route."""
+    from app.reservation_reminders import primary_contact
+    cid = primary_contact(lead)
+    key = f"contact-check-{job.lead_id}-{job.occurrence}"
+    check = db.get(Operation, key)
+    identity = digest([cid, lead.get("updated_at"), aware(job.due_at).timestamp()])
+    if check and check.digest == identity and check.result.get("until", 0) > stamp.timestamp():
+        return
+    # Forecasts cannot monopolise a dispatch cycle after a restart.
+    if getattr(c, "_contact_checks", 0) >= 4:
+        return
+    c._contact_checks = getattr(c, "_contact_checks", 0) + 1
+    reason = "no_main_contact"
+    if cid:
+        try:
+            doc = db.get(Document, MEETING)
+            routes, _ = make_plan(db, c, lead, Rule(**doc.active), document_routing(db, doc), MEETING)
+            reason = "no_recipient"
+            channels = {}
+            if any(route.get("recipient") for route in routes):
+                response = c.wz.get("/channels")
+                response.raise_for_status()
+                channels = {x["channelId"]: x for x in response.json()}
+            for route in routes:
+                if route.get("native"):
+                    reason = instagram_problem(db, route, aware(job.due_at))
+                    break
+                if route.get("recipient"):
+                    channel = channels.get(route.get("channelId"), {})
+                    expected = "tgapi" if route["transport"] == "telegram" else route["transport"]
+                    if channel.get("state") == "active" and channel.get("transport") == expected:
+                        reason = ""
+                        break
+                    reason = "inactive_channel"
+        except (httpx.HTTPError, ValueError):
+            reason = "contact_lookup_unavailable"
+    if not check:
+        check = Operation(id=key)
+        db.add(check)
+    check.digest, check.state = identity, "attention" if reason else "ok"
+    check.result = {"reason": reason, "until": int(stamp.timestamp()) + 300}
+
+
 def synchronize(db,c,stamp):
     from app.stage_notifications import calendar_date
     for doc in db.scalars(select(Document).where(Document.kind=="rule")):
@@ -902,34 +991,51 @@ def synchronize(db,c,stamp):
             try: due=date_due(lead,r)
             except ValueError: continue
             occurrence=str(calendar_date(lead,r.trigger.field));key=(lead["id"],occurrence)
-            if due.date() < stamp.date(): continue
+            if due.astimezone(MSK).date() < stamp.astimezone(MSK).date(): continue
             found.add(key)
             j=db.scalar(select(Job).where(Job.rule_id==doc.id,Job.lead_id==lead["id"],Job.occurrence==occurrence))
-            if j is None: db.add(Job(rule_id=doc.id,lead_id=lead["id"],occurrence=occurrence,due_at=due))
+            if j is None:
+                j = Job(rule_id=doc.id,lead_id=lead["id"],occurrence=occurrence,due_at=due)
+                db.add(j)
             elif j.state in ("ready","blocked","cancelled") and db.scalar(select(Attempt.id).where(Attempt.job_id==j.id).limit(1)) is None:
                 j.due_at,j.state,j.reason=due,"ready",""
+            if (doc.id == MEETING and j.state == "ready" and due > stamp
+                    and not (9, 57) <= (stamp.astimezone(MSK).hour, stamp.astimezone(MSK).minute) <= (10, 35)):
+                check_upcoming_contact(db, c, j, lead, stamp)
         for j in db.scalars(select(Job).where(Job.rule_id==doc.id,Job.state.in_(["ready","blocked"]))):
             if j.lead_id in held: continue
             if (j.lead_id,j.occurrence) not in found:
                 # A moved lead may no longer appear in this rule's pipeline scan.
                 if migration_blocked(c.get(f"/api/v4/leads/{j.lead_id}")): continue
+                if (j.rule_id in CALENDAR_RULES and
+                        aware(j.due_at).astimezone(MSK).date() < stamp.astimezone(MSK).date()):
+                    j.state, j.reason = "expired", "scheduled_window_passed"
+                    continue
                 j.state,j.reason="cancelled","conditions_changed"
         db.commit()
 
 
 def reconcile(db, c=None):
     from app.reservation_reminders import ReminderEvent, SUCCESS, REJECTED
-    for a in db.scalars(select(Attempt).join(Job,Job.id==Attempt.job_id).where(Attempt.state.in_(["inflight","pending","unknown","sent"]),Job.state!="delivered")):
+    for a in db.scalars(select(Attempt).join(Job,Job.id==Attempt.job_id).where(
+            Attempt.state.in_(["inflight","pending","unknown","sent"]),
+            (Job.state!="delivered") | ((Attempt.state!="sent") & (Attempt.message_id!="")))):
         j=db.get(Job,a.job_id)
         if not a.message_id:
             trace=db.get(Operation,f"send-trace-{a.id}")
             if trace and trace.result.get("http_status")==201 and trace.result.get("provider_message_id"):
                 a.message_id=trace.result["provider_message_id"]
                 a.state,j.state,j.reason="pending","pending",""
-            elif trace and trace.result.get("bot_id") and c:
+            elif trace and trace.result.get("bot_id"):
                 # Acceptance only proves queuing. Recover from interruption after the HTTP response.
                 if trace.result.get("http_status") == 202 and a.state == "inflight":
                     a.state, j.state, j.reason = "pending", "pending", "awaiting_native_delivery"
+                if j.rule_id in MEETING_RULES or not c:
+                    # Native Instagram has no Wazzup message ID. Never infer a
+                    # rejection or successful delivery from another conversation.
+                    if a.state == "inflight":
+                        a.state, j.state, j.reason = "unknown", "uncertain", "interrupted_send"
+                    continue
                 from app.review_conversations import rejected_native_echo
                 try:
                     rejected_mid = rejected_native_echo(db, c, j, a, trace.result)
@@ -951,6 +1057,10 @@ def reconcile(db, c=None):
             if a.state=="inflight":a.state,j.state,j.reason="unknown","uncertain","interrupted_send"
             continue
         events=list(db.scalars(select(ReminderEvent).where(ReminderEvent.message_id==a.message_id)))
+        if j.state == "delivered":
+            if any(e.status in SUCCESS for e in events):
+                a.state, a.reason = "sent", ""
+            continue
         if any(e.status in SUCCESS for e in events):
             a.state="sent"
             j.state="delivered" if any(e.status in {"delivered","read"} for e in events) else "sent"
@@ -1014,6 +1124,94 @@ def refresh_message_body(db, job, lead, rule, started):
     db.commit()
 
 
+def calendar_deadline(job, rule):
+    due = aware(job.due_at)
+    if job.rule_id == MEETING:
+        return due + timedelta(minutes=30)
+    if rule.late_policy == "skip":
+        return due + timedelta(minutes=5)
+    return None
+
+
+def meeting_problem(c, lead, job):
+    """Use CRM change time, not the first poll after a worker restart."""
+    due = aware(job.due_at).timestamp()
+    if lead.get("created_at", 0) > due:
+        return "meeting_booked_late"
+    if lead.get("updated_at", 0) and lead["updated_at"] <= due:
+        return ""
+    for kind in ("custom_field_3382311_value_changed", "lead_status_changed"):
+        result = c.get("/api/v4/events", limit=1, **{
+            "filter[entity]": "lead", "filter[entity_id]": job.lead_id, "filter[type]": kind,
+            "filter[created_at][from]": int(due) + 1})
+        for event in result.get("_embedded", {}).get("events", []):
+            if event.get("entity_id") != job.lead_id:
+                return "meeting_history_unverified"
+            if event["created_at"] > due:
+                return "meeting_booked_late"
+    return ""
+
+
+def appointment_store_problem(c, job, lead):
+    from app.crm_automation_worker import Client
+    from app.stage_notifications import calendar_date
+    if job.rule_id not in (KASSA_FREE_HOLD, PAID_HOLD, MEETING):
+        return ""
+    store = [v for f in lead.get("custom_fields_values") or [] if f.get("field_id") == 3158921
+             for v in f.get("values") or []]
+    enum = store[0].get("enum_id") if len(store) == 1 else None
+    shop = {4765787: "На Пятницкой", 4765789: "На Бауманской"}.get(enum)
+    if job.rule_id == MEETING and (len(store) > 1 or (store and not shop and enum != 4893873)):
+        return "store_unverified"
+    if job.rule_id == KASSA_FREE_HOLD and not shop:
+        return "store_unverified"
+    if job.rule_id == PAID_HOLD:
+        hold_types = [v.get("enum_id") for f in lead.get("custom_fields_values") or []
+                      if f.get("field_id") == 3810737 for v in f.get("values") or []]
+        if hold_types != [5452541]:
+            return "hold_type_ambiguous"
+        until = calendar_date(lead, 3810739)
+        if not until or aware(job.due_at).astimezone(MSK).date() != until - timedelta(days=3):
+            return "paid_hold_schedule_changed"
+    try:
+        state = Client(c).kassa_state(job.lead_id)
+    except (httpx.HTTPError, ValueError):
+        return "kassa_lookup_unavailable"
+    if state.get("version") != 1 or state.get("lead_id") != job.lead_id or not isinstance(state.get("bindings"), list):
+        return "kassa_lookup_unavailable"
+    bindings = state["bindings"]
+    if not bindings:
+        return "hold_not_confirmed_in_kassa" if job.rule_id == KASSA_FREE_HOLD else ""
+    if len(bindings) != 1:
+        return "kassa_binding_ambiguous"
+    binding = bindings[0]
+    if (str(binding.get("lead_id")) != str(job.lead_id) or binding.get("isTest") or binding.get("edit_pending")
+            or binding.get("cancelled") or binding.get("stage") in ("Успех", "Провал", "Не слив")):
+        return "kassa_binding_conflict"
+    if job.rule_id == KASSA_FREE_HOLD:
+        link = entries(lead, KASSA_LINK_FIELD)
+        if binding.get("mirror") is not False or len(link) != 1 or str(link[0].get("value")).split("/")[-1] != str(binding.get("number")):
+            return "hold_not_confirmed_in_kassa"
+    if job.rule_id in (KASSA_FREE_HOLD, PAID_HOLD):
+        if binding.get("stage") != "Товар отложен" or binding.get("reserved_until") != str(calendar_date(lead, 3810739)):
+            return "kassa_hold_changed"
+    if job.rule_id != PAID_HOLD and (not shop or binding.get("store") != shop):
+        return "store_conflict"
+    return ""
+
+
+def native_conversation_changed(c, lead_id, route, stamp):
+    # CRM events have no text. An outgoing message in this chat today needs
+    # human verification; it proves neither a matching reminder nor delivery.
+    start = int(stamp.astimezone(MSK).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+    events = all_pages(c, "/api/v4/events", "events", **{
+        "filter[entity]":"contact", "filter[entity_id]":route["contact_id"],
+        "filter[type]":"outgoing_chat_message", "filter[created_at][from]":start})
+    return any(e.get("entity_id") == lead_id and e.get("created_at", 0) >= start
+               and (v.get("message") or {}).get("talk_id") == route["talk_id"]
+               for e in events for v in e.get("value_after") or [])
+
+
 def send(db,j,c,stamp):
     if j.state not in ("ready", "blocked"): return
     from app.reservation_reminders import MSK, ReminderSettings, REJECTED
@@ -1040,7 +1238,8 @@ def send(db,j,c,stamp):
     if r.late_policy=="legacy_stage" and not r.window_start<=local.hour<r.window_end:
         without_delay=r.model_copy(update={"trigger":r.trigger.model_copy(update={"delay_minutes":0})})
         j.due_at=stage_due(stamp,without_delay);db.commit();return
-    if r.trigger.type != "webhook" and ((r.late_policy!="legacy_stage" and (local.date()!=due.astimezone(MSK).date() or local.hour>=r.window_end)) or (r.late_policy=="skip" and not started and stamp>due+timedelta(minutes=5))):
+    deadline = calendar_deadline(j, r)
+    if r.trigger.type != "webhook" and ((r.late_policy!="legacy_stage" and (local.date()!=due.astimezone(MSK).date() or local.hour>=r.window_end)) or (deadline and (not started or j.rule_id in MEETING_RULES) and stamp>deadline)):
         j.state,j.reason="expired","scheduled_window_passed";db.commit();return
     if local.hour<r.window_start:return
     expand = "contacts,source" if j.rule_id == "legacy-review" else "contacts"
@@ -1061,11 +1260,22 @@ def send(db,j,c,stamp):
         from app.stage_notifications import calendar_date
         if str(calendar_date(lead,r.trigger.field))!=j.occurrence:
             j.state,j.reason="cancelled","date_changed";db.commit();return
+    if j.rule_id in MEETING_RULES:
+        reason = meeting_problem(c, lead, j)
+        if reason:
+            j.state, j.reason = "expired", reason
+            db.commit()
+            return
+    problem = appointment_store_problem(c, j, lead)
+    if problem:
+        j.state, j.reason = "blocked", problem
+        db.commit()
+        return
     try:
         lead=cdek_shipping_lead(j,lead)
         validate_catalog(r,catalog(c))
         routing=j.snapshot["routing"] if j.snapshot else document_routing(db, doc)
-        plan,key=make_plan(db,c,lead,r,routing)
+        plan,key=make_plan(db,c,lead,r,routing,j.rule_id)
         if j.recipient_key and key!=j.recipient_key: raise ValueError("Получатель изменился")
         if not j.snapshot:
             # Render before mutating the persistent claim: validation may fail.
@@ -1073,12 +1283,18 @@ def send(db,j,c,stamp):
             # and bypass rendering on the next tick.
             body=render(lead,r)
             j.snapshot=snapshot(db,doc);j.plan=plan;j.recipient_key=key;j.rendered=body
+            if j.rule_id in CALENDAR_RULES:
+                from app.reservation_reminders import primary_contact
+                j.snapshot["verified_contact"] = primary_contact(lead)
             db.commit()
         if not j.rendered.strip():
             raise ValueError("Пустой текст сообщения: требуется проверка шаблона")
         refresh_message_body(db, j, lead, r, started)
         if apply_confirmed_copy(db, j, c): return
-        channels={x["channelId"]:x for x in c.wz.get("/channels").json()}
+        channels = {}
+        if any(p.get("recipient") for p in j.plan):
+            channels={x["channelId"]:x for x in c.wz.get("/channels").json()}
+        native_skip = ""
         for pos,route in enumerate(j.plan):
             prior=db.scalar(select(Attempt).where(Attempt.job_id==j.id,Attempt.position==pos))
             if prior:
@@ -1093,6 +1309,10 @@ def send(db,j,c,stamp):
             if channel.get("transport") != ("tgapi" if route["transport"]=="telegram" else route["transport"]):available=False
             native_config = db.get(Operation, "review-native-routing-v1") if j.rule_id == "legacy-review" else None
             bot_id, native_skip = None, ""
+            native_instagram = j.rule_id in MEETING_RULES and route.get("native")
+            if native_instagram:
+                native_skip = instagram_problem(db, route, now())
+                available = not native_skip
             if available:
                 fresh=c.get(f"/api/v4/leads/{j.lead_id}", **{"with":"contacts"})
                 if migration_blocked(fresh): return
@@ -1104,16 +1324,24 @@ def send(db,j,c,stamp):
                 db.refresh(doc)
                 if not doc.active["enabled"] or not matches(fresh,r) or not matches(fresh,Rule(**doc.active)):
                     j.state,j.reason="cancelled","conditions_changed_before_post";db.commit();return
-                fresh_plan,freshkey=make_plan(db,c,fresh,r,routing)
+                fresh_plan,freshkey=make_plan(db,c,fresh,r,routing,j.rule_id)
                 if freshkey!=key: raise ValueError("Получатель изменился перед отправкой")
-                if not any(all(candidate.get(k) == route.get(k) for k in ("transport", "channelId", "recipient"))
+                if not any(all(candidate.get(k) == route.get(k) for k in ("transport", "channelId", "recipient", "native", "source_id", "talk_id", "chat_hash"))
                            for candidate in fresh_plan):
                     raise ValueError("Канал или адрес получателя изменился перед отправкой")
                 fresh=cdek_shipping_lead(j,fresh)
                 refresh_message_body(db, j, fresh, r, started)
                 if r.trigger.type=="date" and date_due(fresh,r)!=due: raise ValueError("Дата изменилась")
+                problem = appointment_store_problem(c, j, fresh)
+                if problem:
+                    raise ValueError(problem)
+                if j.rule_id in MEETING_RULES:
+                    problem = meeting_problem(c, fresh, j)
+                    if problem:
+                        raise ValueError(problem)
                 current=now()
-                if r.late_policy=="skip" and current>due+timedelta(minutes=5) and not started:raise ValueError("Окно первой отправки прошло")
+                if deadline and current > deadline and (not started or j.rule_id in MEETING_RULES):
+                    raise ValueError("Окно отправки прошло")
                 if current.astimezone(MSK).date()!=local.date() or not r.window_start<=current.astimezone(MSK).hour<r.window_end:raise ValueError("Окно отправки закрыто")
                 limit={"telegram":4096,"max":4096,"whatsapp":10000,"instagram":1000,"avito":1000,"vk":1000}[route["transport"]]
                 if len(j.rendered)>limit:raise ValueError("Текст превышает лимит канала "+route["transport"])
@@ -1123,6 +1351,25 @@ def send(db,j,c,stamp):
                     available = bool(bot_id)
                     if available:
                         prepare_native_text(c, fresh, native_config.result["field"], j.rendered, r)
+                if native_instagram:
+                    from app.review_conversations import prepare_native_text
+                    mapping = db.get(Operation, "meeting-instagram-v1")
+                    config = mapping.result
+                    if native_conversation_changed(c, j.lead_id, route, now()):
+                        raise ValueError("instagram_manual_review")
+                    prepare_native_text(c, fresh, config["field"], j.rendered, r)
+                    verify = c.get(f"/api/v4/leads/{j.lead_id}", **{"with":"contacts"})
+                    latest, final_key = make_plan(db, c, verify, r, routing, j.rule_id)
+                    db.refresh(mapping)
+                    if (route not in latest or final_key != key or not matches(verify, r)
+                            or migration_blocked(verify) or mapping.result != config
+                            or [v.get("value") for v in entries(verify, config["field"])] != [j.rendered]
+                            or appointment_store_problem(c, j, verify) or meeting_problem(c, verify, j)
+                            or render(verify, r) != j.rendered or date_due(verify, r) != due
+                            or native_conversation_changed(c, j.lead_id, route, now())
+                            or instagram_problem(db, route, now()) or (deadline and now() > deadline)):
+                        raise ValueError("instagram_preflight_changed")
+                    bot_id = config["bot"]
             if apply_confirmed_copy(db, j, c): return
             a=prior or Attempt(job_id=j.id,position=pos,transport=route["transport"],crm_id=f"rule-{j.id}-{pos}-{uuid.uuid4().hex}")
             a.state="inflight" if available else "skipped"
@@ -1134,7 +1381,8 @@ def send(db,j,c,stamp):
             try:
                 if bot_id:
                     from app.reservation_reminders import primary_contact
-                    attempt_trace(db, a, bot_id=bot_id, contact_id=primary_contact(fresh), lead_id=j.lead_id)
+                    attempt_trace(db, a, bot_id=bot_id, contact_id=primary_contact(fresh), lead_id=j.lead_id,
+                                  **({"talk_id":route["talk_id"],"chat_hash":route["chat_hash"]} if native_instagram else {}))
                     resp = c.amo.post(f"/api/v4/bots/{bot_id}/run",
                                       json={"entity_type": "leads", "entity_id": j.lead_id})
                     attempt_trace(db, a, http_status=resp.status_code, response_at=now().isoformat())
@@ -1183,17 +1431,21 @@ def send(db,j,c,stamp):
                 a.reason=type(exc).__name__
                 attempt_trace(db, a, exception=type(exc).__name__, response_at=now().isoformat())
             db.commit();return
-        j.state,j.reason="failed","all_channels_exhausted";db.commit()
+        j.state,j.reason="failed","all_channels_exhausted"
+        if j.rule_id in MEETING_RULES and native_skip:
+            j.reason = native_skip
+        db.commit()
     except ValueError as exc:
         j.state,j.reason="blocked",str(exc)[:150];db.commit()
 
 
 last_scan=None
+last_successful_calendar_scan=None
 last_event_scan=None
 last_review_close_scan=None
 
 def tick():
-    global last_scan, last_event_scan, last_review_close_scan
+    global last_scan, last_event_scan, last_review_close_scan, last_successful_calendar_scan
     if Settings().executor!="live":return
     from app.reservation_reminders import Clients,ReminderSettings
     with get_engine().connect() as conn,get_session_factory()() as db:
@@ -1208,7 +1460,9 @@ def tick():
                     db.rollback();log.error("Managed event recovery failed: %s",type(exc).__name__)
             if last_scan is None or (now()-last_scan).total_seconds()>=30:
                 last_scan=now()
-                try:synchronize(db,c,now())
+                try:
+                    synchronize(db,c,now())
+                    last_successful_calendar_scan=now()
                 except Exception as exc:
                     db.rollback();log.error("Managed calendar scan failed: %s",type(exc).__name__)
             for j in list(db.scalars(select(Job).where(Job.state.in_(["ready","blocked"]),Job.due_at<=now()).order_by(Job.due_at).limit(100))):
@@ -1224,6 +1478,7 @@ def tick():
                     log.error("Review conversation scan failed: %s", type(exc).__name__)
             attention=delivery_attention(db)
             summary={"checked_at":now().isoformat(),"attention_count":attention["attention_count"],
+                     "calendar_checked_at":last_successful_calendar_scan.isoformat() if last_successful_calendar_scan else None,
                      "jobs":[{"job_id":x["job_id"],"state":x["state"],"reason":x["reason"]} for x in attention["items"]]}
             key="delivery-watchdog-v1";watch=db.get(Operation,key)
             fingerprint=digest(summary["jobs"])
@@ -1465,6 +1720,77 @@ def stage_sla_evidence(ids: str, db=Depends(session)):
     return evidence(db, [int(value) for value in ids.split(",")])
 
 
+REMINDER_REASONS = {
+    "no_main_contact":"Проверь основной контакт сделки",
+    "no_recipient":"Нет адресата для канала",
+    "inactive_channel":"Канал недоступен",
+    "contact_lookup_unavailable":"Не удалось проверить канал связи",
+    "instagram_window_closed":"К моменту отправки пройдёт 24 часа с последнего сообщения в Instagram. Согласуй другой канал",
+    "instagram_bot_unverified":"Отправка через Instagram не проверена. Проверь чат сделки вручную",
+    "instagram_source_changed":"Не подтверждён источник Instagram",
+    "instagram_chat_ambiguous":"Не удалось однозначно определить активный чат Instagram этой сделки",
+    "instagram_preflight_changed":"Данные Instagram или сделки изменились перед отправкой",
+    "instagram_manual_review":"Сегодня в этом чате уже писали клиенту. Сверь переписку перед повторным контактом",
+    "meeting_booked_late":"Встречу назначили или перенесли после времени напоминания",
+    "meeting_history_unverified":"Не подтверждено время назначения встречи",
+    "kassa_lookup_unavailable":"Не удалось проверить заявку кассы",
+    "kassa_binding_ambiguous":"К сделке привязано несколько заявок",
+    "kassa_binding_conflict":"Связь с заявкой кассы требует проверки",
+    "kassa_hold_changed":"Сверь срок и этап отложки в кассе и amoCRM",
+    "hold_not_confirmed_in_kassa":"Нет подтверждённой отложки из кассы",
+    "hold_type_ambiguous":"Уточни вид отложки",
+    "paid_hold_schedule_changed":"Проверь расписание платной отложки. Напоминание нужно за три дня до окончания",
+    "store_conflict":"Сверь магазин в кассе и amoCRM",
+    "store_unverified":"Уточни и заполни адрес магазина",
+    "awaiting_native_delivery":"amoCRM приняла запуск бота. Отправка не подтверждена",
+    "native_bot_result_unknown":"Нужно проверить результат запуска бота в чате сделки",
+    "scheduled_window_passed":"Плановое время пропущено",
+    "all_channels_exhausted":"Нет доступного канала после отказов или пропусков",
+}
+
+
+def contact_warnings(db, jobs):
+    keys = {f"contact-check-{j.lead_id}-{j.occurrence}": j.id for j in jobs
+            if j.rule_id == MEETING and j.state == "ready" and aware(j.due_at) > now()}
+    if not keys:
+        return {}
+    return {keys[o.id]: o.result["reason"] for o in db.scalars(select(Operation).where(
+        Operation.id.in_(keys), Operation.state == "attention"))
+        if o.result.get("until", 0) > now().timestamp()}
+
+
+def journal_times(db, jobs, attempts):
+    """Callback time is the time we saw the status, never the planned send time."""
+    from app.reservation_reminders import ReminderEvent
+    from collections import defaultdict
+    keys = {f"outgoing-proof-{j.id}":j.id for j in jobs}
+    proofs = {keys[o.id]:o.result for o in db.scalars(select(Operation).where(Operation.id.in_(keys)))}
+    mids = {a.message_id for a in attempts if a.message_id}
+    mids.update(p["message_id"] for p in proofs.values())
+    echoes = {e.id:e for e in db.scalars(select(OutboundEvidence).where(OutboundEvidence.id.in_(mids)))}
+    callbacks = defaultdict(list)
+    for event in db.scalars(select(ReminderEvent).where(ReminderEvent.message_id.in_(mids))):
+        callbacks[event.message_id].append(event)
+    times = defaultdict(dict)
+    def add(job_id, key, value):
+        values = times[job_id]
+        if value and (not values.get(key) or value < values[key]):
+            values[key] = value
+    for jid, proof in proofs.items():
+        add(jid, "sent_at", proof.get("sent_at"))
+    for jid, mid in ([(a.job_id,a.message_id) for a in attempts if a.message_id] +
+                     [(jid,p["message_id"]) for jid,p in proofs.items()]):
+        echo = echoes.get(mid)
+        if echo and echo.status in ("sent", "delivered", "read"):
+            add(jid, "sent_at", aware(echo.at).isoformat())
+        for event in callbacks[mid]:
+            if event.status in ("delivered","read"):
+                add(jid, "delivery_confirmed_at", aware(event.created_at).isoformat())
+            elif event.status == "sent":
+                add(jid, "send_confirmed_at", aware(event.created_at).isoformat())
+    return times
+
+
 @router.get("/journal")
 def journal(db=Depends(session)):
     labels={"ready":"Запланировано","blocked":"Заблокировано","pending":"Принято провайдером",
@@ -1481,12 +1807,23 @@ def journal(db=Depends(session)):
         "confirmed_outgoing_copy":"Подтверждено исходящим сообщением Wazzup; повтор не нужен",
         "connection_retry":"Запрос не передан; повтор подключения запланирован",
         "connection_unavailable":"Запрос не передан: пять неудачных подключений"}
-    def reason(code):return reasons.get(code,code)
+    def reason(code):return REMINDER_REASONS.get(code,reasons.get(code,code))
+    from collections import defaultdict
     from app.certificate_gift import journal as gift_journal
-    return {"attention":delivery_attention(db), "items":gift_journal(db)+[{"id":j.id,"rule_id":j.rule_id,"lead_id":j.lead_id,"due_at":aware(j.due_at).isoformat(),
-        "state":j.state,"label":labels.get(j.state,j.state),"reason":reason(j.reason),
-        "attempts":[{"channel":a.transport,"state":labels.get(a.state,a.state),"reason":reason(a.reason)} for a in db.scalars(select(Attempt).where(Attempt.job_id==j.id))]}
-        for j in db.scalars(select(Job).order_by(Job.id.desc()).limit(200))]}
+    jobs = list(db.scalars(select(Job).order_by(Job.id.desc()).limit(200)))
+    attempts = list(db.scalars(select(Attempt).where(Attempt.job_id.in_([j.id for j in jobs])).order_by(Attempt.position)))
+    grouped = defaultdict(list)
+    for a in attempts:
+        grouped[a.job_id].append({"channel":a.transport, "state":labels.get(a.state,a.state), "reason":reason(a.reason)})
+    times = journal_times(db, jobs, attempts)
+    warnings = contact_warnings(db, jobs)
+    attention = delivery_attention(db)
+    actions = {item["job_id"]:item["next_action"] for item in attention["items"]}
+    return {"attention":attention, "items":gift_journal(db)+[{
+        "id":j.id,"rule_id":j.rule_id,"lead_id":j.lead_id,"due_at":aware(j.due_at).isoformat(),
+        "target_date":j.occurrence if j.rule_id in CALENDAR_RULES else None, **times[j.id],
+        "state":j.state, "label":labels.get(j.state,j.state), "reason":reason(warnings.get(j.id,j.reason)),
+        "next_action":actions.get(j.id), "attempts":grouped[j.id]} for j in jobs]}
 
 
 @router.get("/history/{id}")
@@ -1545,7 +1882,7 @@ def check_rule(db,c,d,lead_id=None):
         if len(rows)>=10:continue
         try:
             body=render(lead,r)
-            plan,_=make_plan(db,c,lead,r,document_routing(db,d))
+            plan,_=make_plan(db,c,lead,r,document_routing(db,d),d.id)
             due=date_due(lead,r) if r.trigger.type=="date" else None
             rows.append({"lead_id":lead["id"],"due_at":due.isoformat() if due else None,"text":body,
                 "channels":[p["transport"] for p in plan if p["recipient"]],

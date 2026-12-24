@@ -62,12 +62,12 @@ async function openLeads() {
   }
   return all;
 }
-function storeOf(l:AmoLead, local?: Store):Store|undefined {
+function storeOf(l:AmoLead, local?: Store | "Не определён"):Store|undefined {
   const s=value(l,field.store).toLowerCase();
   if(/пятниц|новокузнец/.test(s)) return "На Пятницкой";
   if(s.includes("бауман")) return "На Бауманской";
   if(s.includes("онлайн")) return "Онлайн-магазин";
-  return local;
+  return local === "Не определён" ? undefined : local;
 }
 const fileLink=(id:number,uuid:string,k:string)=>baseUrl+"/api/cdek/doc/"+id+"/"+uuid+"/"+k;
 function stable(l:AmoLead) {

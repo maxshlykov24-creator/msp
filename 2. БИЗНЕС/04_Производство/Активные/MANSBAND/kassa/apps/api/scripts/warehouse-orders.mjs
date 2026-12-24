@@ -21,6 +21,7 @@ const stockFields="with=catalog_elements,is_price_modified_by_robot";
 const prefix="warehouse:order:";
 let map,reverse;
 const accessoryProducts = new Map();
+const accessoryKinds = new Set(["sale", "company", "delivery", "deferred", "promise"]);
 const counts={inbound:0,outbound:0,unchanged:0,held:0,failed:0};
 async function getState(key) {
   const [row]=await sql`select value from app_settings where key=${key}`;
@@ -70,7 +71,7 @@ async function applyBasket(d,wanted) {
     if(old[id]) continue;
     const productId=reverse.get(Number(id)), p=products.get(productId);
     if(!p) throw Error("Нет товара в кассе");
-    if(accessoryProducts.has(productId) && d.kind!=="sale") throw Error("Быстрый выбор аксессуаров доступен в продаже");
+    if(accessoryProducts.has(productId) && !accessoryKinds.has(d.kind)) throw Error("В этом типе заявки нельзя добавить аксессуар из CRM");
     const rental=d.kind==="rental";
     items.push({productId,name:p.name,qty,price:rental?0:p.price/100,category:p.category??undefined,
       barcode:p.barcode??undefined,itemStatus:accessoryProducts.has(productId)?"in_store":"waiting",...(rental?{noPrice:true}:{})});
@@ -211,7 +212,7 @@ async function reconcile(lead){
     const original=state.pending?.from??remote;
     if(state.pending && Object.keys({...original,...cash,...remote}).some(k=>remote[k]!==original[k]&&remote[k]!==cash[k])) return hold("Товары изменились в процессе отправки");
     // On the first backfill protect historical budgets when catalog list prices differ.
-    const newAccessorySale = d.kind === "sale" && !d.id.startsWith("amo-")
+    const newAccessorySale = accessoryKinds.has(d.kind) && !d.id.startsWith("amo-")
       && d.items.some(item => accessoryProducts.has(item.productId))
       && !Object.keys(remote).length && lead.price === Math.abs(d.total);
     if(!newAccessorySale && !state.baseline && !state.pending && (locked || lead.price!==Math.abs(d.total))){
@@ -260,15 +261,18 @@ async function run(){
   if(reverse.size!==Object.keys(map).length) throw Error("Неоднозначные ID каталога");
   const target=process.argv[2];
   if(!target && !await getState("warehouse:catalog-ready")) throw Error("Первичная выгрузка каталога ещё не завершена");
-  if(target && !/^\d+$/.test(target)) throw Error("Некорректный ID");
+  if(target && (!/^\d+$/.test(target) || !Number.isSafeInteger(Number(target)) || Number(target)<=0)) throw Error("Некорректный ID");
   if(!target) await discover();
   const ids=target?[Number(target)]: (await sql`select distinct amo_lead_id as id from deals where amo_lead_id is not null
-    union select substring(key from ${prefix.length+1})::bigint from app_settings where starts_with(key,${prefix}) order by 1`).map(r=>Number(r.id));
+    union select substring(key from ${prefix.length+1})::bigint from app_settings where starts_with(key,${prefix}) order by 1`)
+    // Number(null) даёт 0, и amoCRM возвращает страницу посторонних сделок.
+    .map(r=>Number(r.id)).filter(id=>Number.isSafeInteger(id) && id>0);
   for(let i=0;i<ids.length;i+=40){
     const batch=ids.slice(i,i+40);
     const response=await http.get("/leads?"+stockFields+"&limit=50&"+batch.map(n=>"filter[id][]="+n).join("&"));
-    for(const lead of response._embedded?.leads??[]){
-      if(!batch.includes(lead.id)) throw Error("Неверный ответ фильтра сделок");
+    const leads=response._embedded?.leads??[];
+    if(leads.some(lead=>!batch.includes(lead.id))) throw Error("Неверный ответ фильтра сделок");
+    for(const lead of leads){
       try {await reconcile(lead);}
       catch(e){counts.failed++;console.error("order",lead.id,"retry",e.status??"",e.message?.slice(0,180));}
     }

@@ -412,7 +412,7 @@ def matched_late_postings(snapshot, docs):
     """Match an exact verified shortage to a later documented receipt, without dating stock back."""
     indexed = {d['id']: d for d in docs}
     matches = {}
-    reserved = set()
+    reserved = defaultdict(float)
     for rule in snapshot.get('matched_late_postings', []):
         if 'scope_parties' in snapshot and rule['party'] not in snapshot['scope_parties']:
             continue
@@ -431,11 +431,16 @@ def matched_late_postings(snapshot, docs):
             keys.append('ms:%s:%s:%s' % (kind, doc['id'], pos['id']))
         demand, receipt = keys
         qty = rule['receipt']['qty']
-        if (demand in matches or receipt in reserved or not 0 < qty <= rule['demand']['qty']
+        if 'matched_qty' in rule:
+            if not rule.get('reason') or len(rule.get('source_sha256', '')) != 64:
+                raise ValueError('Не подтверждена часть поздней приёмки.')
+            qty = number(rule['matched_qty'], 'количество из поздней приёмки')
+        if (demand in matches or reserved[receipt] + qty > rule['receipt']['qty']
+                or not 0 < qty <= rule['demand']['qty']
                 or rule['receipt']['moment'] <= rule['demand']['moment']):
             raise ValueError('Некорректная сверка отгрузки с поздней записью приёмки.')
         matches[demand] = (receipt, qty)
-        reserved.add(receipt)
+        reserved[receipt] += qty
     return matches
 
 
@@ -517,7 +522,7 @@ def build_plan(snapshot, groups):
                     receipt_key, confirmed = matches.pop(key)
                     if abs(left - confirmed) > 1e-7:
                         raise ValueError('Изменился остаток по согласованной поздней записи приёмки.')
-                    shipped_before_posting[receipt_key] = confirmed
+                    shipped_before_posting[receipt_key] = shipped_before_posting.get(receipt_key, 0) + confirmed
                     moves[key+':'+receipt_key] = {'lot_key': receipt_key, 'qty': confirmed,
                         'kind': 'ship', 'ref': doc['id'], 'created_at': doc['moment']}
                     left = 0
@@ -537,7 +542,14 @@ def build_plan(snapshot, groups):
             raise ValueError('Изменена согласованная дополнительная позиция приёмки: ' + key)
         start = datetime.strptime(rule['storage_from'], '%Y-%m-%d').date()
         closed = datetime.strptime(rule['closed_through'], '%Y-%m-%d').date()
-        if not datetime.fromisoformat(lot['accepted_at']).date() < start <= closed:
+        received = datetime.fromisoformat(lot['accepted_at']).date()
+        if rule.get('mode') == 'first_open_day':
+            if (not rule.get('reason') or len(rule.get('source_sha256', '')) != 64
+                    or received > closed or start != closed + timedelta(days=1)
+                    or any(m['lot_key'] == key and m['created_at'][:10] <= rule['closed_through']
+                           for m in moves.values())):
+                raise ValueError('Не подтверждена новая позиция на начало открытого периода.')
+        elif not received < start <= closed:
             raise ValueError('Некорректный период согласованного доначисления')
         lot['storage_from'] = start.isoformat()
         approved[key] = rule['closed_through']

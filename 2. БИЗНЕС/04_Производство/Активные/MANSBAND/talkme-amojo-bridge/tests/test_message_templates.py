@@ -80,7 +80,7 @@ class Fake:
         self.wz=self;self.document=lead();self.posts=[];self.response=response
     def get(self,path,**kwargs):
         if path.startswith('/api/v4/leads/'):return self.document
-        if path=='/channels':return httpx.Response(200,json=[{'channelId':'tg','transport':'tgapi','state':'active'}])
+        if path=='/channels':return httpx.Response(200,request=httpx.Request("GET","https://test.invalid/channels"),json=[{'channelId':'tg','transport':'tgapi','state':'active'}])
         raise AssertionError(path)
     def post(self,path,json):
         self.posts.append(json)
@@ -102,6 +102,140 @@ def test_send_pending_and_duplicate_claim(db,transport):
     assert len(transport.posts)==1 and j.state=='pending'
     db.add(ReminderEvent(key='cb',message_id='m1',status='delivered'));db.commit();m.reconcile(db)
     assert j.state=='delivered'
+
+
+def meeting(db, transport, monkeypatch):
+    data = rule(statuses=[76654894], trigger={"field":3382311}).model_dump()
+    db.add(m.Document(id=m.MEETING, kind="rule", draft=data, active=data, published_at=STAMP-timedelta(days=3)))
+    j = m.Job(rule_id=m.MEETING, lead_id=17, occurrence="2026-10-30", due_at=STAMP)
+    db.add(j)
+    db.commit()
+    transport.document.update(status_id=76654894, updated_at=int(STAMP.timestamp())-60,
+                              _embedded={"contacts":[{"id":80, "is_main":True}]})
+    transport.document["custom_fields_values"].append({"field_id":3382311, "values":[{"value":int(STAMP.timestamp())}]})
+    monkeypatch.setattr("app.crm_automation_worker.Client.kassa_state", lambda self, lid: {
+        "version":1, "lead_id":lid, "bindings":[]})
+    return j
+
+
+@pytest.mark.parametrize("minute,late,expected", [(21,False,"pending"),(30,False,"pending"),
+        (31,False,"expired"),(1,True,"expired"),(21,True,"expired")])
+def test_restart_does_not_replay_late_bookings(db, transport, monkeypatch, minute, late, expected):
+    j = meeting(db, transport, monkeypatch)
+    stamp = STAMP + timedelta(minutes=minute)
+    monkeypatch.setattr(m, "now", lambda:stamp)
+    if late:
+        transport.document.update(updated_at=int(stamp.timestamp()))
+        get = transport.get
+        transport.get = lambda path, **kw: ({"_embedded":{"events":[{"entity_id":17,"created_at":int(stamp.timestamp())}]}}
+                                            if path == "/api/v4/events" else get(path, **kw))
+    m.send(db, j, transport, stamp)
+    m.send(db, j, transport, stamp)
+    assert j.state == expected and len(transport.posts) == int(expected == "pending")
+
+
+@pytest.mark.parametrize("case,reason", [("valid","awaiting_native_delivery"),("expired","instagram_window_closed"),
+    ("unverified","instagram_bot_unverified"),("ambiguous","instagram_chat_ambiguous"),
+    ("changed","instagram_source_changed"),("timeout","network_result_unknown"),("manual","instagram_manual_review")])
+def test_native_instagram_no_wazzup_no_repeat(db, transport, monkeypatch, case, reason):
+    j = meeting(db, transport, monkeypatch)
+    transport.document["custom_fields_values"].append({"field_id":300,"values":[{"value":"Здравствуйте 17"}]})
+    route = {"transport":"instagram","recipient":None,"native":True,"channelId":"","source_id":10,
+             "contact_id":80,"chat_hash":"hash","talk_id":None if case == "ambiguous" else 1,
+             "last_incoming":int(STAMP.timestamp())-(86400 if case == "expired" else 86399)}
+    monkeypatch.setattr(m, "make_plan", lambda *args:([route],"key"))
+    if case != "unverified":
+        db.add(m.Operation(id="meeting-instagram-v1", state="active", digest="test",
+                           result={"bot":7, "field":300, "source":11 if case == "changed" else 10}))
+        db.commit()
+    transport.amo = Fake(httpx.ReadTimeout("lost") if case=="timeout" else (202,{}))
+    get = transport.get
+    events = [{"entity_id":17,"created_at":int(STAMP.timestamp())-1,"value_after":[{"message":{"talk_id":1}}]}]
+    transport.get = lambda path, **kw: ({"_embedded":{"events":events if case=="manual" else []}}
+                                       if path=="/api/v4/events" else get(path,**kw))
+    m.send(db, j, transport, STAMP)
+    m.reconcile(db, transport)
+    m.send(db, j, transport, STAMP)
+    assert not transport.posts and j.reason == reason
+    assert len(transport.amo.posts) == int(case in ("valid","timeout"))
+    assert j.state == {"valid":"pending","timeout":"uncertain","manual":"blocked"}.get(case,"failed")
+
+
+def test_forecast_expiry_has_no_send_and_no_stale_warning(db, transport, monkeypatch):
+    j = meeting(db, transport, monkeypatch)
+    before = STAMP-timedelta(hours=2)
+    monkeypatch.setattr(m,"now",lambda:before)
+    monkeypatch.setattr(m,"make_plan",lambda *args:([{"native":True,"talk_id":1,"source_id":2,
+        "contact_id":80,"chat_hash":"x","last_incoming":int(STAMP.timestamp())-86400}],"key"))
+    m.check_upcoming_contact(db,transport,j,transport.document,before)
+    db.commit()
+    assert m.contact_warnings(db,[j]) == {j.id:"instagram_window_closed"}
+    monkeypatch.setattr(m,"now",lambda:before+timedelta(minutes=6))
+    assert not m.contact_warnings(db,[j]) and j.state=="ready" and not transport.posts
+
+
+def test_only_same_message_id_repairs_attempt_and_shows_callback_time(db, transport, monkeypatch):
+    j = meeting(db, transport, monkeypatch)
+    m.send(db, j, transport, STAMP)
+    j.state = "delivered"
+    a = db.scalar(select(m.Attempt))
+    db.add(ReminderEvent(key="foreign", message_id="other", status="delivered"))
+    db.commit()
+    m.reconcile(db)
+    assert a.state == "pending"
+    db.add(ReminderEvent(key="cb", message_id="m1", status="delivered", created_at=STAMP+timedelta(minutes=3)))
+    db.commit()
+    m.reconcile(db)
+    import app.certificate_gift
+    monkeypatch.setattr(app.certificate_gift,"journal",lambda db:[])
+    item = m.journal(db)["items"][0]
+    assert a.state == "sent" and item["target_date"] == "2026-10-30"
+    assert item["delivery_confirmed_at"] == (STAMP+timedelta(minutes=3)).isoformat()
+    assert "sent_at" not in item and len(transport.posts)==1
+
+
+def test_sla_evidence_keeps_calendar_freshness_and_only_public_reason(db, transport, monkeypatch):
+    from app.crm_automation import TABLES
+    from app.stage_sla_evidence import evidence
+    for table in TABLES:
+        table.create(db.get_bind(),checkfirst=True)
+    j = meeting(db, transport, monkeypatch)
+    j.state,j.reason="failed","instagram_window_closed"
+    stamp=STAMP.isoformat()
+    stale=(STAMP-timedelta(minutes=7)).isoformat()
+    db.add(m.Operation(id="delivery-watchdog-v1", digest="test", state="ok",
+                       result={"checked_at":stamp,"calendar_checked_at":stale}))
+    db.commit()
+    proof=evidence(db,[17])
+    assert proof["checked_at"]==stamp and proof["calendar_checked_at"]==stale
+    assert proof["enabled"]==[m.MEETING] and len(proof["jobs"])==1
+    assert "24 часа" in proof["jobs"][0]["reason"]
+    assert "recipient" not in proof["jobs"][0] and "plan" not in proof["jobs"][0]
+    assert evidence(db,[18])["jobs"]==[]
+
+
+def test_native_plan_uses_only_active_deal_chat(db):
+    from app.stage_notifications import resolve_plan, StageSettings
+    from app.reservation_reminders import ReminderSettings
+    chat = {"talk_id":5, "status":"in_work","source_id":10, "contact_id":80, "entity_type":"lead",
+            "entity_id":17, "origin":"instagram_business", "chat_id":"native-id"}
+    chats = [chat]
+    event = {"entity_id":17, "entity_type":"lead", "created_at":int(STAMP.timestamp())-300,
+             "value_after":[{"message":{"talk_id":5,"origin":"instagram_business"}}]}
+    c = Fake()
+    get = c.get
+    c.get = lambda path, **kw: get(path, **kw) if path == "/channels" else {
+        "_embedded":{"events":[event], "talks":chats}}
+    def routes():
+        return resolve_plan(db,c,lead(),{"id":80},StageSettings(),ReminderSettings(),calendar=True,
+                            meeting=True,routing=m.Routing().model_dump())
+    route = routes()[-1]
+    assert route["native"] and route["talk_id"]==5 and not route["recipient"] and "native-id" not in str(route)
+    chats.append(dict(chat,talk_id=6))
+    assert not routes()[-1].get("talk_id")
+    chats.pop()
+    chat["entity_id"] = 18
+    assert not any(r.get("native") for r in routes())
 
 
 def test_unknown_never_retries(db,transport):
@@ -419,6 +553,38 @@ def test_legacy_paid_allows_same_day_late_initial_send(db,transport,monkeypatch)
     j=job(db,doc(db,rule(late_policy='same_day')))
     m.send(db,j,transport,later)
     assert j.state=='pending' and len(transport.posts)==1
+
+
+@pytest.mark.parametrize("case",["cash","crm","same_day","ambiguous_type","wrong_date","cancelled"])
+def test_paid_hold_uses_three_calendar_days_even_without_store(db,transport,monkeypatch,case):
+    target = datetime(2026,12,12,tzinfo=MSK)
+    due = datetime(2026,12,9,10,tzinfo=MSK).astimezone(timezone.utc)
+    stamp = due + timedelta(minutes=4)
+    monkeypatch.setattr(m,"now",lambda:stamp)
+    fields = transport.document["custom_fields_values"]
+    fields[0]["values"] = [{"enum_id":5452541,"value":"Платная"}]
+    fields[1]["values"] = [{"value":int(target.timestamp())}]
+    if case=="ambiguous_type":
+        fields.append({"field_id":3810737,"values":[{"enum_id":5452539,"value":"Бесплатная"}]})
+    data = rule(conditions=[{"op":"eq","field":3810737,"value":5452541}],late_policy="same_day",
+                trigger={"field":3810739,"offset":-3},content="Бронь до {{lead.date.3810739}}").model_dump()
+    db.add(m.Document(id=m.PAID_HOLD,kind="rule",active=data,draft=data))
+    assert m.date_due(transport.document,m.Rule(**data))==due
+    j = m.Job(rule_id=m.PAID_HOLD,lead_id=17,occurrence="2026-12-12",due_at=due)
+    db.add(j)
+    db.commit()
+    binding = {"lead_id":"17","number":42,"stage":"Товар отложен","cancelled":case=="cancelled",
+               "reserved_until":"2026-12-13" if case=="wrong_date" else "2026-12-12"}
+    monkeypatch.setattr("app.crm_automation_worker.Client.kassa_state", lambda self, lid: {
+        "version":1,"lead_id":lid,"bindings":[] if case=="crm" else [binding]})
+    if case=="same_day":
+        stamp += timedelta(days=3)
+    m.send(db,j,transport,stamp)
+    m.send(db,j,transport,stamp)
+    if case in ("cash","crm"):
+        assert len(transport.posts)==1 and j.rendered=="Бронь до 12.12.2026"
+    else:
+        assert not transport.posts and j.state in ("expired","blocked")
 
 
 def test_legacy_stage_missing_fields_does_not_expire_after_five_minutes(db,transport,monkeypatch):
@@ -878,10 +1044,23 @@ def test_friday_enqueue_deduplicates_and_expires(db,monkeypatch):
     assert b['jobs'][0]['duplicate'] and not a['jobs'][0]['duplicate']
     assert len(list(db.scalars(select(m.Job))))==1
     with pytest.raises(HTTPException) as exc:
-        m.enqueue_friday(db,[18],datetime(2026,12,16,tzinfo=MSK))
+        m.enqueue_friday(db,[18],datetime(2027,1,1,tzinfo=MSK))
     assert exc.value.status_code==410
     monkeypatch.setenv('TEMPLATES_EXECUTOR','preview')
     with pytest.raises(HTTPException):m.enqueue_friday(db,[18],STAMP)
+
+
+def test_new27_last_second_moscow(db, transport, monkeypatch):
+    monkeypatch.setenv('TEMPLATES_EXECUTOR', 'live')
+    friday_doc(db)
+    stamp = datetime(2026, 12, 31, 20, 59, 59, tzinfo=timezone.utc)
+    monkeypatch.setattr(m, 'now', lambda: stamp)
+    result = m.enqueue_friday(db, [17], stamp)
+    j = db.get(m.Job, result['jobs'][0]['job_id'])
+    m.send(db, j, transport, stamp)
+    assert [post['text'] for post in transport.posts] == [
+        "Здравствуйте! Магазин мужских костюмов Mansband❄️\nПоздравляем, вы получили скидку 30% на коллекцию костюмов и верхней одежды по промокоду “NEW27”🎁\n\nПромокод действителен до 31.12.2026. Подскажите, когда планируете визит к нам?😉"
+    ]
 
 
 def test_friday_fixed_order_ignores_previous_channel(db):
@@ -894,7 +1073,7 @@ def test_friday_fixed_order_ignores_previous_channel(db):
 
 def test_friday_send_expiry_before_any_network(db,transport):
     d=friday_doc(db);j=job(db,d)
-    m.send(db,j,transport,datetime(2026,12,16,tzinfo=MSK))
+    m.send(db,j,transport,datetime(2027,1,1,tzinfo=MSK))
     assert j.state=='expired' and not transport.posts
 
 
@@ -1152,8 +1331,16 @@ def current_free_hold():
     return data
 
 
-@pytest.mark.parametrize("case", ["valid", "paid", "deadline_passed", "invalid_link", "unknown_store", "prior_confirmation", "paid_before_post"])
-def test_kassa_hold_send_checks_current_data(db, transport, case):
+@pytest.mark.parametrize("case", ["valid", "paid", "deadline_passed", "invalid_link", "unknown_store", "prior_confirmation", "paid_before_post",
+                                  "missing", "mirror", "conflict", "stale", "duplicate", "wrong_stage", "pending", "wrong_link", "other_lead"])
+def test_kassa_hold_send_checks_current_data(db, transport, case, monkeypatch):
+    binding = {"number":43 if case == "wrong_link" else 42, "lead_id":"18" if case=="other_lead" else "17",
+               "store":"На Бауманской" if case == "conflict" else "На Пятницкой",
+               "stage":"Ждет товар" if case == "wrong_stage" else "Товар отложен",
+               "reserved_until":"2026-10-31" if case == "stale" else "2026-10-30",
+               "mirror":case == "mirror", "edit_pending":case == "pending"}
+    monkeypatch.setattr("app.crm_automation_worker.Client.kassa_state", lambda self, lid: {
+        "version":1, "lead_id":lid, "bindings":[binding] * (0 if case == "missing" else 2 if case == "duplicate" else 1)})
     data = current_free_hold()
     transport.document = data
     j = job(db, hold_doc(db, STAMP - timedelta(hours=1)))
@@ -1184,3 +1371,85 @@ def test_kassa_hold_send_checks_current_data(db, transport, case):
         assert len(transport.posts) == 1 and "30.10.2026" in j.rendered and "Пятницкая" in j.rendered
     else:
         assert not transport.posts and j.state in ("cancelled", "blocked")
+
+@pytest.mark.parametrize("recipient,status,expected", [
+    ({"phone":"70000000000"}, 142, "max"),
+    ({"chatId":"verified"}, 142, "telegram"),
+    ({"username":"verified"}, 142, "telegram"),
+    ({"phone":"70000000000"}, 89984117, "telegram"),
+])
+def test_review_skips_phone_only_before_salesbot(db, transport, monkeypatch, recipient, status, expected):
+    from app.review_conversations import ROUTING, native_route
+    routes = [{"transport":"telegram","channelId":"tg","recipient":recipient},
+              {"transport":"max","channelId":"mx","recipient":{"phone":"70000000000"}}]
+    cfg = {"field":900, "channels":{"telegram":{"channel":"tg","source":11,"bot":29},
+                                    "max":{"channel":"mx","source":12,"bot":30}}}
+    transport.document.update(status_id=status, _embedded={"contacts":[{"id":80,"is_main":True}]})
+    original = transport.get
+    def get(path, **params):
+        if path == "/channels":
+            return httpx.Response(200, json=[{"channelId":"tg","state":"active","transport":"tgapi"},
+                                            {"channelId":"mx","state":"active","transport":"max"}])
+        if path.endswith("/contacts/80"):
+            return {"id":80}
+        if path.endswith("/talks"):
+            return {"_embedded":{"talks":[]}}
+        return original(path, **params)
+    monkeypatch.setattr(transport,"get",get)
+    if status != 142:
+        assert native_route(transport, transport.document, routes[0], cfg) == (29, "")
+        return
+    document = doc(db, rule(statuses=[142],trigger={"type":"stage"}))
+    document.id = "legacy-review"
+    db.add(m.Operation(id=ROUTING, digest="test", state="active", result=cfg))
+    db.commit()
+    j = job(db, document)
+    launches = []
+    def patch(path, *, json):
+        transport.document["custom_fields_values"].extend(json["custom_fields_values"])
+        return httpx.Response(200,request=httpx.Request("PATCH","https://example.test"))
+    def post(path, *, json):
+        launches.append(path)
+        return httpx.Response(202)
+    monkeypatch.setattr(m,"make_plan",lambda *args:(routes,"key"))
+    monkeypatch.setattr(transport,"amo",SimpleNamespace(patch=patch,post=post),raising=False)
+    for _ in range(2):
+        m.send(db,j,transport,STAMP)
+        m.reconcile(db,transport)
+    assert j.state == "pending" and not transport.posts
+    assert launches == ["/api/v4/bots/30/run" if expected == "max" else "/api/v4/bots/29/run"]
+    attempts = list(db.scalars(select(m.Attempt).where(m.Attempt.job_id==j.id).order_by(m.Attempt.position)))
+    assert attempts[-1].transport == expected
+    if expected == "max":
+        assert (attempts[0].state,attempts[0].reason) == ("skipped","review_telegram_phone_only")
+
+
+@pytest.mark.parametrize("lag,owners,status,confirmed", [
+    (5,[17],"delivered",True), (7,[17],"read",True), (10,[17],"sent",True),
+    (11,[17],"delivered",False), (7,[18],"delivered",False),
+    (7,[17,18],"delivered",False), (7,[17],"error",False),
+])
+def test_review_whatsapp_callback_lag(db, transport, monkeypatch, lag, owners, status, confirmed):
+    document = doc(db)
+    document.id = "legacy-review"
+    db.commit()
+    j = job(db, document)
+    j.state, j.rendered = "pending", "Запрос отзыва"
+    j.plan = [{"channelId":"wa","transport":"whatsapp","recipient":{"chatId":"chat"}}]
+    a = m.Attempt(job_id=j.id,position=0,transport="whatsapp",state="pending",crm_id="review-wa")
+    db.add(a)
+    db.commit()
+    m.attempt_trace(db,a,started_at=STAMP.isoformat(),bot_id=29,lead_id=17,contact_id=80,http_status=202)
+    monkeypatch.setattr(m,"now",lambda:STAMP+timedelta(minutes=2))
+    m.record_outbound(db,{"messages":[echo(channelId="wa",chatType="whatsapp",chatId="chat",
+         dateTime=(STAMP+timedelta(seconds=lag)).isoformat(),status=status,text=j.rendered)]})
+    def get(path, **params):
+        assert path == "/api/v4/events" and params["filter[entity_id]"] == 80
+        rows = [{"type":"outgoing_chat_message","entity_type":"lead","entity_id":lid,
+                 "value_after":[{"message":{"origin":"com.wazzup24.wz"}}]} for lid in owners
+                if params["filter[created_at][from]"] <= STAMP.timestamp() <= params["filter[created_at][to]"]]
+        return {"_embedded":{"events":rows}}
+    monkeypatch.setattr(transport,"get",get)
+    m.reconcile(db,transport)
+    assert j.state == (("sent" if status == "sent" else "delivered") if confirmed else "pending")
+    assert bool(a.message_id) == confirmed and not transport.posts

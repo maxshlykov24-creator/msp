@@ -29,15 +29,50 @@ def test_fbo_act_uses_accepted_quantity_once():
     assert rows.result()=={'rows':[{'effective_date':'2026-11-01','reference':'ACT7','item_id':'garment','quantity':8,'document_id':'7'}],
                            'unidentified':2,'issues':{}}
 
-def test_wb_closed_fbs_without_scan_requires_act():
+def test_wb_closed_fbs_without_scan_requires_act(setup):
     from app.workshop_feeds import ShipmentRows,wb_fbs
+    from app.db import transaction
+    engine,_,_=setup
+    with transaction(engine) as s:
+        s.add(Entity(id='order-test',kind='market_order',version=1,data=dict(
+            account='seller',source='wb-fbs',external_id='1',raw_status='sold',
+            lines=[{'item_id':'s','quantity':1}])))
     class Reader:
+        scan=None
         def read(self,path,**params):
+            if path=='/api/v3/supplies/S':return {'id':'S','scanDt':self.scan}
+            if path.endswith('/S/order-ids'):return {'orderIds':[1,2]}
             assert path=='/api/v3/supplies'
             return {'supplies':[{'id':'S','closedAt':'2026-11-14T12:00:00Z','scanDt':None}],'next':0}
     rows=ShipmentRows('2026-11')
-    wb_fbs(None,rows,Reader(),'seller')
-    assert rows.result()['rows']==[] and sum(rows.result()['issues'].values())==1
+    reader=Reader()
+    wb_fbs(engine,rows,reader,'seller')
+    assert rows.result()['rows']==[] and len(rows.problems)==3
+    assert rows.problems['Задания без даты приёмки, вне расчёта · выкуплены']==1
+    reader.scan='2026-11-30T22:00:00Z'
+    nov=ShipmentRows('2026-11')
+    wb_fbs(engine,nov,reader,'seller')
+    assert not nov.counts and not nov.problems
+    dec=ShipmentRows('2026-12')
+    wb_fbs(engine,dec,reader,'seller')
+    assert dec.result()['rows']==[dict(effective_date='2026-12-01',reference='S',item_id='s',quantity=1)]
+    assert sum(dec.problems.values())==1
+    reader.read=lambda path,**kw: {'supplies':[{'id':'S','scanDt':reader.scan}],'next':0} if path=='/api/v3/supplies' else {'orderIds':[1,1]}
+    from app.workshop_feeds import SourceError
+    with pytest.raises(SourceError,match='Повтор'):
+        wb_fbs(engine,ShipmentRows('2026-12'),reader,'seller')
+
+def test_fbs_item_uses_only_unique_current_links():
+    from app.workshop_feeds import fbs_item
+    lookup=({'bar':{'old'}},{'123':{'new'},'9':{'new','old'}},{'123':{'wb'}})
+    line={'sku':'123','item_id':None,'mapping':'missing'}
+    assert fbs_item(line,lookup,'ozon')=='new'
+    assert fbs_item(line,lookup,'wb')=='wb'
+    assert fbs_item(dict(line,barcode='bar'),lookup,'wb') is None
+    assert fbs_item(dict(line,sku='9'),lookup,'ozon') is None
+    assert fbs_item(dict(line,item_id='saved'),lookup,'ozon')=='saved'
+    assert fbs_item(dict(line,mapping='ambiguous'),lookup,'ozon') is None
+    assert line['item_id'] is None
 
 def test_rate_limited_workshop_source_waits_without_blocking_another(setup,monkeypatch):
     from app import workshop_feeds as feeds

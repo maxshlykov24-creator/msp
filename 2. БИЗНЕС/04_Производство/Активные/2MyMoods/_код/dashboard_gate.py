@@ -85,6 +85,11 @@ def collection_status() -> dict:
             or bool(fields.get("Job")), "result": fields.get("Result", "unknown"), "version": version}
 
 
+class DashboardServer(ThreadingHTTPServer):
+    # Concurrent amoCRM updates arrive in bursts through the local reverse proxy.
+    request_queue_size = 256
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "2my-dashboard"
 
@@ -213,7 +218,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     if not env("DASHBOARD_BASIC_PASSWORD") or not env("DASHBOARD_COOKIE_SECRET"):
         raise SystemExit("Нет пароля или секрета сессии")
-    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+    DashboardServer((HOST, PORT), Handler).serve_forever()
 
 
 if __name__ == "__main__":

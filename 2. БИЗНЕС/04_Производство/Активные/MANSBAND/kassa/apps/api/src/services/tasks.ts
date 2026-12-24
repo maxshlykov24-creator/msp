@@ -296,6 +296,12 @@ async function completeTaskLocked(id:string,by:string,receipt?:ReceiptInput): Pr
     if (deal && isObsoleteStageTask(deal, toTask(current))) {
       throw new Error("Задача устарела: этап заявки изменился. Обновите список задач");
     }
+    if (deal && (current.kind === "reserve" || current.kind === "unreserve")) {
+      if (current.kind === "reserve" || !deal.moneyCancellation) await deals.requireDealStore(deal);
+      if (current.store && current.store !== deal.store) {
+        throw Object.assign(new Error("Магазин задачи отличается от магазина заявки. Уточните место хранения."), {statusCode:409});
+      }
+    }
   }
 
   if (current.kind === "reserve" && current.dealNumber != null) {
@@ -728,6 +734,8 @@ export async function createMovement(input: {
   metadata?: Record<string, unknown>;
 }, createdBy: string): Promise<Task> {
   if (input.positions.some(p => isSaleAccessory(p.productId))) throw Object.assign(new Error("Аксессуары из быстрого выбора не перемещаются"), {statusCode: 400});
+  const [replay] = await db.select().from(tasks).where(eq(tasks.idempotencyKey, input.idempotencyKey)).limit(1);
+  if (replay && replay.status !== "pending") return toTask(replay);
   // С заявкой — любой вид. Без заявки — свободное перемещение из очереди задач.
   // На доске номер часто amo-id: локальной строки ещё нет, задачу логисту всё равно ставим.
   let dealKind: string | undefined;
@@ -736,9 +744,15 @@ export async function createMovement(input: {
     const byNumber = await deals.getByNumber(input.dealNumber);
     const deal = byNumber ?? (await deals.getByAmoLeadId(input.dealNumber));
     if (deal) {
+      await deals.requireDealStore(deal);
       input.dealNumber = deal.number;
       dealKind = deal.kind;
       dealKindLabel = MOVEMENT_DEAL_KIND_LABEL[deal.kind] ?? deal.kind;
+    } else {
+      const [card] = await deals.searchAmo({ number: input.dealNumber });
+      if (!card || card.store === "Не определён") {
+        throw Object.assign(new Error("Уточните магазин заявки в amoCRM перед перемещением."), {statusCode:409});
+      }
     }
   }
 

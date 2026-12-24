@@ -80,6 +80,43 @@ class LateReceipt(unittest.TestCase):
  def test_duplicate_rule_rejected(self):
   self.s['late_receipts'].append(self.rule)
   with self.assertRaises(ValueError):a.build_plan(self.s,[])
+ def test_first_open_day(self):
+  self.rule.update(mode='first_open_day',storage_from='2026-10-26',reason='confirmed',source_sha256='a'*64)
+  plan=a.build_plan(self.s,[])
+  lot=dict(plan['lots'][self.rule['source_key']],id=1,billed_until=None)
+  self.assertEqual(account.storage_of(lot,{},date_to=date(2026,10,25),ship_days={})['storage'],0)
+  self.assertEqual(account.storage_of(lot,{},date_to=date(2026,10,26),ship_days={})['storage'],1.5)
+  for change in ({'mode':''},{'storage_from':'2026-10-27'},{'source_sha256':''},{'qty_in':11}):
+   with self.assertRaises(ValueError):a.build_plan(dict(self.s,late_receipts=[dict(self.rule,**change)]),[])
+  self.s['documents'].append(doc('out','andreeva','2026-10-25',1,'demand'))
+  self.s['stock']['p']=9
+  with self.assertRaises(ValueError):a.build_plan(self.s,[])
+class PartialReceipt(unittest.TestCase):
+ def setUp(self):
+  receipt=doc('in','oz','2026-12-12',51)
+  orders=[doc('a','oz','2026-12-08',1,'demand'),doc('b','oz','2026-12-11',2,'demand')]
+  def ref(d):
+   return dict(id=d['id'],moment=d['moment'],position=d['positions'][0]['id'],qty=d['positions'][0]['qty'])
+  self.rules=[dict(party='oz',store='s',product='p',receipt=ref(receipt),demand=ref(d),
+                   matched_qty=ref(d)['qty'],reason='confirmed',source_sha256='b'*64) for d in orders]
+  self.s=dict(products={'p':dict(article='p',name='p',liters=1,pick_rate=10)},documents=[receipt]+orders,
+              stock={'p':48},matched_late_postings=self.rules)
+ def test_multiple_demands(self):
+  p=a.build_plan(self.s,[])
+  lot=p['lots']['ms:supply:in:inp']
+  self.assertEqual(lot['qty_left'],48)
+  self.assertEqual(sum(x['qty'] for x in p['moves'].values() if x['kind']=='pick'),3)
+  days={x['created_at'][:10]:x['qty'] for x in p['moves'].values() if x['kind']=='ship'}
+  self.assertEqual(account.storage_of(dict(lot,id=1,billed_until=None),{},date_to=date(2026,12,13),ship_days=days)['liter_days'],48)
+ def test_wrong_shortage_or_duplicate(self):
+  for change in ({'matched_qty':1},{'matched_qty':0},{'matched_qty':3},{'reason':''},{'source_sha256':''}):
+   with self.assertRaises(ValueError):a.build_plan(dict(self.s,matched_late_postings=[self.rules[0],dict(self.rules[1],**change)]),[])
+  self.rules.append(self.rules[0])
+  with self.assertRaises(ValueError):a.build_plan(self.s,[])
+ def test_overallocated(self):
+  self.s['documents'][0]['positions'][0]['qty']=2
+  for r in self.rules:r['receipt']['qty']=2
+  with self.assertRaisesRegex(ValueError,'Некорректная сверка'):a.matched_late_postings(self.s,self.s['documents'])
 class IndependentScopes(unittest.TestCase):
  def test_registered_client(self):
   self.assertEqual(a.independent_scopes({'parties':{'gay':{}},'independent_scopes':[['gay']]}),{('gay',)})

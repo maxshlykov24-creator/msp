@@ -100,6 +100,20 @@ function distribute(totalRub: number, parts: Pool[]): number[] {
   return shares;
 }
 
+// У чёрного бархатного смокинга брюки и жилет заведены отдельно от пиджака.
+// Этот же код пиджака есть у обычного костюма. Ключ действует только в чеке.
+function pricingKey(suit: catalog.SuitPricingInfo): string {
+  const code = suit.variation.trim().toUpperCase().replaceAll("М", "M");
+  if (suit.line === "smoking" &&
+      (code === "S03/333M1180" || (code === "SS101M1180" && suit.part !== "jacket")) &&
+      suit.color.toLowerCase().replaceAll("ё", "е") === "черный" &&
+      suit.height === "6" && suit.pattern.toLowerCase() === "однотонный" &&
+      suit.fit.toLowerCase() === "slim fit") {
+    return "smoking:S03/333M1180:6";
+  }
+  return suit.variation;
+}
+
 export async function priceGroupSuits(lines: Line[]): Promise<SuitPriceGroupResult> {
   const valid = lines.filter((l) => l.productId?.trim() && l.qty > 0);
   const unmatchedProductIds: string[] = [];
@@ -116,18 +130,19 @@ export async function priceGroupSuits(lines: Line[]): Promise<SuitPriceGroupResu
       unmatchedProductIds.push(line.productId);
       continue;
     }
-    const bucket = byVariation.get(suit.variation) ?? { jacket: [], trousers: [], vest: [] };
+    const key = pricingKey(suit);
+    const bucket = byVariation.get(key) ?? { jacket: [], trousers: [], vest: [] };
     bucket[suit.part].push({
       productId: line.productId,
       size: suit.size,
       qty: line.qty,
       priceRub: suit.priceRub,
     });
-    byVariation.set(suit.variation, bucket);
+    byVariation.set(key, bucket);
   }
 
   const groups: SuitPriceGroup[] = [];
-  for (const [variation, pools] of byVariation) {
+  for (const pools of byVariation.values()) {
     const jackets = [...pools.jacket];
     const trousers = [...pools.trousers];
     const vests = [...pools.vest];
@@ -142,6 +157,7 @@ export async function priceGroupSuits(lines: Line[]): Promise<SuitPriceGroupResu
       const vest = vestPool && vestPool.qty >= qty ? consume(vests, vestPool, qty) : null;
       const hasVest = vest != null;
       const jacketInfo = info.get(jacket.productId)!;
+      const variation = jacketInfo.variation;
       const matched = suitPriceOf(
         {
           jacketName: jacketInfo.name,

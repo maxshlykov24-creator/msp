@@ -177,13 +177,23 @@ def history_check(refs):
         raise Failure('oversized objects in outgoing history')
 
 def dirty():
-    return bool(git('status', '--porcelain', '-z'))
+    # A cancelled read-only check must not leave an index refresh lock.
+    return bool(git('--no-optional-locks', 'status', '--porcelain', '-z'))
 
 def state_check():
     gd = Path(os.fsdecode(git('rev-parse', '--git-dir')).strip())
-    for marker in ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'index.lock']:
+    for marker in ['rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD']:
         if (gd / marker).exists():
             raise Deferred('unfinished Git operation: ' + marker)
+    try:
+        age = time.time() - (gd / 'index.lock').lstat().st_mtime
+    except FileNotFoundError:
+        pass
+    else:
+        # Age is a reason to notify, never proof that the owner has exited.
+        if age >= 900:
+            raise Deferred('index.lock: блокировка Git держится 15 минут или дольше. Проверь процесс Git.')
+        raise Deferred('unfinished Git operation: index.lock')
     if git('symbolic-ref', '--short', 'HEAD').strip() != b'main':
         raise Deferred('only main is synchronized')
 
@@ -205,10 +215,11 @@ def save_changes():
 def sync(mode):
     paused()
     with lock():
-        paused(); state_check()
+        paused()
         heartbeat = LOG / 'last-success'
         if heartbeat.exists() and time.time() - heartbeat.stat().st_mtime > 86400:
             log('warning: no fully synchronized state for over a day', alert=True)
+        state_check()
         # Keep debounce for unattended timer, but only inspect Git-visible files.
         if mode == 'auto' and os.environ.get('VAULT_SYNC_NOW') != '1' and not (LOG / '.sync-pending').exists() and dirty():
             names = git('ls-files', '-z', '--cached', '--others', '--exclude-standard').split(b'\0')
@@ -298,6 +309,6 @@ if __name__ == '__main__':
     try:
         main()
     except Deferred as e:
-        pending(); log(str(e), alert='partial:' in str(e) or 'integration required' in str(e)); sys.exit(2)
+        pending(); log(str(e), alert=str(e).startswith(('partial:', 'integration required', 'index.lock:'))); sys.exit(2)
     except (Failure, OSError, ValueError, subprocess.SubprocessError) as e:
         pending(); log('error: ' + str(e), alert=True); sys.exit(1)

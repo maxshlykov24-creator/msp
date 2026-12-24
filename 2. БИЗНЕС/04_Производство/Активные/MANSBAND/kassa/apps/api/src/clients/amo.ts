@@ -36,7 +36,7 @@ export interface AmoLead {
   pipeline_id: number;
   created_at?: number; // unix sec
   updated_at?: number;
-  custom_fields_values?: Array<{ field_id: number; values: Array<{ value: unknown }> }> | null;
+  custom_fields_values?: Array<{ field_id: number; values: Array<{ value: unknown; enum_id?: number }> }> | null;
   _embedded?: {
     contacts?: Array<{ id: number; is_main?: boolean }>;
     tags?: Array<{ id: number; name: string }>;

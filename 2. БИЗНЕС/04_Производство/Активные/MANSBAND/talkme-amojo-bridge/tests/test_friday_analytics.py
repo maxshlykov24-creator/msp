@@ -6,7 +6,7 @@ from app import mailing_analytics as mailing
 
 def test_form_counts_delivery_duplicates_reopen_and_expiry():
     launched = datetime(2026, 11, 12, 17, 32, tzinfo=friday.camp.MSK)
-    expiry = datetime(2026, 12, 16, 0, 0, tzinfo=friday.camp.MSK)
+    expiry = datetime(2027, 1, 1, 0, 0, tzinfo=friday.camp.MSK)
     def card(i, created, stage=142):
         return dict(id=i, contact=10, created=int(created.timestamp()), pipeline=1, stage=stage, test=False)
     cards = [card(1, launched-timedelta(seconds=1)), card(2, launched, 100), card(3, launched),
@@ -219,3 +219,31 @@ def test_purchases_include_successes_in_every_crm_pipeline():
     deals = get_successful_deals(None, fetch, 100, 200, {4}, pipelines)
     assert [(d['lead'], d['pipeline_name']) for d in deals] == [
         (1, 'Продажи'), (2, 'Рассылки'), (3, 'Новая воронка')]
+
+
+def test_mailing_cash_report_uses_completed_register_sales_without_external_documents():
+    import json
+    import subprocess
+    from scripts.campaign_monitor import PURCHASE_CALC, PURCHASE_SQL, PURCHASE_EXPORT
+
+    assert 'MOYSKLAD' not in PURCHASE_EXPORT
+    assert 'ms_' not in PURCHASE_SQL and 'ledger' not in PURCHASE_SQL
+    def sale(n, **updates):
+        return dict(dict(number=n, amo_lead_id=n+100, kind='sale', status='Оплачено', paid=105,
+                         total=100, tips=5, completed='2026-12-05T10:00:00+03:00',
+                         payments=[dict(methodId='cash', amount=55, id='a'),
+                                   dict(methodId='card', amount=50, id='b')]), **updates)
+    rows = [sale(1),sale(2),sale(3),sale(4, cancelled=True),sale(5, test=True),sale(6, paid=90),
+            sale(7, payments=[]),sale(8, completed=None),sale(9),sale(10),
+            sale(11, status='Частично'),sale(12, completed='2026-12-20T10:00:00Z'),
+            sale(13, payments=[dict(id='a', amount=105, methodId='cash', paidAt='2026-12-18')]),
+            sale(14, payments=[dict(id='a', amount=100, methodId='cash')]),
+            dict(kind='refund', linked=102, total=-60),dict(kind='exchange',linked=2,total=-10),
+            dict(kind='refund',linked=3,total=100),dict(kind='refund',linked=1,total=-10,test=True)]
+    js = PURCHASE_CALC + """const input=JSON.parse(require('fs').readFileSync(0,'utf8'));
+    console.log(JSON.stringify(cashReport(input,{kassaNumbers:[9],amoLeadIds:[110]},Date.parse('2026-12-16T10:00:00Z'))))"""
+    result = json.loads(subprocess.check_output(['node','-e',js],input=json.dumps(rows).encode()))
+    assert [(s['number'],s['net']) for s in result['reportSales']] == [(1,10000),(2,3000)]
+    assert [s['refund_kopecks'] for s in result['records']] == [0,7000,10000]
+    assert all(s['source']=='kassa' for s in result['reportSales'])
+    assert [i['number'] for i in result['promoIssues']] == [6,7,13,14]

@@ -215,6 +215,7 @@ export async function onDealStage(deal: Deal, who: string, depth = 0): Promise<v
   const rules = flowsForStage(deal.stage, deal.kind);
   for (const rule of rules) {
     if (rule.kind === "promise_follow") continue;
+    if ((rule.kind === "movement" || rule.kind === "reserve") && deal.store === "Не определён") continue;
     if (rule.kind === "call_courier" && deal.amoLeadId && getEnv().CRM_AUTOMATION_TASKS_ENABLED === "true") continue;
     if ((rule.kind === "movement" || rule.kind === "reserve") && onlySaleAccessories(deal.items)) continue;
     if (rule.kind === "movement") {
@@ -553,7 +554,7 @@ export async function scanOverdueReserves(): Promise<number> {
   let created = 0;
   for (const row of rows) {
     const deal = row.data as Deal;
-    if (isTestDeal(deal) || deal.moneyCancellation || onlySaleAccessories(deal.items)) continue;
+    if (isTestDeal(deal) || deal.moneyCancellation || onlySaleAccessories(deal.items) || deal.store === "Не определён") continue;
     const until = deal.reservedUntil ?? deal.deferredUntil;
     if (!until || until >= today) continue;
 

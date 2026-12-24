@@ -245,7 +245,7 @@ export function ExchangeForm({
             onManualWithoutBarcode={setManualCheck}
           />
           ) : (
-            <ProductPicker items={returnItems} onChange={setReturnItems} />
+            <ProductPicker items={returnItems} onChange={setReturnItems} allowAccessories />
           )}
           {manualCheck.length > 0 && (
             <div className="mt-3 text-[12px] text-mute">
@@ -261,7 +261,7 @@ export function ExchangeForm({
 
       <Card>
         <SectionTitle>Новые позиции к выдаче</SectionTitle>
-        <ProductPicker items={newItems} onChange={setNewItems} />
+        <ProductPicker items={newItems} onChange={setNewItems} allowAccessories />
         <SuitSurchargeField fee={fee} />
         <div className="mt-4 grid grid-cols-2 gap-3">
           <div className="rounded-lg bg-ink-900 border border-ink-700 px-4 py-3 flex items-center justify-between">

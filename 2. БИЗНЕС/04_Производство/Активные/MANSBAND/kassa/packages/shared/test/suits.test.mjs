@@ -17,6 +17,51 @@ import {
 // Костюм в кассе — вычисление по характеристике «Вариация»: комплектов
 // МойСклада нет, поэтому проверяем именно расчёт комплектности.
 
+test("бархатный смокинг S03/333М1180 с брюками и жилетом SS101М1180 в ручном возврате и продаже", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { createRequire } = await import("node:module");
+  const { runInNewContext } = await import("node:vm");
+  const api = new URL("../../../apps/api/", import.meta.url);
+  const ts = createRequire(new URL("package.json", api))("typescript");
+  const source = readFileSync(new URL("src/services/suitPricing.ts", api), "utf8");
+  const exports = {};
+  const info = new Map();
+  const modules = {
+    "@kassa/shared": await import("../dist/index.js"),
+    "./catalog.js": { suitPricingInfoByMsIds: async ids => new Map(ids.map(id => [id, info.get(id)])) },
+    "./settings.js": { getAppSettings: async () => ({}) },
+  };
+  runInNewContext(ts.transpile(source, { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 }),
+    { exports, require: key => modules[key] });
+  const jacket = "S03/333М1180";
+  const parts = "SS101М1180";
+  const add = (id, part, variation, extra = {}) => info.set(id, {
+    ...line(part, "52", 1), line: "smoking", name: "Смокинг", variation,
+    priceRub: part === "jacket" ? 18100 : 5500, ...extra,
+  });
+  add("j", "jacket", jacket);
+  add("p", "trousers", parts);
+  add("v", "vest", parts);
+  add("ordinary", "jacket", jacket, { line: "regular" });
+  add("other", "trousers", "SS101М1180+");
+  add("native", "trousers", jacket);
+  const group = (...ids) => exports.priceGroupSuits(ids.map(productId => ({ productId, qty: 1 })));
+  const result = await group("v", "ordinary", "p", "j");
+  assert.equal(result.groups.length, 1);
+  const [suit] = result.groups;
+  assert.equal(suit.matrixUnitPriceRub, 24800);
+  assert.equal(suit.variation, jacket);
+  assert.equal(suit.parts.reduce((sum, part) => sum + part.distributedUnitPriceRub, 0), 24800);
+  assert.deepEqual(Array.from(suit.parts, p => p.productId), ["j", "p", "v"]);
+  assert.deepEqual(Array.from(result.unmatchedProductIds), ["ordinary"]);
+  assert.equal((await group("j", "native")).groups[0].matrixUnitPriceRub, 23700);
+  assert.equal((await group("j", "p")).groups[0].matrixUnitPriceRub, 23700);
+  assert.equal((await group("j", "other")).groups.length, 0);
+  assert.equal((await group("ordinary", "p", "v")).groups.length, 0);
+  add("blue", "trousers", parts, { color: "синий" });
+  assert.equal((await group("j", "blue")).groups.length, 0);
+});
+
 function line(part, size, qty, extra = {}) {
   return {
     msId: `${part}-${size}-${extra.warehouse ?? "novo"}`,

@@ -41,8 +41,16 @@ class CRM:
         self.after_read = None
     def req(self, method, path, body=None):
         if path.startswith('/api/v4/leads?'):
-            return 200, {'_embedded': {'leads': [copy.deepcopy(l) for l in self.leads.values() if m.active(l)]}}
-        lid = int(path.rsplit('/', 1)[-1])
+            group = list(self.leads.values())
+            if 'query=' not in path:
+                if '[status_id]=142' in path:
+                    field = 'updated_at' if '[updated_at]' in path else 'closed_at'
+                    since = int(path.split(f'[{field}][from]=')[1].split('&')[0])
+                    group = [l for l in group if l['status_id'] == m.WON and l.get(field, 0) >= since]
+                else:
+                    group = [l for l in group if m.active(l)]
+            return 200, {'_embedded': {'leads': copy.deepcopy(group)}}
+        lid = int(path.split('?')[0].rsplit('/', 1)[-1])
         if lid not in self.leads:
             return 404, {}
         lead = self.leads[lid]
@@ -191,6 +199,149 @@ class TestCdekAmo(unittest.TestCase):
         self.api.req = request
         m.put('handover_bot', {'id': 555, 'since': 1, 'mode': 'live'})
         return calls
+
+    def close_order(self):
+        now = int(m.time.time())
+        self.lead().update(status_id=m.WON, closed_at=now - 3600, updated_at=now)
+
+    def test_closed_before_delivery_discovered_without_webhook_and_watched_until_handover(self):
+        calls = self.handover_api()
+        self.close_order()
+        self.batch()
+        self.assertTrue(m.get(100)['watch'])
+        self.assertFalse(calls)
+        self.lead()['updated_at'] -= 3600
+        self.car.data = order('DELIVERED', [1])
+        self.batch()
+        self.assertFalse(m.get(100)['watch'])
+        self.assertEqual(m.fields(self.lead())[m.STATUS], 'DELIVERED')
+        self.assertTrue(all('status_id' not in w for w in self.api.writes))
+        m.dispatch_handovers(self.api)
+        m.enqueue([100, 100])
+        self.batch(False)
+        self.batch()
+        m.dispatch_handovers(self.api)
+        self.assertEqual(len(calls), 1)
+
+    def test_shared_track_uses_sibling_chat_and_only_one_reservation(self):
+        calls = self.handover_api()
+        self.close_order()
+        self.api.leads[99] = dict(copy.deepcopy(self.lead()), id=99)
+        self.car.data = order('DELIVERED', [1])
+        self.batch()
+        self.assertEqual(m.get('handover:' + UID)['lead'], 99)
+        m.dispatch_handovers(self.api)
+        self.assertEqual(m.get('handover:' + UID)['lead'], 100)
+        self.assertEqual(calls, [{'entity_id': 100, 'entity_type': 'leads'}])
+        m.enqueue([99, 100])
+        self.batch(False)
+        m.dispatch_handovers(self.api)
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(any('status_id' in w for w in self.api.writes))
+
+    def test_same_track_different_owners_prevent_send_even_after_queueing(self):
+        calls = self.handover_api()
+        self.close_order()
+        self.car.data = order('DELIVERED', [1])
+        self.batch()
+        self.api.leads[99] = dict(copy.deepcopy(self.lead()), id=99,
+                                  _embedded={'contacts': [{'id': 102}]})
+        m.dispatch_handovers(self.api)
+        self.assertEqual(m.get('handover:' + UID)['reason'], 'shared_track_conflict')
+        self.assertFalse(calls)
+
+    def test_reservation_survives_different_uuid_and_different_deal(self):
+        calls = self.handover_api()
+        self.close_order()
+        self.car.data = order('DELIVERED', [1])
+        m.put('handover:prior', {'lead': 88, 'number': TRACK, 'state': 'delivered'})
+        self.batch()
+        m.dispatch_handovers(self.api)
+        self.assertIsNone(m.get('handover:' + UID))
+        self.assertFalse(calls)
+
+    def test_closed_historical_or_cancelled_never_gets_message_or_patch(self):
+        calls = self.handover_api()
+        self.close_order()
+        self.car.data = order('DELIVERED', [1])
+        m.put('handover_bot', {'mode': 'live', 'id': 555, 'since': 1796108461})
+        self.batch()
+        self.assertEqual(m.get(100)['finished'], TRACK)
+        self.lead()['status_id'] = m.LOST
+        m.enqueue([100])
+        self.batch(False)
+        m.dispatch_handovers(self.api)
+        self.assertIsNone(m.get('handover:' + UID))
+        self.assertFalse(self.api.writes or calls)
+
+    def test_closed_confirmed_without_field_change_reserves_once(self):
+        calls = self.handover_api()
+        self.close_order()
+        self.car.data = order('DELIVERED', [1])
+        with patch.object(m, 'desired', return_value=(UID, 1796108400, {m.DATE: ''})):
+            self.batch()
+        self.assertFalse(self.api.writes)
+        m.dispatch_handovers(self.api)
+        self.assertEqual(len(calls), 1)
+
+    def test_event_close_during_transit_does_not_drop_watch(self):
+        self.handover_api()
+        self.batch()
+        self.close_order()
+        m.enqueue([100])
+        self.batch(False)
+        self.assertTrue(m.get(100)['watch'])
+        self.assertEqual(m.get(100)['stage'], m.WON)
+        self.assertEqual(self.lead()['status_id'], m.WON)
+
+    def test_absent_method_requires_real_track_explicit_other_method_stays_excluded(self):
+        calls = self.handover_api()
+        self.close_order()
+        self.car.data = order('DELIVERED', [1])
+        self.lead()['custom_fields_values'][-1]['values'][0]['value'] = 'Самовывоз'
+        self.batch()
+        self.assertFalse(self.api.writes)
+        self.lead()['custom_fields_values'].pop()
+        m.enqueue([100])
+        self.batch(False)
+        m.dispatch_handovers(self.api)
+        self.assertEqual(len(calls), 1)
+
+    def test_missing_telegram_id_requires_confirmed_carrier_recipient(self):
+        self.handover_api()
+        self.close_order()
+        self.person['custom_fields_values'].pop()
+        self.car.data = order('DELIVERED', [1])
+        self.batch()
+        self.car.data['recipient'] = {'phones': [{'number': '+70000000000'}]}
+        hist = {'source': m.TG, 'lead': 100, 'talk': 8, 'message': 'msg'}
+        with patch.object(m, 'talk_history', return_value=hist), patch.object(
+            m, 'Carrier', return_value=self.car
+        ), patch.object(m, 'wz_request', return_value=(201, {'messageId': UID})) as send:
+            self.assertFalse(m.recipient_matches('handover:' + UID, {'number': TRACK}, '70000000001'))
+            self.assertFalse(m.recipient_matches('handover:different', {'number': TRACK}, '70000000000'))
+            m.dispatch_handovers(self.api)
+            m.dispatch_handovers(self.api)
+            self.assertEqual(send.call_count, 1)
+            self.assertEqual(send.call_args.args[2]['phone'], '70000000000')
+            self.assertNotIn('chatId', send.call_args.args[2])
+            m.record_receipts({'statuses': [{'messageId': UID, 'status': 'delivered'}]})
+            m.next_attempt(self.api, 'handover:' + UID, m.get('handover:' + UID))
+            self.assertEqual(m.get('handover:' + UID)['state'], 'delivered')
+
+    def test_message_created_before_verified_talk(self):
+        self.handover_api()
+        old = self.api.req
+        def delayed(method, path, body=None):
+            code, data = old(method, path, body)
+            if '/talks?' in path:
+                data['_embedded']['talks'][0]['created_at'] = 1796000001
+            if '/events?' in path:
+                start = int(path.split('[from]=')[1].split('&')[0])
+                self.assertLessEqual(start, 1796000000)
+            return code, data
+        self.api.req = delayed
+        self.assertEqual(m.talk_history(self.api, 100, 101)['talk'], 8)
 
     def test_confirmed_handover_sends_only_once_to_the_verified_contact(self):
         calls = self.handover_api()

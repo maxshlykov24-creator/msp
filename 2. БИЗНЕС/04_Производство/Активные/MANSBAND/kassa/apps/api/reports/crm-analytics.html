@@ -70,11 +70,15 @@ body.report .subnav{margin:0 0 4px}
 body.report .toolbar{padding:12px 0;margin-bottom:10px}
 .report-range{min-width:0}
 .report-range-controls,.range-dates,.range-steps,.range-date{display:flex;align-items:center;gap:8px;min-width:0}
-.range-date,.report-range .step{min-height:40px;border-radius:11px}
+.range-date,.report-range .step,.range-apply{min-height:40px;border-radius:11px}
 .range-date{padding:0 10px;border:1px solid var(--line);background:#222426;color:var(--mute);font-size:13px}
 .range-date .date{min-width:0;width:114px;max-width:none;padding:8px 0;border:0;background:transparent}
 .range-date:focus-within{border-color:#c6d7bc88}
 .range-date .date:focus-visible{outline-offset:-2px}
+.range-date:has([aria-invalid=true]){border-color:var(--red)}
+.range-error{margin:8px 0 0;color:var(--red);font-size:13px}
+.range-apply:not(:disabled){color:var(--accent);border-color:#c6d7bc88}
+.range-apply:disabled{opacity:.45;cursor:default}
 .reasonbox[data-filter=touch] .reason-trigger,.reasonbox[data-filter=source] .reason-trigger{min-width:0}
 @media(max-width:550px){
  .report-range{width:100%}
@@ -140,10 +144,514 @@ details.report-panel:not([open]) > .report-panel-body{display:none}
   body.report .qd-summary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
   body.report .qd-summary > div{grid-row:span 2;grid-template-rows:subgrid;align-items:start}
 }
+/* Прототип статистики магазинов. */
+.shop-demo .cards{grid-template-columns:repeat(3,minmax(0,1fr))}
+.shop-demo .entry.shops{background:linear-gradient(120deg,#272e35,#1d2127);border-color:#414c56}
+.shop-demo .entry.shops:hover{border-color:#86929d}
+.shop-demo .entry.shops :is(.spark,.badgeicon){color:#b8cddd}
+.shop-demo .cards .entry h2{font-size:clamp(23px,2.4vw,34px)}
+.shop-demo .cards .entry p{margin-bottom:16px}
+.shop-demo .cards .cardfoot{margin-top:auto}
+.shop-demo .cards .big{font-size:30px}
+.shop-demo .cards .spark{width:28%}
+.shop-demo .future{margin-top:14px;width:100%;opacity:.8}
+.shop-report .intro p{margin-top:5px;font-size:14px}
+.shop-report:not(.embedded) .intro .demo{display:none}
+.shop-report .future{width:100%;opacity:.8}
+body.shop-report .intro .demo{white-space:normal}
+#shops-preview{border-color:#404e55;background:linear-gradient(120deg,#262d32,#1b2024)}
+#shops-preview:hover{border-color:#86929d}
+@media(max-width:580px){#shops-preview .tiny,#shops-preview .icon{display:none}#shops-preview h2{margin:0}}
+
+.shop-report .retail-line{margin:20px 0 10px}
+.retail-line h2{font-size:20px;letter-spacing:-.03em}
+.retail-line h2 small{font-size:14px;color:var(--mute);font-weight:400;letter-spacing:0;margin-left:8px}
+.shop-report .toolbar .pill{margin-left:auto}
+.shop-report button:is(.pill,.step):hover,.shop-report button[aria-pressed=true].pill{background:#363937}
+.shop-report .retail-kpi{grid-template-columns:1.3fr .9fr 1fr .74fr 1.1fr 1.16fr;gap:10px}
+.shop-report .retail-kpi .metric{min-width:0;min-height:116px;gap:7px;padding:16px 14px}
+.shop-report .retail-kpi strong{white-space:nowrap}
+.shop-report .retail-kpi .metric:first-child{background:#272520;border-color:#4b4437}
+.shop-report .retail-kpi .metric:nth-child(3){background:#202821;border-color:#3f4d41}
+.shop-report .show-records,.text-link,.row-name,.location-head{display:flex;gap:6px;align-items:center}
+.shop-report .show-records{background:var(--accent);color:#151915;font-weight:600;border-color:transparent;justify-content:center}
+.shop-report button.show-records:hover{background:#dcebd4}
+.shop-report .text-link{font-size:14px;min-height:32px}
+.shop-report .text-link:hover{text-decoration:underline}
+.shop-report :is(.text-link,.show-records,.row-name) svg{width:15px;height:15px}
+.shop-report .shop-pair{margin:14px 0}
+.shop-report .location{margin:0;min-width:0;padding-bottom:12px}
+.location-head{gap:12px}
+.location-head .round{margin-left:auto}
+.location-head strong{font-size:21px;letter-spacing:-.035em}
+.location-head small,.store-numbers small,.retail-row small,.shift-week small{display:block;color:var(--mute);font-size:13px;font-weight:400}
+.location:last-child .badgeicon{color:var(--sand)}
+.store-numbers{display:grid;grid-template-columns:repeat(3,1fr);gap:6px 10px;border-block:1px solid var(--line);padding:10px 0}
+.store-numbers button{padding:5px 0;display:grid;align-content:space-between;gap:3px}
+.store-numbers b{font-size:19px;letter-spacing:-.025em;font-weight:550;font-variant-numeric:tabular-nums}
+.shop-report :is(.store-numbers button,.location-head,.retail-row button):hover{color:var(--accent);text-decoration:underline;text-underline-offset:4px}
+.retail-head,.retail-row{display:grid;grid-template-columns:1.34fr 1.04fr .9fr 1fr .7fr 1.2fr 1.24fr;text-align:right;gap:6px}
+.retail-head{color:var(--mute);font-size:13px;padding-bottom:9px}
+.retail-head span:first-child,.row-name{text-align:left}
+.retail-row{font-size:15px;border-top:1px solid var(--line)}
+.retail-row button{padding:10px 0}
+.retail-row:hover{background:#ffffff04}
+.retail-row .row-name{justify-content:space-between;font-weight:600}
+.row-name .icon{color:var(--mute)}
+.retail-row button:not(:first-child) small{display:none}
+.hold-grid,.shift-week,.shop-search{display:grid;gap:10px;grid-template-columns:repeat(3,minmax(0,1fr))}
+.shift-week{grid-template-columns:repeat(auto-fit,minmax(115px,1fr));gap:6px}
+.shift-week button{padding:9px 5px;border-radius:9px;border:1px solid var(--line);text-align:center;font-size:14px}
+.shift-week small{font-size:12px;margin-top:3px}
+.shift-week button:hover,.shift-week [aria-pressed=true]{background:#303830;border-color:#899780}
+.shop-report .retail-help p{margin-top:12px}
+.shop-search{grid-template-columns:1.4fr 1fr;margin-bottom:14px}
+.shop-search label{font-size:13px;color:var(--mute)}
+.shop-search input,.shop-search select{width:100%;height:42px;margin-top:5px;font-size:15px;color:var(--text)}
+.shop-search input{border-radius:8px;background:#222426;border:1px solid var(--line);padding:8px}
+.shop-report #prolong{margin:8px 0 14px}
+.shop-report #prolong .bad{color:var(--red)}
+.shop-report .dlgrow b{overflow-wrap:anywhere}
+.shop-report dialog .sheet{overscroll-behavior:contain}
+@media(max-width:1100px){
+ .shop-report .retail-kpi{grid-template-columns:repeat(3,minmax(0,1fr))}
+ .shop-report .retail-kpi .metric{min-height:102px;padding:12px}
+ .store-numbers{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .shop-report .toolbar .pill{margin-left:0}
+ .shop-demo .cards .entry{padding:16px}
+ .shop-demo .cards .spark{width:52px}
+}
+@media(max-width:920px){
+ .retail-head{display:none}
+ .retail-row{grid-template-columns:repeat(3,minmax(0,1fr));text-align:left;padding:8px 0;gap:5px}
+ .retail-row button{padding:5px 0}
+ .retail-row button:not(:first-child) small{display:block}
+ .row-name{grid-column:1/-1}
+ .row-name small{display:inline;margin-left:6px}
+ .hold-grid{grid-template-columns:1fr}
+ .shop-demo .cards{grid-template-columns:1fr}
+ .shop-demo .cards .spark{width:100px}
+}
+@media(max-width:760px){
+ .shop-report .shop-pair{grid-template-columns:minmax(0,1fr)}
+ .store-numbers{grid-template-columns:repeat(3,minmax(0,1fr))}
+ .shop-report .panel{padding:14px}
+ .shop-report .toolbar{gap:10px}
+ .shop-report .shop-item{padding:10px;gap:6px;font-size:13px}
+ .shop-report .sheet{width:100%}
+ .shop-report .dlgbody{padding:16px}
+ .shop-report .intro{align-items:start}
+}
+@media(max-width:580px){
+ .shop-report .retail-kpi{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+ .shop-report .retail-kpi .metric{min-height:104px;padding:12px 10px}
+ .shop-report .retail-kpi .metric span:first-child{font-size:13px}
+ .shop-report .toolbar .seg{display:grid;width:100%;grid-template-columns:repeat(4,auto)}
+ .shop-report .toolbar .seg button{padding:9px 3px;text-align:center}
+ .shop-report .toolbar .cal{flex:1;justify-content:space-between}
+ .shop-report .periodlabel{order:3}
+ .shop-report .toolbar .pill{font-size:12px;padding:8px}
+ .shop-report :is(.store-numbers,.retail-row){grid-template-columns:repeat(2,minmax(0,1fr))}
+ .shop-report .shop-search{grid-template-columns:1fr}
+ .shop-report .date,.shop-report .shop-search input{font-size:16px}
+ .shop-report .step{padding:10px}
+ .shop-report .location-head strong{font-size:19px}
+ .shop-report .shop-item{grid-template-columns:1fr}
+ .shop-report .shop-item .alignr{flex-direction:row;justify-content:space-between;text-align:left}
+ .shop-report .retail-line .flex{gap:6px;width:100%}
+ .shop-report .retail-line .pill{padding:10px 7px;font-size:13px}
+ .shop-report .retail-line .show-records{flex:1}
+ .shop-report .shift-week{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media(max-width:380px){
+ .retail-line h2 small{display:block;margin:3px 0 0}
+ .shop-report .retail-line .pill{width:100%;text-align:center}
+ .shop-report .retail-line .show-records{flex-basis:100%}
+ .shop-report .location-head .badgeicon{display:none}
+ .shop-report .retail-kpi .metric:first-child{grid-column:1/-1}
+ .shop-report .retail-kpi .metric:last-child{grid-column:1/-1}
+ .shop-report .retail-kpi .metric{min-height:auto}
+}
+.shop-report .retail-kpi .metric{container-type:inline-size}
+.shop-report .retail-kpi strong.warm{font-size:min(30px,16cqi)}
+.shop-report .retail-kpi strong:not(.warm){font-size:min(30px,21cqi)}
+@media(max-width:580px){
+ .shop-report .retail-kpi strong.warm{font-size:min(24px,15.5cqi)}
+ .shop-report .retail-kpi strong:not(.warm){font-size:min(24px,19cqi)}
+}
 </style></head><body>
 <header class="mast"><div class="mastin"><button class="brand" data-page="home" aria-label="MANSBAND, к выбору статистики"><svg aria-hidden="true" viewBox="0 0 14 14"><path fill="currentColor" d="M1 10H13V4H9L7 8 5 4H1Z"/></svg>MANSBAND <small>Касса</small></button><div class="identity"><span class="demo">Демоданные</span><span class="avatar">А</span><span>Администратор</span></div></div></header>
 <main class="shell" id="app"></main>
 <dialog class="dialog" id="drawer" aria-labelledby="dlgtitle"><div class="sheet"><div class="dlghead"><div><div class="tiny" id="dlgmeta"></div><h2 id="dlgtitle"></h2></div><button class="step" id="close" aria-label="Закрыть подробности">✕</button></div><div class="dlgbody" id="dlgbody"></div></div></dialog>
+<script type="text/javascript" id="mansband-shops-preview">
+"use strict";
+const shopMark='<svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10v11h16V10M2 9l3-6h14l3 6a3.35 3.35 0 0 1-6.7 0 3.3 3.3 0 0 1-6.6 0A3.35 3.35 0 0 1 2 9ZM9 21v-6h6v6"/></svg>';
+function createShopPrototype(render,exitReport){
+const dlgbody=document.querySelector('#dlgbody');
+const chev=`<span class="round">${ic('right')}</span>`;
+const DAY=86400000, MIN=60000, START=Date.UTC(2026,8,1), NOW=Date.UTC(2026,10,19,18);
+const day0=t=>Math.floor(t/DAY)*DAY, iso=t=>new Date(t).toISOString().slice(0,10);
+const dateFmt=(t,opts={day:'numeric',month:'short'})=>new Intl.DateTimeFormat('ru-RU',{...opts,timeZone:'UTC'}).format(t).replace(/ г\.$/,'');
+const stamp=t=>dateFmt(t)+' · '+new Date(t).toISOString().slice(11,16);
+const fmt=n=>new Intl.NumberFormat('ru-RU',{maximumFractionDigits:1}).format(n);
+const percent=(n,d)=>d?fmt(100*n/d)+'%':'—';
+const isOpen=(d,t)=>d.created<=t&&(!d.closed||d.closed>t);
+function boundaries(kind,date){
+ const z=new Date(day0(date)),y=z.getUTCFullYear(),m=z.getUTCMonth();let a=day0(date),b=a+DAY;
+ if(kind==='week'){a-=((z.getUTCDay()+6)%7)*DAY;b=a+7*DAY}
+ if(kind==='month'){a=Date.UTC(y,m,1);b=Date.UTC(y,m+1,1)}
+ if(kind==='year'){a=Date.UTC(y,0,1);b=Date.UTC(y+1,0,1)}
+ return {a,b,cut:Math.min(b-1,NOW)};
+}
+const shops=[
+ {name:'Новокузнецкая',address:'ул. Пятницкая, д. 8'},
+ {name:'Бауманская',address:'Спартаковская пл., д. 14, стр. 2'}
+];
+const team=['Матвей','Женя','Гриша','Саша','Арсен','Нина'];
+const retailNow=Date.UTC(2026,11,16,16),today=day0(retailNow);
+const retail={date:today,kind:'week',shop:null,person:null,day:today};
+const terms={paid:'Платная отложка',free:'Бесплатная отложка',promise:'Обещание'};
+const money=n=>fmt(n)+' ₽';
+const longDate=t=>dateFmt(t,{day:'numeric',month:'short',year:'numeric'});
+const dayCount=n=>n+' '+(n%100>=11&&n%100<=14?'дней':n%10===1?'день':[2,3,4].includes(n%10)?'дня':'дней');
+const endDay=t=>day0(t)+DAY-1;
+const retailSpan=(kind=retail.kind,date=retail.date)=>{
+ const {a,b}=boundaries(kind,date);
+ return {a:Math.max(a,START),b,cut:Math.min(retailNow,b-1)};
+};
+const rangeText=({a,cut})=>(a===day0(cut)?'':dateFmt(a)+' – ')+longDate(cut);
+const shifts=[],receipts=[];
+const goods=[['Костюм двойка',19500],['Сорочка',4500],['Туфли',8500],['Ремень',2500],['Галстук',1500]];
+function visit(day,shop,person,result,term='',options={}){
+ const index=receipts.length,created=day+((12+index%3)*60+index%45)*MIN;
+ const due=term?endDay(created+(term==='free'?1:7)*DAY):null;
+ const items=Array.from({length:1+index%3},(_,i)=>goods[(i+(index%4===1?1:0))%goods.length]);
+ if(index%13===0)items.unshift(goods[0]);
+ const record={id:71001+index,client:'Гость '+(301+index),shop,person,created,term,due,
+  changes:[],result,closed:result?created+30*MIN:null,items,...options};
+ if(term&&record.result==='Слив')record.closed=record.due;
+ record.amount=record.result==='Продажа'?record.items.reduce((s,i)=>s+i[1],0):0;
+ receipts.push(record);
+ return record;
+}
+// Рабочие дни берутся из смен, в том числе когда у сотрудника нет завершений.
+for(let day=START;day<=today;day+=DAY){
+ const n=(day-START)/DAY;
+ for(let j=0;j<4;j++){
+  const person=(n+j)%team.length,shop=Math.floor(j/2);
+  shifts.push({day,person,shop});
+  if(n===23&&j===1)continue;
+  for(let k=0;k<2+(n+3*j)%4;k++){
+   const r=(n*11+j*5+k*7)%17;
+   const result=r<10?'Продажа':r<15?'Слив':'Не слив';
+   const term=r===10?'promise':r===11?'free':r===12?'paid':r===2?'promise':'';
+   const d=visit(day,shop,person,result,term);
+   if(term&&result==='Продажа')d.closed=d.created+4*DAY;
+   if(d.closed>retailNow){d.result='';d.closed=null;d.amount=0}
+  }
+ }
+}
+function onShift(day,shop){return shifts.find(s=>s.day===day&&s.shop===shop).person}
+visit(today-6*DAY,0,onShift(today-6*DAY,0),'Продажа','promise',{closed:today+13*60*MIN});
+// Истечение без выкупа на следующей неделе.
+visit(today-8*DAY,1,onShift(today-8*DAY,1),'Слив','promise');
+const transfer=visit(today-DAY,1,onShift(today-DAY,1),'Слив');
+const rescued=visit(today,0,onShift(today,0),'Продажа','',{client:transfer.client});
+transfer.recovered=rescued;rescued.previous=transfer;
+const returnSale=receipts.find(d=>d.result==='Продажа'&&d.closed<today-DAY&&d.closed>=today-2*DAY);
+visit(today,returnSale.shop,returnSale.person,'Возврат','',{client:returnSale.client,items:returnSale.items,previous:returnSale}).amount=-returnSale.amount;
+function extend(d,until,at,sync=true){
+ d.changes.push({at,until,sync});
+}
+for(const [i,key] of Object.keys(terms).entries()){
+ const day=today-(key==='free'?1:6)*DAY;
+ const d=visit(day,i%2,onShift(day,i%2),'',key);
+ extend(d,d.due+(i+1)*DAY,today+10*60*MIN,key!=='promise');
+}
+function deadlines(d,cut){
+ const history=d.changes.filter(x=>x.at<=cut);
+ return {history,crm:history.at(-1)?.until??d.due,pos:history.filter(x=>x.sync).at(-1)?.until??d.due};
+}
+const complete=(rows,{a,cut})=>rows.filter(d=>d.closed!=null&&d.closed>=a&&d.closed<=cut);
+const pending=(rows,cut)=>rows.filter(d=>d.term&&isOpen(d,cut));
+function scope(rows,shop,person){
+ return rows.filter(d=>(shop==null||d.shop===shop)&&(person==null||d.person===person));
+}
+function workDays(shop,person,{a,cut}){
+ return new Set(scope(shifts,shop,person).filter(d=>d.day>=a&&d.day<=cut).map(s=>s.day)).size;
+}
+// Формулы кассы из services/stats.ts. На вход попадают только завершения периода.
+function retailTotals(rows,cut){
+ const visits=rows.filter(d=>!['Возврат','Обмен'].includes(d.result));
+ const sales=visits.filter(d=>d.result==='Продажа');
+ const lost=visits.filter(d=>d.result==='Слив'),neutral=visits.filter(d=>d.result==='Не слив');
+ const base=visits.filter(d=>d.result==='Продажа'||(d.result==='Слив'&&!(d.recovered?.closed<=cut)));
+ const net=rows.filter(d=>['Продажа','Возврат','Обмен'].includes(d.result));
+ const revenue=net.reduce((v,d)=>v+d.amount,0),units=sales.reduce((v,d)=>v+d.items.length,0);
+ return {visits,sales,lost,neutral,base,net,revenue,units,
+  conversion:percent(sales.length,base.length),upt:sales.length?fmt(units/sales.length):'—',
+  avg:visits.length?money(Math.round(revenue/visits.length)):'—'};
+}
+const retailMetrics=['Выручка','Клиенты','Конверсия','UPT','Средний чек','Сливы / Не сливы'];
+function figures(m){
+ return [money(m.revenue),fmt(m.visits.length),m.conversion,m.upt,m.avg,m.lost.length+' / '+m.neutral.length];
+}
+function breakdown(rows,span,title){
+ const m=retailTotals(rows,span.cut);
+ const subsets=[m.net,m.visits,m.base,m.sales,rows,[...m.lost,...m.neutral]];
+ const hints=[m.net.length>m.sales.length?'С учётом возвратов':`Чеков · ${m.sales.length}`,`Покупок · ${m.sales.length}`,`${m.sales.length} из ${m.base.length} визитов`,`Единиц · ${m.units}`,'Выручка на клиента','По исходу заявки'];
+ return figures(m).map((value,i)=>({value,hint:hints[i],open:()=>shopList(retailMetrics[i]+' · '+title,subsets[i],span)}));
+}
+function retailToolbar(){
+ const {a,b,cut}=retailSpan();
+ function move(dir){
+  const date=new Date(retail.date);
+  if(retail.kind==='week'||retail.kind==='day')return change(retail.date+dir*DAY*(retail.kind==='week'?7:1));
+  const month=date.getUTCMonth()+(retail.kind==='month'?dir:dir*12);
+  change(Math.min(Date.UTC(date.getUTCFullYear(),month,date.getUTCDate()),Date.UTC(date.getUTCFullYear(),month+1,0)));
+ }
+ const change=(date,kind=retail.kind)=>{
+  retail.date=Math.max(START,Math.min(day0(date),today));retail.day=retail.date;retail.kind=kind;render();
+ };
+ const switches=[['day','День'],['week','Неделя'],['month','Месяц'],['year','Год']];
+ return `<div class="toolbar"><div class="seg">${switches.map(([key,title])=>`<button aria-pressed="${retail.kind===key}" ${reg(()=>change(retail.date,key))}>${title}</button>`).join('')}</div>
+ <div class="cal"><button class="step" aria-label="Предыдущий период" ${a<=START?'disabled':''} ${reg(()=>move(-1))}>${ic('left')}</button>
+ <input class="date" aria-label="Дата внутри периода" type="date" id="shop-date" min="${iso(START)}" max="${iso(today)}" value="${iso(retail.date)}">
+ <button class="step" aria-label="Следующий период" ${b>today?'disabled':''} ${reg(()=>move(1))}>${ic('right')}</button></div>
+ <span class="periodlabel">${rangeText({a,cut})}${cut===retailNow?' · до 16:00 МСК':''}</span>
+ <button class="pill" ${reg(()=>change(today))}>К текущему периоду</button></div>`;
+}
+document.addEventListener('change',e=>{
+ if(!['shop-date','shift-day'].includes(e.target.id))return;
+ const date=e.target.valueAsNumber;
+ if(Number.isFinite(date)&&date>=START&&date<=today&&e.target.validity.valid){
+  if(e.target.id==='shop-date')retail.date=date;
+  retail.day=date;
+ }
+ render();
+});
+
+function routeRetail(shop=null,person=null){
+ const key='shops'+(shop==null?'':'-'+shop)+(person==null?'':'-p'+person);
+ if(window.SNAPSHOT||embedded||location.hash==='#'+key){readRoute(key);render();window.scrollTo(0,0)}
+ else location.hash=key;
+}
+function readRoute(key){
+ const match=/^shops(?:-([01]))?(?:-p([0-5]))?$/.exec(key);
+ if(match){
+  retail.shop=match[1]==null?null:Number(match[1]);
+  retail.person=match[2]==null?null:Number(match[2]);
+  return 'shops';
+ }
+ return Object.hasOwn(titles,key)?key:'home';
+}
+function shopCards(rows,span,person){
+ const all=retailTotals(rows,span.cut).revenue;
+ return `<div class="double shop-pair">${shops.map(({name,address},i)=>{
+  const slice=scope(rows,i,person),values=breakdown(slice,span,name),days=workDays(i,person,span);
+  const net=retailTotals(slice,span.cut).revenue;
+  const label=person==null?(all>0&&net>=0&&net<=all?percent(net,all)+' выручки':''):dayCount(days);
+  return `<section class="panel location">
+  <button class="location-head" ${reg(()=>routeRetail(i,person))}><span class="badgeicon">${shopMark}</span><span><strong>${name}</strong><small>${address}</small></span>${chev}</button>
+  <div class="store-numbers">${values.map(({value,open},j)=>`<button ${reg(open)}><small>${retailMetrics[j]}</small><b>${value}</b></button>`).join('')}</div>
+  <div class="flex between"><span class="tiny">${label}</span><button class="text-link" ${reg(()=>shopList(name,slice,span))}>Заявки · ${slice.length} ${ic('right')}</button></div></section>`;
+ }).join('')}</div>`;
+}
+function retailTable(lines){
+ return `<div class="retail-grid num"><div class="retail-head"><span>${lines[0].heading}</span>${retailMetrics.map(x=>`<span>${x}</span>`).join('')}</div>
+ ${lines.map(({name,sub,open,rows,span})=>`<div class="retail-row"><button class="row-name" ${reg(open)}><span>${name} <small>${sub}</small></span>${ic('right')}</button>
+ ${breakdown(rows,span,name).map(({value,open},i)=>`<button aria-label="${name} · ${retailMetrics[i]} · ${value}" ${reg(open)}><small>${retailMetrics[i]}</small>${value}</button>`).join('')}</div>`).join('')}</div>`;
+}
+function teamPanel(rows,span,shop){
+ const lines=team.map((name,person)=>{
+  const slice=scope(rows,shop,person);
+  return {heading:'Консультант',name,sub:dayCount(workDays(shop,person,span)),rows:slice,span,open:()=>routeRetail(shop,person)};
+ });
+ return panel('Консультанты','',retailTable(lines));
+}
+function calendarPanel(person,shop){
+ const span=retailSpan(),day=retail.day,week=retailSpan('week',day),daily=retailSpan('day',day);
+ const personal=scope(receipts,shop,person);
+ const line=(name,sub,period,filter)=>{
+  const rows=complete(scope(personal,filter,person),period);
+  return {heading:'Период',name,sub,span:period,rows,open:()=>shopList(name,rows,period)};
+ };
+ const lines=[line('Неделя',rangeText(week),week,shop),line('День',longDate(day),daily,shop)];
+ const addresses=[];
+ for(const [i,s] of shops.entries()){
+  if(shop!=null&&shop!==i)continue;
+  const worked=workDays(i,person,daily)>0;
+  if(worked)addresses.push(s.name+' · '+s.address);
+  const row=line(s.name,worked?'Смена':'Без смены',daily,i);
+  if(row.rows.length&&row.rows.length<lines[1].rows.length)lines.push(row);
+ }
+ return `<section class="panel"><div class="flex between"><h2>Неделя и день</h2><label class="filter">Дата<input class="date" type="date" id="shift-day" min="${iso(span.a)}" max="${iso(span.cut)}" value="${iso(day)}"></label></div>
+ <div class="shift-week">${Array.from({length:1+(day0(week.cut)-week.a)/DAY},(_,i)=>{
+  const t=week.a+i*DAY,where=scope(shifts,shop,person).find(s=>s.day===t);
+  return `<button aria-pressed="${t===day}" ${reg(()=>{retail.day=t;if(t<span.a||t>span.cut)retail.date=t;render()})}>${dateFmt(t,{weekday:'short',day:'numeric'})}<small>${where?shops[where.shop].name:'Без смены'}</small></button>`;
+ }).join('')}</div>
+ <p class="note">${dateFmt(day)} · ${addresses.join(', ')||'Смены нет. В отчёт могут попасть ранее оформленные заявки.'}</p>${retailTable(lines)}</section>`;
+}
+function retailReport(){
+ const {shop,person}=retail,span=retailSpan();
+ const name=person!=null?team[person]:shop!=null?shops[shop].name:'Магазины';
+ const source=scope(receipts,shop,person),rows=complete(source,span),open=pending(source,span.cut);
+ const days=workDays(shop,person,span);
+ const caption=shop!=null?shops[shop].name+' · '+shops[shop].address:'Оба магазина';
+ const context=person!=null?caption+' · '+dayCount(days)+' работы':shop!=null?shops[shop].address:'Новокузнецкая и Бауманская';
+ const breadcrumbs=`<nav class="crumbs" aria-label="Путь раздела"><button ${reg(exitReport)}>Статистика</button>${ic('right')}
+ ${shop!=null||person!=null?`<button ${reg(()=>routeRetail())}>Магазины</button>${ic('right')}`:''}
+ ${shop!=null&&person!=null?`<button ${reg(()=>routeRetail(shop))}>${shops[shop].name}</button>${ic('right')}`:''}<b>${name}</b></nav>`;
+ const summary=breakdown(rows,span,name).map(({value,hint,open},i)=>metric(retailMetrics[i],value,hint,open,i===0?'warm':i===2?'accent':'')).join('');
+ const active=()=>shopList('Отложки и обещания',open,span,true);
+ const mismatches=open.filter(d=>{const {crm,pos}=deadlines(d,span.cut);return crm!==pos}).length;
+ const resolved=rows.filter(d=>d.term);
+ const holds=`<section class="panel"><div class="flex between"><h2>Отложки и обещания</h2><button class="text-link" ${reg(active)}>В работе · ${open.length} ${ic('right')}</button></div><p class="note">На конец периода. В показатели войдут после завершения.</p>
+ <div class="hold-grid">${Object.entries(terms).map(([key,n],i)=>{
+  const sub=open.filter(x=>x.term===key);
+  return `<button class="item" ${reg(()=>shopList(n,sub,span,true))}><span>${n}<small>${['От недели','До конца следующего дня','Неделя'][i]}</small></span><b>${sub.length}</b></button>`;
+ }).join('')}</div>
+ ${resolved.length?`<button class="text-link" ${reg(()=>shopList('Завершённые отложки и обещания',resolved,span))}>Завершено за период · ${resolved.length} ${ic('right')}</button>`:''}
+ ${mismatches?`<button class="text-link warm" ${reg(()=>shopList('Проверить срок',open.filter(d=>{const {crm,pos}=deadlines(d,span.cut);return crm!==pos}),span,true))}>Сроки в CRM и кассе различаются · ${mismatches} ${ic('right')}</button>`:''}</section>`;
+ document.title=name+' · Статистика MANSBAND';
+ return breadcrumbs+`<header class="intro flex between"><div><h1>${name}</h1><p>${context}</p></div><span class="demo">Прототип · тестовые данные на 16.12.2026</span></header>`+
+ retailToolbar()+`<div class="flex between retail-line"><h2>${person==null&&shop==null?'Оба магазина':'Итоги'} <small>По дате завершения</small></h2>
+ <div class="flex"><button class="pill" ${reg(active)}>В работе · ${open.length}</button><button class="pill show-records" ${reg(()=>shopList(name,rows,span))}>Завершённые заявки · ${rows.length} ${ic('right')}</button></div></div>
+ ${!rows.length?empty('Нет завершённых заявок. Проверь период или открой заявки в работе.'):''}
+ <div class="metrics retail-kpi num">${summary}</div>
+ ${person!=null?calendarPanel(person,shop):''}
+ ${shop==null?shopCards(rows,span,person):`<div class="flex shop-switch">${[null,0,1].map(i=>`<button class="pill" aria-pressed="${i===shop}" ${reg(()=>routeRetail(i,person))}>${i==null?'Оба магазина':shops[i].name}</button>`).join('')}</div>`}
+ ${person==null?teamPanel(rows,span,shop):''}${holds}
+ ${window.SNAPSHOT&&person==null&&shop==null?' <button type="button" class="future" disabled>Товары <span class="chip">В планах</span></button>':''}
+ <details class="panel retail-help"><summary>Как считаются показатели</summary>
+ <p>Неделя с понедельника по воскресенье. Во вторник рассчитывают прошлую неделю. Продажа учитывается при выкупе, просроченное обещание без продления становится сливом по истечении срока. Открытые заявки видны на конец периода.</p>
+ <p>Клиенты считаются по завершённым визитам. Конверсия равна числу покупок, делённому на число визитов без несливов и сливов с последующей покупкой в другом магазине к дате среза. Средний чек в кассе равен выручке с учётом возвратов и обменов, делённой на число клиентов.</p>
+ <p>UPT показывает число товаров на чек. Костюм считается одной единицей. Прочерк означает, что нет базы для расчёта. Дни считаются по сменам на каждом адресе.</p>
+ <p>Исходы «Слив» и «Не слив» взяты из примеров заявок. Критерии, премии и штрафы пока не согласованы. Данные с 1 сентября. Изменения в демо действуют до перезагрузки.</p></details>`;
+}
+
+function shopList(title,rows,span,active=false){
+ const {cut}=span,context=active?'В работе на '+stamp(cut):rangeText(span);
+ const ordered=[...rows].sort((a,b)=>active?deadlines(a,cut).pos-deadlines(b,cut).pos:b.closed-a.closed);
+ const label=d=>active?terms[d.term]:d.result;
+ const filterNames=[...new Set(ordered.map(label))];
+ const details=d=>active?`До ${dateFmt(deadlines(d,cut).pos)}`:stamp(d.closed);
+ let query='',type='',pageNo=0,scroll=0;
+ const draw=(restore=false)=>{
+  dialogActions.clear();
+  show(title,context,`<div class="shop-search"><label>Поиск<input id="shop-find" type="search" placeholder="Номер, клиент, консультант" value="${esc(query)}"></label>
+  <label>${active?'Тип':'Исход'}<select id="shop-type"><option value="">Все</option>${filterNames.map(n=>`<option ${n===type?'selected':''}>${n}</option>`).join('')}</select></label></div>
+  <div class="stack" id="found"></div>`);
+  const find=dlgbody.querySelector('#shop-find'),filter=dlgbody.querySelector('#shop-type');
+  const found=dlgbody.querySelector('#found'),sheet=drawer.querySelector('.sheet');
+  function update(){
+   dialogActions.clear();
+   const q=query.trim().toLowerCase().replace(/^№\s*/,'');
+   const filtered=ordered.filter(d=>(!type||type===label(d))&&[d.id,d.client,team[d.person],shops[d.shop].name,terms[d.term]||'',d.result&&d.closed<=cut?d.result:''].join(' ').toLowerCase().includes(q));
+   const size=25,pages=Math.ceil(filtered.length/size);
+   const step=dir=>{pageNo+=dir;update();sheet.scrollTop=0};
+   found.innerHTML=`<div class="flex between"><span class="tiny" aria-live="polite">Заявок · ${filtered.length} из ${ordered.length}</span>${pages>1?`<div class="cal"><button class="step" aria-label="Назад по списку" ${pageNo?'':'disabled'} ${reg(()=>step(-1),true)}>${ic('left')}</button>${pageNo+1} из ${pages}<button class="step" aria-label="Далее по списку" ${pageNo+1<pages?'':'disabled'} ${reg(()=>step(1),true)}>${ic('right')}</button></div>`:''}</div>`+
+   (filtered.length?filtered.slice(pageNo*size,(pageNo+1)*size).map(d=>{
+    const {crm,pos}=deadlines(d,cut),result=label(d);
+    return `<button class="item shop-item" ${reg(()=>{scroll=sheet.scrollTop;shopDetail(d,cut,()=>draw(true))},true)}>
+    <span><b>№ ${d.id} · ${d.client}</b><small>${team[d.person]} · ${shops[d.shop].name}</small><small>${details(d)}${!active&&d.term?' · '+terms[d.term]:''}</small></span>
+    <span class="alignr ${result==='Продажа'?'accent':result==='Слив'?'bad':'warm'}">${result}${active?`<small>${crm!==pos?'Проверить срок':d.changes.some(c=>c.at<=cut)?'Продлено':''}</small>`:d.amount?`<b>${money(d.amount)}</b>`:''}</span></button>`;
+   }).join(''):empty(ordered.length?'Попробуй другой запрос или фильтр.':'В этом периоде таких заявок нет.'));
+  }
+  find.oninput=()=>{query=find.value;pageNo=0;update()};
+  filter.onchange=()=>{type=filter.value;pageNo=0;update()};
+  update();if(restore)sheet.scrollTop=scroll;
+ };
+ draw();
+}
+function shopDetail(d,cut,back,notice=''){
+ dialogActions.clear();
+ const closed=d.closed!=null&&d.closed<=cut,{crm,pos,history}=deadlines(d,cut);
+ const store=shops[d.shop],row=(key,value)=>`<div class="dlgrow"><span>${key}</span><b>${value}</b></div>`;
+ const link=(key,record)=>row(key,`<button class="link" ${reg(()=>shopDetail(record,cut,()=>shopDetail(d,cut,back)),true)}>№ ${record.id} · ${shops[record.shop].name}</button>`);
+ const editable=!closed&&cut===retailNow;
+ const changed=()=>{render();shopDetail(d,cut,back,'Срок в демо обновлён. Рабочая CRM не менялась.')};
+ const sync=()=>{extend(d,crm,retailNow,true);changed()};
+ const deadline=t=>longDate(t)+' · 23:59';
+ const agreement=d.term!=='paid';
+ const controls=!editable?'':crm!==pos?`<button class="pill show-records" ${reg(sync,true)}>Применить срок CRM в кассе · демо</button>`:
+ `<form id="prolong" class="stack" novalidate><label class="filter">Новый срок CRM<input type="date" required class="date" name="until" value="${iso(crm+DAY)}" min="${iso(crm+DAY)}" max="2099-12-31"></label>
+ ${agreement?'<label class="tiny"><input type="checkbox" name="agreed"> Продление согласовано</label>':''}
+ <span role="alert" class="bad tiny"></span><button type="button" class="pill show-records">Продлить в CRM · демо</button></form>`;
+ const term=d.term?`<h3 class="sectiontitle">${terms[d.term]}</h3>${row('Изначально до',deadline(d.due))}
+ ${history.map(x=>row(x.sync?'Срок принят кассой':'Продление в CRM',deadline(x.until))).join('')}
+ ${row('Срок в CRM',deadline(crm))}${row('Срок в кассе',deadline(pos))}
+ <p class="hintline">${crm===pos?'Сроки совпадают':'Сроки различаются. Проверь продление в кассе.'}</p>${controls}
+ ${editable?'<small class="tiny">Изменения только в этом примере, до перезагрузки.</small>':''}`:'';
+ const origin=d.previous||d;
+ const purpose=['Свадьба','Мероприятия','Работа','Повседнев'][origin.id%4];
+ const channel=['2ГИС','Яндекс Карты','Совет','ВК','Сарафан'][origin.id%5];
+ const bought=closed&&['Продажа','Возврат','Обмен'].includes(d.result);
+ const recovered=d.recovered&&d.recovered.closed<=cut;
+ show('Заявка № '+d.id,'Магазины · демоданные',`<div class="flex between"><button class="text-link" ${reg(back,true)}>${ic('left')} Назад</button><span class="chip">${closed?d.result:'В работе'}</span></div>
+ ${notice?`<p class="hintline" role="status">${notice}</p>`:''}
+ ${row('Клиент',d.client)}${row('Контакт',origin.recovered||origin.id%3?'Телефон указан':'Без телефона')}
+ ${row('Цель покупки',purpose)}${row('Источник',channel)}${row('Консультант',team[d.person])}${row('Магазин',store.name+'<br>'+store.address)}
+ ${row('Создана',stamp(d.created))}${closed?row('Завершена',stamp(d.closed)):row('Открыта на',stamp(cut))}
+ ${row('В конверсии',!closed?'Нет, заявка открыта':recovered?'Нет, покупка на другом адресе':bought&&d.result==='Продажа'?'Да, покупка':d.result==='Слив'?'Да, слив':'Нет')}
+ ${recovered?link('Покупка на другом адресе',d.recovered):''}${d.previous?link('Исходная заявка',d.previous):''}
+ ${term}
+ ${bought||!closed?`<h3 class="sectiontitle">${bought?'Позиции чека':'Выбранные товары'}</h3>${d.items.map(([name,price])=>row(name,money(price))).join('')}${bought?row('К учёту',money(d.amount))+row('Способ оплаты',origin.id%2?'Карта':'Наличные'):''}`:''}
+ ${closed&&d.term&&d.result==='Слив'?'<p class="hintline">Срок истёк без выкупа.</p>':''}`);
+ const form=dlgbody.querySelector('#prolong');
+ if(form)form.querySelector("button").onclick=e=>{
+  e.preventDefault();
+  const date=form.elements.until,err=form.querySelector('[role=alert]');
+  if(!date.validity.valid||!(date.valueAsNumber>crm)){err.textContent='Укажи дату позже текущего срока.';return}
+  if(agreement&&!form.elements.agreed.checked){err.textContent='Подтверди согласование продления.';return}
+  extend(d,endDay(date.valueAsNumber),retailNow);changed();
+ };
+}
+
+
+return {readRoute,retailReport,retailSpan,rangeText,complete,receipts};
+}
+// Этот раздел доступен внутри защищённого отчёта администратора.
+// Данные создаются только по нажатию, отдельно от рабочего среза.
+addEventListener('DOMContentLoaded',()=>{
+ if(!window.SNAPSHOT)return;
+ let demo;
+ function leave(){
+  document.body.classList.remove('shop-report');
+  render();
+  window.scrollTo(0,0);
+ }
+ function paint(){
+  actions.clear();
+  document.body.classList.remove('hub');
+  document.body.classList.add('report','shop-report');
+  app.innerHTML=demo.retailReport();
+ }
+ function mount(){
+  if(!app.querySelector('.retail-line'))document.body.classList.remove('shop-report');
+  const overview=app.querySelector('.overview-cards');
+  if(!overview||app.querySelector('#shops-preview'))return;
+  const entry=document.createElement('button');
+  entry.type='button';
+  entry.id='shops-preview';
+  entry.className='entry wide';
+  entry.innerHTML=`<span class="cardtitle"><span class="badgeicon">${shopMark}</span><span><h2>Магазины</h2><span class="tiny">Продажи по адресам и консультантам</span></span></span><span class="flex"><span class="demo">Прототип</span>${ic('right')}</span>`;
+  entry.onclick=()=>{
+   demo??=createShopPrototype(paint,leave);
+   demo.readRoute('shops');
+   paint();
+   window.scrollTo(0,0);
+  };
+  overview.after(entry);
+ }
+ // Обзор заново создаётся при возврате из любого рабочего отчёта.
+ new MutationObserver(mount).observe(app,{childList:true});
+ mount();
+ addEventListener('message',event=>{
+  if(event.source===parent&&event.data?.type==='kassa-report-set-page'&&event.data.page==='home'&&app.querySelector('.retail-line'))leave();
+ });
+});
+</script>
 <script>
 "use strict";
 // Все записи вымышлены. Время ниже — московское календарное время демонстрации.
@@ -266,18 +774,19 @@ function quality(rows){
 }
 
 
-const titles={home:'Статистика',crm:'Статистика CRM',quality:'Качество работы',general:'Общая статистика',effect:'Эффективность',log:'Логистика',queue:'Сейчас в работе',review:'Что проверить в прототипе'};
+const titles={shops:'Магазины',home:'Статистика',crm:'Статистика CRM',quality:'Качество работы',general:'Общая статистика',effect:'Эффективность',log:'Логистика',queue:'Сейчас в работе',review:'Что проверить в прототипе'};
 const intro={home:'Выбери, какой участок работы разобрать.',crm:'Выбери вопрос, на который нужен ответ.',quality:'Как колл-менеджеры отвечают клиентам и соблюдают сроки?',general:'Сколько обращений становятся покупками и из каких источников они приходят?',effect:'С каких этапов менеджеры доводят клиента до встречи или передачи на сборку?',log:'Как товар доходит до магазина и до клиента?',queue:'Сколько заявок осталось открытыми и на каких этапах они ждут?',review:'Три сценария для согласования перед подключением реальных данных.'};
-const icons={crm:'<path d="M4 19V5m0 14h16M8 15v-4m5 4V7m5 8v-6"/>',log:'<path d="M3 6h11v10H3zM14 10h4l3 4v2h-7z"/><circle cx="7" cy="18" r="2"/><circle cx="18" cy="18" r="2"/>',queue:'<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 4v16m4-11h5m-5 4h3"/>',right:'<path d="m9 5 7 7-7 7"/>',left:'<path d="m15 5-7 7 7 7"/>',goods:'<path d="m3 8 9-5 9 5v9l-9 5-9-5zM3 8l9 5 9-5m-9 5v9"/>',users:'<circle cx="10" cy="8" r="3"/><path d="M3 20v-2a7 7 0 0 1 14 0v2m-1-15a3 3 0 0 1 0 6m3 3c1 .8 2 2.5 2 5"/>',quality:'<path d="m3 12 4 0 3-7 4 14 3-7h4"/>',general:'<path d="M3 5h18l-7 8v5l-4 2v-7z"/>',effect:'<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="4"/><path d="m12 12 8-8"/>',calendar:'<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18"/>'};
+const icons={shops:'<path d="M4 10v11h16V10M2 9l3-6h14l3 6a3.35 3.35 0 0 1-6.7 0 3.3 3.3 0 0 1-6.6 0A3.35 3.35 0 0 1 2 9ZM9 21v-6h6v6"/>',crm:'<path d="M4 19V5m0 14h16M8 15v-4m5 4V7m5 8v-6"/>',log:'<path d="M3 6h11v10H3zM14 10h4l3 4v2h-7z"/><circle cx="7" cy="18" r="2"/><circle cx="18" cy="18" r="2"/>',queue:'<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 4v16m4-11h5m-5 4h3"/>',right:'<path d="m9 5 7 7-7 7"/>',left:'<path d="m15 5-7 7 7 7"/>',goods:'<path d="m3 8 9-5 9 5v9l-9 5-9-5zM3 8l9 5 9-5m-9 5v9"/>',users:'<circle cx="10" cy="8" r="3"/><path d="M3 20v-2a7 7 0 0 1 14 0v2m-1-15a3 3 0 0 1 0 6m3 3c1 .8 2 2.5 2 5"/>',quality:'<path d="m3 12 4 0 3-7 4 14 3-7h4"/>',general:'<path d="M3 5h18l-7 8v5l-4 2v-7z"/>',effect:'<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="4"/><path d="m12 12 8-8"/>',calendar:'<rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 10h18"/>'};
 const ic=k=>`<svg class="icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">${icons[k]??''}</svg>`;
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const app=document.querySelector('#app'), drawer=document.querySelector('#drawer'),dlgbody=document.querySelector('#dlgbody');
 const embedded=window.self!==window.top;if(embedded)document.body.classList.add('embedded');
-let page=Object.hasOwn(titles,location.hash.slice(1))?location.hash.slice(1):'home';
+const {readRoute,retailReport,retailSpan,rangeText,complete,receipts}=createShopPrototype(render,()=>nav('home'));
+let page=readRoute(location.hash.slice(1));
 let actions=new Map(),dialogActions=new Map(),serial=0,backDialog=null,closeFocus=null;
 function reg(fn,dialog=false){const k=String(++serial);(dialog?dialogActions:actions).set(k,fn);return `data-act="${k}"`}
-function nav(p){if(!Object.hasOwn(titles,p))return;if(drawer.open)drawer.close();if(!embedded&&location.hash!=='#'+p){location.hash=p;return}page=p;render();window.scrollTo(0,0)}
-addEventListener('hashchange',()=>{page=Object.hasOwn(titles,location.hash.slice(1))?location.hash.slice(1):'home';if(drawer.open)drawer.close();render();window.scrollTo(0,0)});
+function nav(p){if(!Object.hasOwn(titles,p))return;if(drawer.open)drawer.close();if(!embedded&&location.hash!=='#'+p){location.hash=p;return}page=readRoute(p);render();window.scrollTo(0,0)}
+addEventListener('hashchange',()=>{page=readRoute(location.hash.slice(1));if(drawer.open)drawer.close();render();window.scrollTo(0,0)});
 document.addEventListener('click',e=>{const el=e.target.closest('[data-page],[data-act]');if(!el)return;if(el.dataset.page)nav(el.dataset.page);else (dialogActions.get(el.dataset.act)??actions.get(el.dataset.act))?.()});
 drawer.addEventListener('click',e=>{if(e.target===drawer)drawer.close()});
 drawer.addEventListener('keydown',e=>{if(e.key==='Escape')drawer.close()});
@@ -317,6 +826,8 @@ function spark(values){const max=Math.max(1,...values),w=100/values.length;retur
 const openButton=(p,cls,body)=>`<button class="${cls}" data-page="${p}">${body}</button>`;
 const badge=k=>`<span class="badgeicon">${ic(k)}</span>`,chev=`<span class="round">${ic('right')}</span>`;
 function home(){
+ const span=retailSpan(),all=complete(receipts,span);
+ const seriesByDay=Array.from({length:1+(day0(span.cut)-span.a)/DAY},(_,i)=>all.filter(d=>day0(d.closed)===span.a+i*DAY).length);
  const {a,cut}=period(),first=Math.max(a,START),dayCount=Math.floor((day0(cut)-first)/DAY)+1;
  const bucket=Math.max(1,Math.ceil(dayCount/14))*DAY;
  const series=(rows)=>Array.from({length:Math.ceil(dayCount*DAY/bucket)},(_,i)=>rows.filter(d=>d.closed>=first+i*bucket&&d.closed<first+(i+1)*bucket).length);
@@ -324,9 +835,9 @@ function home(){
  const cr=series(rows),del=series(rows.filter(d=>d.lane===state.lane&&was(d,goal)));
  const range=dateFmt(first)+(first===day0(cut)?'':' — '+dateFmt(cut));
  function tile(p,cls,title,blurb,val,caption,series){return openButton(p,'entry '+cls,`<span class="rowhead">${badge(p)}${chev}</span><h2>${title}</h2><p>${blurb}</p><div class="cardfoot"><div><div class="big">${fmt(val)}</div><div class="caption">${caption}</div></div>${spark(series)}</div>`)}
- return `<p class="main-period">Завершённые сделки · ${range}</p><div class="cards">${tile('crm','hero','Статистика CRM','Обращения, качество работы и путь до цели.',cr.reduce((a,b)=>a+b,0),'завершённых заявок',cr)}${tile('log','log','Логистика','Путь товара до магазина и до клиента.',del.reduce((a,b)=>a+b,0),CHANNEL[state.lane]+' · '+goal,del)}</div>`+
+ return `<p class="main-period">CRM и логистика · ${range}</p><div class="cards">${tile('crm','hero','Статистика CRM','Обращения, качество работы и путь до цели.',cr.reduce((a,b)=>a+b,0),'завершённых заявок',cr)}${tile('shops','shops','Магазины','Продажи по адресам и консультантам.',all.length,'заявок · '+rangeText(span),seriesByDay)}${tile('log','log','Логистика','Путь товара до магазина и до клиента.',del.reduce((a,b)=>a+b,0),CHANNEL[state.lane]+' · '+goal,del)}</div>`+
  openButton('queue','entry wide',`<div class="cardtitle">${badge('queue')}<div><h2>Сейчас в работе</h2><p>Открытые заявки, этапы и история очереди.</p></div></div><div class="flex">${spark(snapshots.slice(-14).map(x=>x.ids.length))}<strong class="big">${snapshot.length}</strong>${chev}</div>`)+
- `<h2 class="sectiontitle">Следующие разделы</h2><div class="futuregrid">${[['goods','Товары'],['users','Консультанты']].map(([k,n])=>`<div class="future">${ic(k)}<h3>${n}</h3><span class="chip">В планах</span></div>`).join('')}</div>`;
+ `<button disabled class="future">${ic('goods')}<strong>Товары</strong><span class="chip">В планах</span></button>`;
 }
 function crm(){return `<div class="three">${[['quality','Качество работы','Ответы, пропущенные звонки и просрочки.'],['general','Общая статистика','Целевые заявки, покупки и источники.'],['effect','Эффективность','На каких этапах заявки не доходят до цели.']].map(([p,n,b])=>openButton(p,'entry',`<span class="rowhead">${badge(p)}${chev}</span><h2>${n}</h2><p>${b}</p>`)).join('')}</div>`}
 function segment(key,options){return `<div class="seg">${options.map(([v,n])=>`<button aria-pressed="${state[key]===v}" ${reg(()=>{state[key]=v;render()})}>${n}</button>`).join('')}</div>`}
@@ -427,12 +938,21 @@ function render(){
  for(const p of app.querySelectorAll('details[data-panel]')){
   if(p.open)closedPanels.delete(p.dataset.panel);else closedPanels.add(p.dataset.panel);
  }
- actions.clear();document.body.classList.toggle('hub',page==='home');const inCRM=['quality','general','effect'].includes(page),report=inCRM||page==='log';
+ actions.clear();
+ document.body.classList.toggle('shop-demo',page==='home');
+ document.body.classList.toggle('shop-report',page==='shops');
+ document.body.classList.toggle('report',page==='shops');
+ if(page==='shops'){
+  document.body.classList.remove('hub');
+  app.innerHTML=retailReport();
+  return;
+ }
+ document.body.classList.toggle('hub',page==='home');const inCRM=['quality','general','effect'].includes(page),report=inCRM||page==='log';
  const crumbs=`<nav class="crumbs" aria-label="Путь раздела"><span>Касса</span>${ic('right')}${page==='home'?'<b>Статистика</b>':`<button data-page="home">Статистика</button>${ic('right')}${inCRM?`<button data-page="crm">CRM</button>${ic('right')}`:''}<b>${titles[page]}</b>`}</nav>`;
  const content=({home,crm,quality:qualityReport,general,effect:()=>funnel(false),log:()=>funnel(true),queue,review})[page];
  app.innerHTML=crumbs+`<header class="intro"><h1>${titles[page]}</h1><p>${intro[page]}</p></header>`+
  (inCRM?`<nav class="subnav" aria-label="Отчёты CRM">${[['quality','Качество'],['general','Общая статистика'],['effect','Эффективность']].map(([k,n])=>`<button data-page="${k}" ${page===k?'aria-current="page"':''}>${n}</button>`).join('')}</nav>`:'')+
- (report?toolbar():'')+content()+`<footer class="footer"><span>Демоданные · 19 ноября 2026, 18:00 МСК</span></footer>`;
+ (report?toolbar():'')+content()+`<footer class="footer"><span>${page==='home'?'Демоданные · магазины на 16 декабря, CRM и логистика на 19 ноября 2026':'Демоданные · 19 ноября 2026, 18:00 МСК'}</span></footer>`;
  document.title=titles[page]+' · MANSBAND';
 }
 render();

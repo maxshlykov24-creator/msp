@@ -553,8 +553,10 @@ function SarafanField({
     const next = formatPhone(raw);
     const nextDigits = next.replace(/\D/g, "");
     setChecked(false);
-    // Телефон изменили — найденный друг и бонус больше не относятся к нему.
-    onChange({ ...dataRef.current, saryPhone: next, saryClient: undefined, saryBonus: undefined });
+    // Повторная проверка того же телефона не должна отменять выбранный бонус.
+    const updated = next === dataRef.current.saryPhone ? dataRef.current
+      : { ...dataRef.current, saryPhone: next, saryClient: undefined, saryBonus: undefined };
+    if (updated !== dataRef.current) onChange(updated);
     if (lookupRef.current) clearTimeout(lookupRef.current);
     if (nextDigits.length < 10 || nextDigits === ownDigits) {
       setChecking(false);
@@ -563,7 +565,7 @@ function SarafanField({
     const local = findByPhone(next);
     if (local) {
       setChecked(true);
-      onChange({ ...dataRef.current, saryPhone: next, saryClient: local.clientName, saryBonus: undefined });
+      onChange({ ...updated, saryClient: local.clientName });
       return;
     }
     if (USE_MOCK) return;
@@ -573,13 +575,9 @@ function SarafanField({
         const { client } = await api.getQuery<{client: Deal | null}>("/contacts/local", { phone: nextDigits.slice(-10) });
         if (sequence !== lookupSequence.current) return;
         const res = client ? { name: client.clientName } : await api.getQuery<{ name: string }>("/contacts/by-phone", {phone: nextDigits});
-        if (sequence !== lookupSequence.current) return;
-        onChange({
-          ...dataRef.current,
-          saryPhone: next,
-          saryClient: res?.name || undefined,
-          saryBonus: undefined,
-        });
+        if (sequence !== lookupSequence.current || dataRef.current.saryPhone !== next) return;
+        // Бонус сбрасывается при смене номера. За время поиска его уже могли применить.
+        onChange({ ...dataRef.current, saryClient: res?.name || undefined });
         setChecked(true);
       } catch (err) {
         if (sequence !== lookupSequence.current) return;

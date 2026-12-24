@@ -95,6 +95,8 @@ const stageToGroup: Record<string, keyof typeof palette> = {
   "Товар отложен": "inventory",
   "Ждёт оплату": "active",
   "Ждет оплату": "active",
+  "Ждёт оплаты": "active",
+  "Частично оплачен": "active",
 
   "Встреча назначена": "meeting",
 
@@ -108,6 +110,10 @@ const stageToGroup: Record<string, keyof typeof palette> = {
   "Счет выставлен": "active",
   "Счёт выставлен": "active",
   Оплачено: "success",
+  "Выплачено": "success",
+  "Ведомость сверена": "success",
+  "Выплата сверена": "success",
+  "Завершено": "success",
   "Документы готовы": "logistics",
   "Документы переданы": "logistics",
 

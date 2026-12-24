@@ -2,6 +2,7 @@
 services:
   reminders:
     volumes:
+      - ./app/message_templates.py:/app/app/message_templates.py:ro
       - ./app/review_conversations.py:/app/app/review_conversations.py:ro
       - ./app/terminal_conversations.py:/app/app/terminal_conversations.py:ro
       - ./scripts/terminal_talk_cleanup.py:/app/scripts/terminal_talk_cleanup.py:ro

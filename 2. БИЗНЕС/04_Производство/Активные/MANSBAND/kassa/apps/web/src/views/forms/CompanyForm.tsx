@@ -1,5 +1,5 @@
 import { DatePicker } from "../../components/DatePicker";
-import { defaultPromiseUntil, isHoldStage } from "@kassa/shared";
+import { defaultPromiseUntil, isHoldStage, onlySaleAccessories } from "@kassa/shared";
 import { useRef, useState } from "react";
 import { useStore } from "../../store";
 import { Card, Field, StageBadge } from "../../components/ui";
@@ -94,7 +94,7 @@ export function CompanyForm({ onDone, onBack = onDone }: { onDone: () => void; o
     items.length === 0 && "Товары",
     ...changeTipsMissing(paid, total, changeInfo, tips),
   ].filter(Boolean) as string[];
-  const missingRequired = [...fieldGaps, movementRequiredGap(stage, movementCreated)].filter(Boolean) as string[];
+  const missingRequired = [...fieldGaps, !onlySaleAccessories(items) && movementRequiredGap(stage, movementCreated)].filter(Boolean) as string[];
   const fieldsFilled = fieldGaps.length === 0;
   const baseFilled = missingRequired.length === 0;
 
@@ -227,6 +227,7 @@ export function CompanyForm({ onDone, onBack = onDone }: { onDone: () => void; o
       <Card>
         <SectionTitle>{stage === "Дано обещание" ? "Интересующие товары" : "Товары, стоимость и скидка"}</SectionTitle>
         <ProductPicker
+          allowAccessories
           items={items}
           onChange={setItems}
           dealNumber={persistedNumber ?? undefined}

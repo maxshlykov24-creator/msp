@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { ExternalLink } from "lucide-react";
 import { Button, Select } from "../components/ui";
 
@@ -45,14 +45,14 @@ const mailingStates: Record<string, string> = {
   sent: "Отправлено", sent_only: "Отправлено, доставка не подтверждена",
   expired: "Истёк срок", duplicate: "Дубликат", unreachable: "Адресат недоступен", excluded: "Исключён",
   photo_ready: "Ожидает фото", reply_handoff: "Передано менеджеру", uncertain: "Исход отправки неизвестен",
-  before_launch: "До запуска отправки", after_end: "После окончания акции", missing: "Нет задания",
+  before_launch: "До запуска", promo_pause: "Заявки во время паузы", after_end: "После окончания акции", missing: "Нет задания",
   cancelled: "Отменено", deleted: "Сделка удалена из amoCRM", outside_form: "Вне списка действующих заявок формы",
 };
 const labels: Record<string, string> = {
   ...mailingStates,
   all: "Рабочие заявки", won: "Заявки формы в «Успехе»", open: "В работе", lost: "Провал",
-  buyer: "Купили после отправки", reply: "Ответили", delivery_issue: "Проблемы отправки",
-  duplicate: "Повторные отправки", repeat_request: "Повторные заявки", payment_issue: "Расхождения оплаты",
+  buyer: "Успех в CRM", paid_buyer: "Оплатили по данным кассы", reply: "Ответили", delivery_issue: "Проблемы отправки",
+  duplicate: "Повторные отправки", repeat_request: "Повторные заявки", payment_issue: "Проверить оплату в кассе",
   tests: "Тестовые заявки", history: "Отправки вне списка формы", attention: "Все случаи для проверки",
 };
 const reasons: Record<string, string> = {
@@ -65,13 +65,9 @@ const reasons: Record<string, string> = {
 const categories: Record<string, string> = {
   review: "Ответ на разбор", unclassified: "Ответ на разбор", refusal: "Отказ", unsubscribe: "Отписка", interest: "Интерес",
 };
-const issueNames: Record<string,string> = {
-  missing_order: "Отгрузка без связанного заказа", missing_shipment: "Нет связанной отгрузки",
-  shipment_unposted: "Отгрузка не проведена", order_payment: "Расхождение с оплатой заказа",
-};
 const attention = ["attention", "delivery_issue", "duplicate", "payment_issue"];
 const results = ["all", "won", "open", "lost", "sent", "received", "sent_only", "failed", "uncertain", "missing", "before_launch",
-  "after_end", "pending", "reply", "buyer", "repeat_request", "tests", "history"];
+  "promo_pause", "after_end", "pending", "reply", "buyer", "paid_buyer", "repeat_request", "tests", "history"];
 const money = (n: number) => (n / 100).toLocaleString("ru-RU", { style: "currency", currency: "RUB", maximumFractionDigits: 2 });
 const date = (s: string) => new Date(s).toLocaleString("ru-RU", { timeZone: "Europe/Moscow", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
 const percent = (a: number, b: number) => b ? (a / b).toLocaleString("ru-RU", { style: "percent", maximumFractionDigits: 1 }) : "—";
@@ -87,14 +83,12 @@ function MailingPerson({ row }: { row: PersonResult }) {
 
 function MailingSales({ row }: { row: PersonResult }) {
   const sales = [...(row.sales?.length ? row.sales : row.person_sales ?? []),
-    ...(row.paid_sales?.length ? row.paid_sales : row.person_paid_sales ?? [])];
+    ...(row.paid_sales?.length ? row.paid_sales : row.person_paid_sales ?? []).filter(s => s.source === "kassa")];
   if (!sales?.length) return null;
   return <ul>{sales.map(s => {
     const crm = s.source === "crm";
-    const label = crm ? "Успех в amoCRM" : s.source === "kassa" ? "Оплата в кассе" :
-      s.source === "demand" ? "Оплаченная отгрузка в МоёмСкладе" : "Розничный чек в МоёмСкладе";
-    const href = crm ? dealUrl(s.lead!) : s.source === "kassa" ? "#board/all/all/" + s.number :
-      "https://online.moysklad.ru/app/#" + s.source + "/edit?id=" + encodeURIComponent(s.document!);
+    const label = crm ? "Успех в amoCRM" : "Оплата в кассе";
+    const href = crm ? dealUrl(s.lead!) : "#board/all/all/" + s.number;
     return <li key={s.source + ":" + (s.document || s.lead)}>
       <a href={href} target="_blank" rel="noreferrer">{label}{crm ? " №" + s.lead : s.source === "kassa" ? " №" + s.number : ""} <ExternalLink size={12} /></a>
       {" · "}{date(s.at)}{s.pipeline_name && " · " + s.pipeline_name}{s.net != null && " · " + money(s.net)}
@@ -109,7 +103,7 @@ function reviewReasons(row: MailingRow) {
   if (row.flags?.includes("duplicate") || (row.confirmations ?? 0) > 1) {
     values.push((row.copies ?? 0) > 1 ? `Повторная отправка · ${row.copies} сообщения` : "Повторная отправка");
   }
-  if (row.flags?.includes("payment_issue")) values.push("Расхождение оплаты");
+  if (row.issues?.length) values.push("Проверить строки оплаты в кассе");
   if (row.needs_review && !row.flags) {
     const reason = reasons[row.reason];
     if (reason) values.push(reason);
@@ -122,10 +116,10 @@ function reviewReasons(row: MailingRow) {
 function PaymentDetails({ issues }: { issues: PaymentIssue[] }) {
   return <details className="mail-payment"><summary>Сверка оплаты</summary>
     {issues.map((issue, i) => <ul key={i}>
-      <li>Касса №{issue.number} · {issueNames[issue.reason] ?? "Расхождение оплаты"}</li>
-      <li>В заявке {money(issue.cash_kopecks)}</li>
-      <li>{issue.ledger_entries ? "В журнале оплат " + money(issue.ledger_kopecks) : "В журнале оплат нет записи"}</li>
-      {issue.order_paid_kopecks != null && <li>По заказу МойСклад {money(issue.order_paid_kopecks)}</li>}
+      <li><a href={"#board/all/all/" + issue.number}>Касса №{issue.number}</a></li>
+      <li>Указано в заявке {money(issue.cash_kopecks)}</li>
+      <li>{issue.ledger_entries ? "Сумма строк оплаты " + money(issue.ledger_kopecks) : "Нет строк оплаты"}</li>
+      <li>Проверь сумму, дату и способ оплаты.</li>
     </ul>)}
   </details>;
 }
@@ -189,7 +183,29 @@ export function MailingRecipients({ rows, total, attention, friday = false, chil
   </section>;
 }
 
-export function FridayReport({ report: latest }: { report: FridaySnapshot }) {
+// The API reports missing jobs for the entire form. Only the documented
+// interval between FRIDAY expiry and publication of NEW27 was intentional.
+const pauseStart = Date.parse("2026-12-16T00:00:00+03:00");
+const resumed = Date.parse("2026-12-19T12:15:20.089+03:00");
+
+function promoSnapshot(snapshot: FridaySnapshot): FridaySnapshot {
+  const rows = snapshot.friday_rows.map(row => {
+    if (row.state !== "missing" || !row.flags.includes("missing") || !row.created || row.sent_at) return row;
+    const created = Date.parse(row.created);
+    if (!(created >= pauseStart && created < resumed)) return row;
+    const needsReview = row.flags.includes("duplicate") || row.flags.includes("payment_issue");
+    const flags = row.flags.filter(f => f !== "missing" && f !== "delivery_issue" && (f !== "attention" || needsReview));
+    return { ...row, state: "promo_pause", flags: [...flags, "promo_pause"], needs_review: needsReview };
+  });
+  const stats = { ...snapshot.stats };
+  for (const key of ["missing", "promo_pause", "delivery_issue", "attention"]) {
+    stats[key] = rows.filter(row => row.flags.includes(key)).length;
+  }
+  return { ...snapshot, friday_rows: rows, stats };
+}
+
+export function FridayReport({ report: snapshot }: { report: FridaySnapshot }) {
+  const latest = useMemo(() => promoSnapshot(snapshot), [snapshot]);
   const [pinned, setPinned] = useState<FridaySnapshot | null>(null);
   const report = pinned ?? latest;
   const [tab, setTab] = useState<"overview" | "list" | "attention">("overview");
@@ -209,7 +225,7 @@ export function FridayReport({ report: latest }: { report: FridaySnapshot }) {
   const filtered = report.friday_rows.filter(row => row.flags.includes(view) && (!search || String(row.id) === search));
   const numPages = Math.max(1, Math.ceil(filtered.length / size));
   const current = Math.min(page, numPages);
-  const choices = tab === "attention" ? attention : [...results, ...report.pipelines.map(p => p.view)];
+  const choices = tab === "attention" ? attention : [...results.filter(k => k !== "paid_buyer" || report.stats[k] != null), ...report.pipelines.map(p => p.view)];
   const group = (keys: string[], next: typeof tab = "list") => keys.map(key =>
     <button className="mail-result" type="button" key={key} onClick={() => go(key, next)}>
       <span>{titles[key]}</span><strong>{count(key)}</strong>
@@ -220,15 +236,21 @@ export function FridayReport({ report: latest }: { report: FridaySnapshot }) {
       <button aria-current={tab === "list" ? "page" : undefined} onClick={() => go("all")}>Получатели</button>
       <button aria-current={tab === "attention" ? "page" : undefined} onClick={() => go("attention", "attention")}>Требуют внимания <span>{count("attention")}</span></button>
     </nav>
-    {report.stale && <p className="mail-feedback" role="status">Обновление задержано. Показан проверенный срез за {date(report.source_at)} МСК.</p>}
+    {pinned && latest.source_at !== pinned.source_at && <p className="mail-feedback" role="status">
+      Список за {date(pinned.source_at)} МСК.{" "}
+      <button type="button" className="mail-text-button" onClick={() => { setPinned(latest); setPage(1); }}>
+        Показать данные за {date(latest.source_at)} МСК
+      </button>
+    </p>}
+    {latest.stale && latest.source_at === report.source_at && <p className="mail-feedback" role="status">Обновление задержано. Показан проверенный срез за {date(report.source_at)} МСК.</p>}
     {tab === "overview" ? <div className="mail-content">
-      <div className="mail-metrics" aria-label="Результаты FRIDAY">
-        <div className="mail-metric"><span>Получатели рассылки</span>
-          <strong>{report.sent_people ?? "—"}</strong><small>С подтверждённой отправкой</small></div>
-        {["received", "reply", "buyer"].map(key => <button className="mail-metric" key={key} onClick={() => go(key)}>
+      <div className="mail-metrics mail-promo-metrics" aria-label="Результаты рассылки промокодов">
+        <div className="mail-metric"><span>Уникальные получатели</span>
+          <strong>{report.sent_people ?? "—"}</strong><small>С подтверждённой отправкой, без повторов за оба периода</small></div>
+        {["reply", "buyer", "paid_buyer"].map(key => <button className="mail-metric" key={key} disabled={report.stats[key] == null} onClick={() => go(key)}>
           <span>{titles[key]}</span><strong>{report.stats[key] ?? "—"}</strong>
           <small>{key === "buyer" ? [recipientShare(key), "«Успех» в любой воронке"].filter(Boolean).join(" · ") :
-            key === "reply" ? recipientShare(key) : "По подтверждениям Wazzup"}</small>
+            report.stats[key] == null ? "Нет свежих данных" : recipientShare(key)}</small>
         </button>)}
       </div>
       <section className="mail-panel"><h3>{titles.won}</h3>
@@ -236,8 +258,9 @@ export function FridayReport({ report: latest }: { report: FridaySnapshot }) {
         <button className="mail-result" onClick={() => go("won")}><span>Всего в «Успехе»</span><strong>{count("won")}</strong></button>
         {group(report.pipelines.map(p => p.view))}</section>
       <section className="mail-panel"><h3>Доставка промокода</h3>
-        {group(["received", "sent_only", "failed", "uncertain", "missing", "pending", "before_launch", "after_end"].filter(k => count(k) > 0))}</section>
-      <section className="mail-panel"><h3>Требуют внимания</h3>{group(attention.slice(1), "attention")}</section>
+        <p>Статусы по заявкам формы. С 16 декабря до 12:15 МСК 19 декабря рассылка была на паузе.</p>
+        {group(["received", "sent_only", "failed", "uncertain", "missing", "pending", "before_launch", "promo_pause", "after_end"].filter(k => count(k) > 0))}</section>
+      <section className="mail-panel"><h3>Требуют внимания</h3>{group(attention.slice(1).filter(k => k !== "payment_issue" || count(k) > 0), "attention")}</section>
     </div> : <div className="mail-content">
       <div className="mail-list-filters"><label>{tab === "attention" ? "Причина проверки" : "Показатель"}
         <Select ariaLabel={tab === "attention" ? "Причина проверки" : "Показатель"} value={view}
@@ -251,6 +274,6 @@ export function FridayReport({ report: latest }: { report: FridaySnapshot }) {
         {numPages > 1 && <div className="mail-pages"><Button variant="outline" disabled={current === 1} onClick={() => setPage(current - 1)}>Назад</Button>
           <span>{current} из {numPages}</span><Button variant="outline" disabled={current === numPages} onClick={() => setPage(current + 1)}>Далее</Button></div>}
       </MailingRecipients></div>}
-    <p className="mail-updated">Срез CRM {date(report.source_at)} МСК</p>
+    <p className="mail-updated">CRM {date(report.source_at)} МСК · {report.payment_at ? "Касса " + date(report.payment_at) + " МСК" : "Нет свежих данных кассы"}</p>
   </>;
 }

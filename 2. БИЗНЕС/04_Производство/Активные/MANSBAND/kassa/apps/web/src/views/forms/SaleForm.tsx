@@ -284,6 +284,7 @@ export function SaleForm({ onDone, onBack = onDone }: { onDone: () => void; onBa
       <Card>
         <SectionTitle>{stage === "Дано обещание" ? "Интересующие товары" : "Товары, стоимость и скидка"}</SectionTitle>
         <ProductPicker
+          allowAccessories
           items={items}
           onChange={setItems}
           dealNumber={persistedNumber ?? undefined}

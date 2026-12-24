@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import postgres from "postgres";
 import {taskDeadline} from "@kassa/shared";
-import { DIGEST_PIPELINES, REPORT_PIPELINES, SLA_PIPELINES, SLA_STAGES, stageSla, slaDate, slaMidnight } from "../reports/crm-analytics-calc.mjs";
+import { DIGEST_PIPELINES, REPORT_PIPELINES, SLA_PIPELINES, SLA_STAGES, stageSla, slaDate, slaMidnight, reminderControl, holdControl } from "../reports/crm-analytics-calc.mjs";
 
 const day = 86400000;
 const dir = process.env.CRM_ANALYTICS_DIR || "/root/.config/mansband";
@@ -85,6 +85,7 @@ const books = new Map(), catalog = new Map();
 const tasksByLead = new Map(), histories = new Map(), completed = new Map();
 const bindings = new Map(), cashTasks = new Map(), certs = new Map();
 const receipts = new Map(), owners = new Map(), held = new Set(), pipelineNames = {};
+const health = new Map();
 async function evidence(ids) {
   const base = process.env.MESSAGE_TEMPLATES_URL?.replace(/\/$/,"");
   for(let i=0;i<ids.length;i+=50){
@@ -95,7 +96,13 @@ async function evidence(ids) {
     if(!res.ok)throw Error("SLA evidence HTTP "+res.status);
     const data=await res.json();
     if(!Array.isArray(data.jobs)||!Array.isArray(data.held)||!Array.isArray(data.owners))throw Error("invalid SLA evidence");
-    for(const id of part){held.delete(id); receipts.delete(id); owners.delete(id);}
+    const stale = ["checked_at","calendar_checked_at"].some(key=>{
+      if(!(key in data))return false;
+      const age=Date.now()-Date.parse(data[key]);
+      return !Number.isFinite(age) || age>5*60000 || age < -60000;
+    });
+    const status = {enabled:data.enabled?.slice().sort(), stale};
+    for(const id of part){held.delete(id); receipts.delete(id); owners.delete(id); health.set(id,status);}
     for(const id of data.held)held.add(id);
     for(const j of data.jobs)append(receipts,j.lead,j);
     for(const t of data.owners)append(owners,t.lead,t);
@@ -181,7 +188,10 @@ const native = {
   ]
 };
 for(const [k,variants] of Object.entries(native))for(const text of variants)addSignature(k,text);
-function kindOf(task){return signatures.get(normalized(task.text));}
+function kindOf(task){
+  const text=String(task.text||"").replace(/\nПодсказка: [^\n]+\n(?=\[MB-SLA:[a-f0-9]{24}\]$)/,"\n");
+  return signatures.get(normalized(text));
+}
 function lastEntry(lead,events) {
   const history=events.filter(e=>e.type==="lead_status_changed").sort((a,b)=>a.created_at-b.created_at);
   const recent=history.at(-1), created=events.find(e=>e.type==="lead_added" && e.created_at===lead.created_at);
@@ -206,7 +216,9 @@ function chooseCert(lead,links) {
   return matches.length===1?matches[0]:null;
 }
 async function loadCash(){
-  const rows=await sql`select number,amo_lead_id as id,stage,data->>'kind' as kind,data->>'rentalStatus' as rental_status,data->>'isTest' as test, data->>'amoEditOutbox' as outbox from deals where amo_lead_id is not null`;
+  const rows=await sql`select number,amo_lead_id as id,stage,data->>'kind' as kind,data->>'rentalStatus' as rental_status,data->>'isTest' as test,
+    data->>'store' as store, data->>'id' like 'amo-%' as mirror, data->>'reservedUntil' as until,
+    data->>'amoEditOutbox' as outbox from deals where amo_lead_id is not null`;
   for(const row of rows)append(bindings,Number(row.id),row);
   for(const row of await sql`select t.id,t.kind,t.status,t.deal_number as number,t.assignee_role,split_part(t.idempotency_key,':',1) as origin,d.created_at as deal_created,d.data->>'rentalReturnedAt' as returned,d.data->>'rentalStatus' as rental_status,t.metadata->>'dueDate' as due_date,t.metadata->>'dueAt' as due_at,t.metadata->>'reservedUntil' as reserved_until,t.created_at,t.completed_at,d.amo_lead_id as lead,d.stage,d.data->>'isTest' as test from tasks t join deals d on d.number=t.deal_number where t.kind in ('reserve','movement','movement_accept','assemble_cdek','call_courier','promise_follow') or (t.status='pending' and (t.metadata ? 'dueDate' or t.metadata ? 'dueAt' or t.kind in ('unreserve','reserve_call')))`)append(cashTasks,Number(row.number),row);
   for(const c of await sql`select c.number,c.valid_until,c.balance,c.status,c.buyer_deal_number,n.source_key from certificates c left join certificate_numbers n on c.number=n.number`){
@@ -238,10 +250,11 @@ async function load(){
   const without=ids.filter(id=>!histories.has(id)||histories.get(id).some(e=>e.value_before?.[0]?.lead_status?.pipeline_id!==e.value_after?.[0]?.lead_status?.pipeline_id));
   for(const [id,ev] of await members("/events","events",without,{"filter[entity]":"lead","filter[type]":"lead_added"}))histories.set(id,[...histories.get(id)||[],...ev]);
   for(const [id,ts] of await members("/tasks","tasks",ids,{"filter[entity_type]":"leads","filter[is_completed]":1},20))completed.set(id,ts);
-  for(const [name,id] of [["Встреча назначена",3382311],["В аренде",3322895],["Сертификат оплачен",3169911]]){
+  for(const [name,id] of [["Встреча назначена",3382311],["В аренде",3322895],["Сертификат оплачен",3169911],
+                         ["Товар отложен",3810739],["Товар отложен",3810737]]){
     const cards=ids.filter(key=>catalog.get(books.get(key).pipeline_id+":"+books.get(key).status_id)===name);
     for(const [lid,events] of await members("/events","events",cards,{"filter[entity]":"lead","filter[type]":"custom_field_"+id+"_value_changed"})){
-      calendarChanges.set(lid,Math.max(...events.map(e=>e.created_at))*1000);
+      calendarChanges.set(lid,Math.max(calendarChanges.get(lid)||0,...events.map(e=>e.created_at*1000)));
     }
   }
   await evidence([...books.values()].filter(l=>!guard(l)).map(l=>l.id));
@@ -282,6 +295,31 @@ function calculate(lead) {
   if(!closed(lead)&&policy.due)stages.push({lead_id:lead.id,pipeline_id:lead.pipeline_id,stage,owner:lead.responsible_user_id,entry:entry?.at||null,due:policy.due});
   for(const name of policy.missing)issue(lead.id,stage,name,true);
   if(!entry)return;
+  const link=links[0], jobs=receipts.get(lead.id)||[], date=slaDate(lead,3382311);
+  const changed=Math.max(entry.at,calendarChanges.get(lead.id)||0);
+  const check = (rule, target) => reminderControl({rule,date:target,now,changed,jobs,...health.get(lead.id)});
+  let prompt="";
+  let skipMeeting=false;
+  if(policy.key==="meeting"){
+    const reminder=check("legacy-meeting_today",date);
+    skipMeeting=reminder.wait;
+    prompt=reminder.reason||"";
+    if(date && now>=slaMidnight(date,1) && now<slaMidnight(date,2)){
+      const follow=check("legacy-meeting_followup",date);
+      if(follow.reason)issue(lead.id,stage,"После встречи. "+follow.reason);
+    }
+  }else if(policy.key==="hold"){
+    prompt=holdControl(lead,link);
+    if(!prompt && field(lead,3810737)==="Платная")
+      prompt=check("legacy-paid_hold",slaDate(lead,3810739)).reason||"";
+    if(!prompt && field(lead,3810737)==="Бесплатная"){
+      const confirmation=jobs.find(j=>j.rule==="kassa-free-hold-confirmation" && j.source*1000>=entry.at);
+      if(confirmation && ["failed","blocked","uncertain","expired"].includes(confirmation.state))
+        prompt=confirmation.reason||"Проверь подтверждение бесплатной отложки в переписке";
+    }
+    if(prompt && !policy.tasks.some(a=>a.kind==="hold"))policy.tasks.push({kind:"hold",start:entry.at,due:slaMidnight(now,1)-1000});
+  }
+  if(prompt)issue(lead.id,stage,prompt);
   if(policy.key==="certificate" && !policy.due) {
     policy.tasks.push({kind:"review_certificate",start:now,due:slaMidnight(now,2)-1000});
   }
@@ -299,15 +337,11 @@ function calculate(lead) {
       // A missed day must not create an already-overdue task on a later scan.
       if (a.due < now || a.start < entry.at) continue;
     }
-    const calendarKind=["certificate","rental","visit_followup","meeting_reminder"].includes(k);
+    const calendarKind=["certificate","rental","visit_followup","meeting_reminder","hold"].includes(k);
     if(a.start>activationAt && !(calendarKind && open.some(t=>t.task_type_id===types[k] && kindOf(t)===k)))continue;
     if(k==="certificate" && (!cert || Number(cert.balance)<=0)){issue(lead.id,stage,"Подтвердить остаток и статус сертификата");continue;}
-    const link=links[0];
-    const jobs=receipts.get(lead.id)||[];
-    const date=slaDate(lead,3382311);
-    if(k==="meeting_reminder" && date && now>=slaMidnight(date,1))continue;
-    if(k==="meeting_reminder" && date && jobs.some(j=>j.rule==="legacy-meeting_today"&&j.date===ymd(date)&&
-        (["delivered","sent"].includes(j.state)||j.state==="ready"&&j.due*1000<=a.due&&j.due*1000>=now)))continue;
+    const waiting=k==="meeting_reminder" && skipMeeting;
+    const hint = ["meeting_reminder","hold"].includes(k) ? prompt : "";
     const cash=link?(cashTasks.get(link.number)||[]):[];
     if(link && link.stage!==stage){issue(lead.id,stage,"Этап кассы отличается");continue;}
     if(link && shopKinds[k]) {
@@ -335,19 +369,37 @@ function calculate(lead) {
     if(k==="review_certificate" && matching.length)continue;
     if(matching.length>1){issue(lead.id,stage,"Несколько задач для одного действия");continue;}
     const t=matching[0];
+    if(waiting){
+      // Clear obsolete advice only on an unchanged reminder that we created.
+      if(!t || !t.text?.includes("\nПодсказка: "))continue;
+      a.due=t.complete_till*1000;
+    }
+    if(hint){
+      // An existing manual deadline is never moved forward on the next daily scan.
+      const end=slaMidnight(now,1)-1000;
+      a.due=t ? t.complete_till*1000 : a.due<now ? end : Math.min(a.due,end);
+    }
+    const taskText=messages[k]+(hint?"\nПодсказка: "+hint:"")+"\n"+marker;
     const common={kind:k,stage,lead:lead.id,pipeline:lead.pipeline_id,status:lead.status_id,owner:lead.responsible_user_id,due:a.due,start:a.start,entry:entry.id,key,marker,version:lead.updated_at};
     if(t){
-      if(t.complete_till===Math.floor(a.due/1000))continue;
+      const prior=Object.values(journal).filter(j=>j.id===t.id && j.state==="verified" && j.textHash)
+        .sort((x,y)=>y.at-x.at)[0];
+      const mayEdit=["meeting_reminder","hold"].includes(k) && taskText!==t.text && kindOf(t)===k &&
+        (hint || t.text?.includes("\nПодсказка: ")) &&
+        (prior ? prior.textHash===hash(t.text) && t.updated_at===prior.updatedAt && prior.lead===lead.id &&
+          t.text?.endsWith(prior.marker) : own.length && t.created_by===0 && t.updated_at===t.created_at);
+      if(t.complete_till===Math.floor(a.due/1000) && !mayEdit)continue;
       if(t.text?.includes("[MB-AUTO:")){issue(lead.id,stage,"Срок обслуживает серверный исполнитель");continue;}
       const recorded=Object.values(journal).find(j=>j.id===t.id && j.op==="create" && j.state==="verified" && t.text?.includes(j.marker));
-      const manualTime=t.updated_by && t.updated_at!==t.created_at && t.complete_till!==(recorded?.due??-1);
+      const manualTime=t.updated_by && t.updated_at!==t.created_at && t.complete_till!==(prior?.due??recorded?.due??-1);
       if((!own.length && !recorded && t.created_by!==0) || manualTime){
         const earlier=["new","qualify","wants_visit","wants_order","not_purchased","transfer","assembly"].includes(k) &&
           t.complete_till*1000>=entry.at && t.complete_till*1000<=a.due;
         if(!earlier)issue(lead.id,stage,"Ручной срок задачи выходит за норматив этапа");
         continue;
       }
-      actions.push({...common,op:"update",id:t.id,old:t.complete_till,actor:t.responsible_user_id,stamp:t.updated_at,textHash:hash(t.text)});
+      actions.push({...common,op:"update",id:t.id,old:t.complete_till,actor:t.responsible_user_id,stamp:t.updated_at,textHash:hash(t.text),
+        taskText:mayEdit ? taskText : undefined});
     }else{
       if(a.start>activationAt || k==="failure")continue;
       if(["transfer","reserve","assembly"].includes(k)){issue(lead.id,stage,"Требуется подтверждение исполнителя магазина");continue;}
@@ -356,9 +408,9 @@ function calculate(lead) {
       if((owners.get(lead.id)||[]).some(t=>t.kind===bridgeKind && (t.occurrence==="entry:"+entry.id || t.occurrence.startsWith("date:")) && (lead.pipeline_id!==9601214 || t.id || ["inflight","uncertain","update_uncertain","update_inflight"].includes(t.state)))){issue(lead.id,stage,"Исполнение задачи проверяет мост");continue;}
       if(["pickup","shipped"].includes(k) && lead.pipeline_id===9601214 && now-entry.at<3*60000)continue;
       if(k==="promise" && !slaDate(lead,3815335)){issue(lead.id,stage,"Требуется согласованный срок обещания");continue;}
-      if(k==="hold" && !slaDate(lead,3810739))continue;
+      if(k==="hold" && !slaDate(lead,3810739) && !hint)continue;
       if(now-entry.at<90000)continue;
-      actions.push({...common,op:"create"});
+      actions.push({...common,op:"create",taskText});
     }
   }
 }
@@ -388,12 +440,12 @@ function signature(ts) {
   return hash(ts.map(t=>[t.id,t.updated_at,t.created_at,t.complete_till,t.is_completed,t.responsible_user_id,t.task_type_id,hash(t.text)].join(":")).sort().join("|"));
 }
 function fingerprint(l) {
-  const relevant=[TECH_DUE,3169911,3815335,3810739,3810737,3382311,3185681,3322895,3135463,3828225];
+  const relevant=[TECH_DUE,3169911,3815335,3810739,3810737,3382311,3185681,3322895,3135463,3828225,3158921,3825941];
   return hash(JSON.stringify([l.pipeline_id,l.status_id,l.responsible_user_id,l.updated_at,relevant.map(id=>field(l,id))]));
 }
 function evidenceStamp(id){
   const values = [...(owners.get(id)||[]), ...(receipts.get(id)||[])].map(r=>JSON.stringify(r)).sort();
-  return hash(JSON.stringify([held.has(id),values]));
+  return hash(JSON.stringify([held.has(id),values,health.get(id)]));
 }
 async function freshProof(a){
   const l=await amo("/leads/"+a.lead);
@@ -409,14 +461,16 @@ async function freshProof(a){
     const initial=chooseCert(l,bindings.get(a.lead)||[]);
     if(fresh.length>1 || (!!initial!==!!fresh.length) || (initial && ["number","status","balance","valid_until"].some(k=>String(initial[k])!==String(fresh[0][k]))))return false;
   }
-  const rows=await sql`select number,stage,coalesce(data->>'isTest','false') as test,data->>'amoEditOutbox' as outbox from deals where amo_lead_id=${a.lead}`;
+  const rows=await sql`select number,stage,coalesce(data->>'isTest','false') as test,data->>'amoEditOutbox' as outbox,
+    data->>'store' as store, data->>'id' like 'amo-%' as mirror, data->>'reservedUntil' as until from deals where amo_lead_id=${a.lead}`;
   if(rows.length>1 || rows.some(r=>r.test==="true"||r.outbox||cashTests.has(r.number)))return false;
   if(a.kind==="rental" && rows.length){
     const [r]=await sql`select data->>'rentalStatus' as state,data->>'rentalReturnedAt' as returned from deals where amo_lead_id=${a.lead}`;
     if(r?.returned || ["returned","closed"].includes(r?.state))return false;
   }
   const old=bindings.get(a.lead)||[];
-  if(rows.length!==old.length || rows.some(r=>!old.some(o=>o.number===r.number&&o.stage===r.stage)))return false;
+  if(rows.length!==old.length || rows.some(r=>!old.some(o=>o.number===r.number&&o.stage===r.stage&&
+      o.store===r.store&&o.until===r.until&&o.mirror===r.mirror)))return false;
   return true;
 }
 function lastFieldEvent(events){
@@ -483,6 +537,34 @@ async function writeStageDate(a){
     return rejected?"rejected":"uncertain";
   }
 }
+// Ownership updates mask the last editor of a task. Only deadline events
+// establish who set its current date. Never turn a live deadline into arrears.
+async function protectShiftDeadlines(list, readEvents, report, at, ledger={}) {
+  for (let i=list.length-1;i>=0;i--) {
+    const a=list[i];
+    if(a.op!=="update" || Math.floor(a.due/1000)===a.old)continue;
+    let reason="";
+    if(a.old*1000>=at && a.due<at)reason="Норматив истёк, действующий срок задачи сохранён";
+    else {
+      try {
+        const rows=await readEvents("/events","events",{"filter[entity]":"task",
+          "filter[entity_id]":a.id,"filter[type]":"task_deadline_changed"});
+        if(rows.some(e=>e.entity_id!==a.id || e.entity_type!=="task" ||
+          e.type!=="task_deadline_changed" || !Number.isInteger(e.created_at)))throw Error("unexpected event");
+        const last=Math.max(...rows.map(e=>e.created_at));
+        const latest=rows.filter(e=>e.created_at===last);
+        if(!rows.length && Object.values(ledger).some(j=>j.id===a.id && j.lead===a.lead &&
+          j.state==="verified" && j.due===a.old && j.op==="create"))continue;
+        if(latest.length!==1 || latest[0].value_after?.[0]?.task_deadline?.timestamp!==a.old)
+          reason="Автор текущего срока не подтверждён, срок сохранён";
+        else if(latest[0].created_by!==0)reason="Сохранён срок, установленный сотрудником";
+      } catch {
+        reason="История срока недоступна, срок сохранён";
+      }
+    }
+    if(reason){report(a.lead,a.stage,reason);list.splice(i,1);}
+  }
+}
 async function applyChanges(list){
   const outcome={};
   const add=k=>outcome[k]=(outcome[k]||0)+1;
@@ -512,7 +594,8 @@ async function applyChanges(list){
     }
     if(!await freshProof(a)){add("changed");continue;}
     const due=Math.floor(a.due/1000);
-    journal[identity]={state:"pending",at:Date.now(),id:a.id||null,old:a.old??null,due,lead:a.lead,marker:a.marker,op:a.op};
+    journal[identity]={state:"pending",at:Date.now(),id:a.id||null,old:a.old??null,due,lead:a.lead,marker:a.marker,op:a.op,
+      textHash:a.taskText ? hash(a.taskText) : undefined};
     write("stage-sla-journal.json",journal);
     try{
       let id=a.id;
@@ -521,15 +604,16 @@ async function applyChanges(list){
         if(actual.entity_id!==a.lead||actual.is_completed||actual.updated_at!==a.stamp||actual.complete_till!==a.old||actual.responsible_user_id!==a.actor||hash(actual.text)!==a.textHash){
           journal[identity].state="changed";write("stage-sla-journal.json",journal);add("changed");continue;
         }
-        await amo("/tasks/"+id,{},"PATCH",{complete_till:due});
+        await amo("/tasks/"+id,{},"PATCH",{complete_till:due,...(a.taskText?{text:a.taskText}:{})});
       }else{
-        const result=await amo("/tasks",{},"POST",[{entity_id:a.lead,entity_type:"leads",responsible_user_id:a.owner,task_type_id:types[a.kind],complete_till:due,text:messages[a.kind]+"\n"+a.marker}]);
+        const result=await amo("/tasks",{},"POST",[{entity_id:a.lead,entity_type:"leads",responsible_user_id:a.owner,task_type_id:types[a.kind],complete_till:due,text:a.taskText}]);
         id=result._embedded?.tasks?.[0]?.id;
       }
       if(!id)throw Error("missing task id");
       const check=await amo("/tasks/"+id);
       if(check.id!==id||check.entity_id!==a.lead||check.complete_till!==due || (a.op==="create"&&!check.text?.includes(a.marker)))throw Error("readback mismatch");
-      journal[identity]={...journal[identity],state:"verified",id};
+      if(a.taskText && hash(check.text)!==journal[identity].textHash)throw Error("task text mismatch");
+      journal[identity]={...journal[identity],state:"verified",id,updatedAt:check.updated_at};
       write("stage-sla-journal.json",journal);add(a.op);
     }catch(error){add("uncertain");console.error("Запись требует сверки:",a.lead,a.kind);break;}
   }
@@ -543,6 +627,7 @@ async function run(){
     if(!row.acquired)throw Error("SLA scan in progress");
     await load();
     for(const lead of books.values())calculate(lead);
+    await protectShiftDeadlines(actions,pages,issue,Date.now(),journal);
     cashObligations();
     await checkStageDateOwners();
     if((apply||save) && !fs.existsSync(path.join(dir,"stage-sla-effective.json"))) write("stage-sla-effective.json",durablePolicy);
@@ -556,8 +641,8 @@ async function run(){
       }
       const ts=[...(tasksByLead.get(item.lead)||[]),...(completed.get(item.lead)||[])];
       const matches=ts.filter(t=>item.op==="create"?t.text?.includes(item.marker):t.id===item.id);
-      if(matches.length===1 && matches[0].complete_till===item.due){
-        if(apply){item.id=matches[0].id;item.state="verified";write("stage-sla-journal.json",journal);}
+      if(matches.length===1 && matches[0].complete_till===item.due && (!item.textHash||hash(matches[0].text)===item.textHash)){
+        if(apply){item.id=matches[0].id;item.state="verified";item.updatedAt=matches[0].updated_at;write("stage-sla-journal.json",journal);}
       }else issue(item.lead,"","Требуется подтверждение предыдущей записи задачи");
     }
     const cards={};

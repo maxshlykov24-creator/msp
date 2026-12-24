@@ -303,16 +303,46 @@ export async function createSalesReturn(input: {
   return http.post<MsRow>("/entity/salesreturn", body);
 }
 
+// Входящий платёж требует ссылку на элемент справочника, а не строку.
+// Не выбираем первый похожий способ и не берём адрес запроса из ответа API.
+async function paymentInMethod(label: string) {
+  type Field = MsRow & { type: string; customEntityMeta?: MsMeta };
+  const fields = await http.get<MsList<Field>>("/entity/paymentin/metadata/attributes?limit=1000");
+  const matches = fields.rows.filter(f => f.name === "Способ оплаты" && !f.archived);
+  const field = matches[0];
+  const id = field?.customEntityMeta?.href.match(/\/entity\/customentity\/([a-f0-9-]{36})\/metadata$/i)?.[1];
+  if (fields.meta.size !== fields.rows.length || matches.length !== 1 || field?.type !== "customentity" || !id) {
+    throw new HttpError(422, "МойСклад. Проверьте поле «Способ оплаты» у входящих платежей. Платёж не отправлен.", null);
+  }
+  const list = await http.get<MsList<MsRow>>(`/entity/customentity/${id}?limit=1000`);
+  const options = list.rows.filter(r => !r.archived && r.name === label);
+  const option = options[0];
+  if (list.meta.size !== list.rows.length || options.length !== 1 || option?.meta.type !== "customentity") {
+    throw new HttpError(422, `МойСклад. Нужен один активный способ оплаты «${label}». Платёж не отправлен.`, null);
+  }
+  return { ...metaRef(field.meta), value: metaRef(option.meta) };
+}
+
 // Безналичный входящий платёж
 export async function createPaymentIn(input: {
   organization: MsMeta;
   agent: MsMeta;
   sum: number; // копейки
+  methodLabel: string;
   organizationAccount?: MsMeta;
   orderMeta?: MsMeta;
   description?: string;
 }): Promise<MsRow> {
+  let method;
+  try {
+    method = await paymentInMethod(input.methodLabel);
+  } catch (err) {
+    // На этапе чтения POST ещё не выполнялся. Не оставляем платёж с неизвестным исходом.
+    if (err instanceof HttpError && err.status === 422) throw err;
+    throw new HttpError(422, "Не удалось проверить способы оплаты в МойСклад. Платёж не отправлен.", null);
+  }
   const body: Record<string, unknown> = {
+    attributes: [method],
     organization: metaRef(input.organization),
     agent: metaRef(input.agent),
     sum: input.sum,
@@ -320,7 +350,14 @@ export async function createPaymentIn(input: {
   };
   if (input.organizationAccount) body.organizationAccount = metaRef(input.organizationAccount);
   if (input.orderMeta) body.operations = [metaRef(input.orderMeta)];
-  return http.post<MsRow>("/entity/paymentin", body);
+  try {
+    return await http.post<MsRow>("/entity/paymentin", body);
+  } catch (err) {
+    if (!(err instanceof HttpError) || err.status !== 412) throw err;
+    const codes = (err.body as { errors?: { code?: number }[] } | null)?.errors;
+    const code = Array.isArray(codes) && Number.isInteger(codes[0]?.code) ? `, код ${codes[0]?.code}` : "";
+    throw new HttpError(412, `МойСклад отклонил входящий платёж «${input.methodLabel}» (412${code}). Не добавляйте оплату повторно. Передайте номер заявки администратору.`, err.body);
+  }
 }
 
 // Наличный приходный ордер

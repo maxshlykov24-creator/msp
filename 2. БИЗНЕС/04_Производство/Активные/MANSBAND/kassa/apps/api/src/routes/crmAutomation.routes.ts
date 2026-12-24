@@ -74,7 +74,10 @@ export default async function crmAutomationRoutes(app: FastifyInstance) {
       await tx`set transaction isolation level repeatable read, read only`;
       const bindings = await tx`
         select number, amo_lead_id as lead_id, data->>'kind' as kind,
-               data->>'funnel' as funnel, stage,
+               data->>'funnel' as funnel, stage, data->>'store' as store,
+               data->>'reservedUntil' as reserved_until,
+               coalesce(data->>'id' like 'amo-%', false) as mirror,
+               coalesce(data->'moneyCancellation' <> 'null'::jsonb, false) as cancelled,
                coalesce(data->'isTest' = 'true'::jsonb, false) as "isTest",
                coalesce(data->'amoEditOutbox' <> 'null'::jsonb, false) as edit_pending
         from deals where amo_lead_id = ${leadId} order by number`;

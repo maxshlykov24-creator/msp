@@ -275,7 +275,7 @@ export function CertificateForm({
         </div>
 
         <div className="field-label mb-2">Дополнительно из каталога</div>
-        <ProductPicker items={items} onChange={setItems} />
+        <ProductPicker items={items} onChange={setItems} allowAccessories />
 
         <SuitSurchargeField fee={fee} />
         <div className="mt-4 max-w-[220px]">

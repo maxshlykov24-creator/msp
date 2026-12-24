@@ -375,7 +375,7 @@ export function ProductPicker({
   dealNumber,
   dealKind,
   showMovement = true,
-  allowAccessories = true,
+  allowAccessories = false,
   ensureDeal,
   onMovementCreated,
   movementStore,
@@ -927,7 +927,7 @@ export function ProductPicker({
         )}
       </div>}
 
-      {allowAccessories && dealKind === "sale" && !readOnly && !allowedMap && (
+      {allowAccessories && !noPrice && !readOnly && !allowedMap && (
         <SaleAccessories items={items} onChange={onChange} />
       )}
 

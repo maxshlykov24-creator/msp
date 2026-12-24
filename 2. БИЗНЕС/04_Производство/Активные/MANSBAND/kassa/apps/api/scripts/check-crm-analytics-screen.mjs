@@ -86,7 +86,10 @@ assert.equal(review.html.includes("Пропущенные звонки и пер
 assert.equal(review.html.includes("Полнота по линиям АТС"), false);
 assert.equal(review.html.includes("В журнале есть звонки с неполным статусом или ID"), false);
 assert.equal(review.html.includes("Обработка по сроку"), false);
-assert.equal(review.html.includes("Статус на конец периода."), true);
+for (const hint of ["Статус на конец периода.", "Нажми на карточку", "Весь цикл считаем от заявки", "Учтены этапы с подтверждённым сроком.", "По сделкам, закрытым"]) {
+  assert.equal(review.html.includes(hint), false, hint);
+}
+assert.ok(review.html.includes("Этапы с неполными данными"));
 assert.equal(review.html.includes("Карточки на уточнение"), false);
 assert.equal(review.html.includes("Сейчас просрочено"), true);
 assert.equal(review.html.includes("Просроченные задачи"), true);
