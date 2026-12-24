@@ -104,6 +104,30 @@ def test_send_pending_and_duplicate_claim(db,transport):
     assert j.state=='delivered'
 
 
+def test_one_meeting_per_recipient_and_day(db, transport, monkeypatch):
+    first = meeting(db, transport, monkeypatch)
+    m.send(db, first, transport, STAMP)
+    second = m.Job(rule_id=first.rule_id, lead_id=18, occurrence=first.occurrence, due_at=STAMP)
+    db.add(second)
+    db.commit()
+    m.send(db, second, transport, STAMP)
+    assert len(transport.posts) == 1
+    assert (second.state, second.reason) == ("cancelled", "duplicate_meeting")
+    assert not db.query(m.Attempt).filter_by(job_id=second.id).count()
+
+
+def test_meeting_claim_survives_restart_and_distinguishes_dates(db, transport, monkeypatch):
+    first = meeting(db, transport, monkeypatch)
+    m.send(db, first, transport, STAMP)
+    second = m.Job(rule_id=first.rule_id, lead_id=18, occurrence=first.occurrence, due_at=STAMP,
+                   rendered=first.rendered, snapshot=first.snapshot)
+    db.add(second)
+    db.commit()
+    assert not m.reserve_meeting_send(db, second, first.plan[0], transport.document)
+    second.occurrence = "2026-10-31"
+    assert m.reserve_meeting_send(db, second, first.plan[0], transport.document)
+
+
 def meeting(db, transport, monkeypatch):
     data = rule(statuses=[76654894], trigger={"field":3382311}).model_dump()
     db.add(m.Document(id=m.MEETING, kind="rule", draft=data, active=data, published_at=STAMP-timedelta(days=3)))

@@ -263,7 +263,7 @@ export async function buildLeadCustomFields(deal: Deal): Promise<LeadCustomField
   if (deal.items.length) put("orderContains", cartSummary(deal));
   put("msOrder", deal.msOrderId);
   put("msDemand", deal.msDemandId);
-  put("paymentStatus", paymentStatusLabel(deal));
+  if (deal.total > 0) put("paymentStatus", paymentStatusLabel(deal));
   put("meetingDate", deal.meetingDate);
   put("approxMeetingDate", deal.approxMeetingDate);
   put("actualUntil", deal.actualUntil);
@@ -344,6 +344,10 @@ async function sanitizeSelectValues(values: LeadCustomFieldValue[]): Promise<Lea
         field_id: item.field_id,
         values: item.values.map((entry) => amoDateEntry(entry.value)),
       });
+      continue;
+    }
+    if (field && ["text","textarea"].includes(field.type)) {
+      out.push({...item,values:item.values.map(v=>({...v,value:v.value==null? v.value:String(v.value)}))});
       continue;
     }
     if (!field || !field.type.includes("select") || field.enums.length === 0) {

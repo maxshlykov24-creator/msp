@@ -99,7 +99,7 @@ export function SuitModelRow({
         <button
           type="button"
           onClick={() => void copyVariation()}
-          title={copied ? "Скопировано" : "Скопировать код вариации для поиска в МойСкладе"}
+          title={copied ? "Скопировано" : "Скопировать код вариации для поиска в каталоге"}
           className="text-mute hover:text-gold shrink-0 self-center"
         >
           {copied ? <Check size={15} className="text-emerald-300" /> : <Copy size={15} />}
@@ -297,7 +297,7 @@ function AssembleSuit({
       const fromStoreMsId = findWarehouseId(warehouses, location.warehouse);
       const toStoreMsId = findWarehouseId(warehouses, destination);
       if (!fromStoreMsId || !toStoreMsId) {
-        setError("Не найдены склады МойСклад — обновите справочники");
+        setError("Не найдены склады — обновите справочники");
         return;
       }
       await api.post("/tasks/movement", {

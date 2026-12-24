@@ -102,6 +102,7 @@ interface WarehouseStockLine {
 }
 
 interface ProductStockResponse {
+  preliminary?: boolean;
   source?: "cache" | "mixed" | "live";
   productId: string;
   name: string;
@@ -765,7 +766,7 @@ export function ProductPicker({
         addProduct(list[0]);
         flash(`Добавлено: ${list[0].name}`);
       } else if (list.length > 1) {
-        flash("Один штрихкод у нескольких карточек. Сверьте этикетку в МойСклад.");
+        flash("Один штрихкод у нескольких карточек. Сверьте этикетку с карточкой товара.");
       } else {
         flash(`Товар со штрихкодом «${code}» не найден в каталоге`);
       }
@@ -979,7 +980,7 @@ export function ProductPicker({
                             <div className="text-[12px] text-mute flex flex-wrap gap-x-2 mt-0.5">
                               {meta != null && meta.matrixUnitPriceRub == null && (
                                 <span className="text-amber-300/90">
-                                  цена костюма не определена — цены частей из МойСклад
+                                  цена костюма не определена — цены частей из каталога
                                 </span>
                               )}
                               {groupIsGift && <span>подарок (−100%)</span>}
@@ -991,7 +992,7 @@ export function ProductPicker({
                         <button
                           type="button"
                           onClick={() => splitSuit(groupId)}
-                          title="Разделить на части — дальше продаются по отдельным ценам МойСклад"
+                          title="Разделить на части — дальше продаются по отдельным ценам каталога"
                           className="inline-flex items-center gap-1 rounded-lg border border-ink-700 px-2 py-1 text-[12px] text-mute hover:text-white hover:border-gold/40 shrink-0 mt-0.5"
                         >
                           <Unlink size={13} /> Разделить
@@ -1271,7 +1272,7 @@ export function ProductPicker({
               </tbody>
             </table>
             <p className="hint-only mt-3 text-[12px] text-mute">
-              Доступно = остаток − резерв. Склады с МойСклад. СДЭК касса считает сама: товар в доставке клиенту, это не «В пути» между своими складами.
+              Доступно = остаток − резерв. {stockModal.data.preliminary && "До инвентаризации остатки предварительные."} СДЭК касса считает сама: товар в доставке клиенту, это не «В пути» между своими складами.
             </p>
           </div>
         )}

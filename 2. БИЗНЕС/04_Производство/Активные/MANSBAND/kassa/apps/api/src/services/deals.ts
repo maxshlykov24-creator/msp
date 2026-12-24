@@ -1,7 +1,7 @@
 import { checkedSurchargeItems, checkSurchargeTotal } from "./suitPricing.js";
 import { checkCheckoutStore } from "./dayStore.js";
 import { desc, eq, sql } from "drizzle-orm";
-import { db, sql as pg } from "../db/index.js";
+import { atomic, db, sql as pg } from "../db/index.js";
 import { deals as dealsTable, amoMeta, users, tasks, auditLog } from "../db/schema.js";
 import * as amo from "../clients/amo.js";
 import {
@@ -31,7 +31,7 @@ import type { BoardDeal, Deal, DealKind, FunnelType, Store } from "@kassa/shared
 import { getFieldIdByName } from "./bootstrap.js";
 import { broadcast } from "../ws/hub.js";
 import { withOperationLock } from "../lib/idempotency.js";
-import { getEnv } from "../env.js";
+import { localMode, getEnv } from "../env.js";
 import { prepareAmoEdit } from "./amoEditQueue.js";
 import { KNOWN_TYPED_PIPELINE_IDS, knownTypedPipelineIds, readTypedLead, typedExecutionKind } from "./amoRouting.js";
 import { mergeInboundAmoStage } from "./amoStatusPolicy.js";
@@ -126,11 +126,12 @@ export async function getByAmoLeadId(amoLeadId: number): Promise<Deal | null> {
 
 /** Merge descriptive CRM fields without replacing payments, history or item state. */
 export async function refreshFieldsFromAmo(deal: Deal, lead: amo.AmoLead): Promise<Deal> {
-  if (deal.amoEditOutbox || deal.syncStatus === "pending") return deal;
+  if (deal.crmState==="pending" || deal.crmState==="review" || deal.amoEditOutbox || deal.syncStatus === "pending") return deal;
   const fields = await readAmoEditableFields(lead);
   if (Object.entries(fields).every(([key,value]) => (deal as unknown as Record<string,unknown>)[key] === value)) return deal;
   const rows = await pg<{data:Deal}[]>`update deals set data = data || ${JSON.stringify(fields)}::jsonb, updated_at = now()
-    where number = ${deal.number} and not (data ? 'moneyCancellation') returning data`;
+    where number = ${deal.number} and not (data ? 'moneyCancellation')
+    and coalesce(data->>'crmState','') not in ('pending','review') returning data`;
   return rows[0]?.data ?? deal;
 }
 
@@ -277,6 +278,14 @@ export async function applyInboundAmoStage(
     }
   }
   if (!merged.changed) return merged;
+  if(localMode())return atomic(async()=>{
+    const [row]=await pg`select data from deals where number=${deal.number} for update`;
+    const fresh=row?.data as Deal|undefined;
+    if(!fresh || fresh.crmState==="pending" || fresh.crmState==="review" ||
+        JSON.stringify(fresh.history)!==JSON.stringify(deal.history) || fresh.localPostedAt!==deal.localPostedAt)
+      return {deal:fresh??deal,changed:false};
+    return {deal:await persist(merged.deal),changed:true};
+  });
   return { deal: await persist(merged.deal), changed: true };
 }
 
@@ -496,7 +505,7 @@ async function updateDealFieldsLocked(
   // The first queue release accepts descriptive edits only. Financial and workflow
   // mutations must finish through their existing synchronous handlers.
   const descriptive = new Set(["consultant", "purpose", "channel", "comment", "referredBy", "callManager"]);
-  const queueEdit = getEnv().AMOCRM_ASYNC_EDITS === "true" && Object.entries(fields).every(([key,value]) => descriptive.has(key) || JSON.stringify((deal as unknown as Record<string,unknown>)[key])===JSON.stringify(value)) &&
+  const queueEdit = !localMode() && getEnv().AMOCRM_ASYNC_EDITS === "true" && Object.entries(fields).every(([key,value]) => descriptive.has(key) || JSON.stringify((deal as unknown as Record<string,unknown>)[key])===JSON.stringify(value)) &&
     !["Успех", "Сертификат оплачен", "Аренда оплачена"].includes(nextStage) && !deal.financialSyncRequired;
   if (!queueEdit && deal.amoEditOutbox) throw Object.assign(new Error("Дождитесь синхронизации предыдущей правки"), {statusCode:409});
   const updated: Deal = {
@@ -516,6 +525,7 @@ async function updateDealFieldsLocked(
       },
     ],
   };
+  if(localMode())return saveLocalChange(updated,deal,who);
   if(updated.stage === "Сертификат оплачен" && deal.stage !== updated.stage && (updated.kind === "cert_digital" || updated.kind === "cert_plastic")) {
     const {issueCertificateIfNeeded}=await import("./sale.js");await issueCertificateIfNeeded(updated);
   }
@@ -569,6 +579,7 @@ export async function updateStage(
       },
     ],
   };
+  if(localMode() && !patch?.skipAmoWriteback)return saveLocalChange(updated,deal,who);
   if(updated.stage === "Сертификат оплачен" && deal.stage !== updated.stage && (updated.kind === "cert_digital" || updated.kind === "cert_plastic")) {
     const {issueCertificateIfNeeded}=await import("./sale.js");await issueCertificateIfNeeded(updated);
   }
@@ -644,6 +655,7 @@ export async function convertDealKind(
         },
       ],
     };
+    if(localMode())return saveLocalChange(updated,deal,who);
     await persist(updated);
     if (deal.amoLeadId) {
       await amo
@@ -737,6 +749,7 @@ export async function convertDealKind(
     ],
   };
 
+  if(localMode())return saveLocalChange(updated,deal,who);
   if(updated.stage === "Сертификат оплачен" && deal.stage !== updated.stage && (updated.kind === "cert_digital" || updated.kind === "cert_plastic")) {
     const {issueCertificateIfNeeded}=await import("./sale.js");await issueCertificateIfNeeded(updated);
   }
@@ -819,9 +832,11 @@ export async function updateCompanyStatus(
       { at: new Date().toISOString(), who, action: `Продажа компании — ${actions.join(", ")}` },
     ],
   };
-  if(updated.stage === "Сертификат оплачен" && deal.stage !== updated.stage && (updated.kind === "cert_digital" || updated.kind === "cert_plastic")) {
-    const {issueCertificateIfNeeded}=await import("./sale.js");await issueCertificateIfNeeded(updated);
-  }
+  if(localMode())return atomic(async()=>{
+    const saved=await saveLocalChange(updated,deal,who);
+    await advanceCompanyQueue(saved,patch,who);
+    return saved;
+  });
   await persist(updated);
   if (deal.amoLeadId && updated.stage !== deal.stage) {
     const statusId = await resolveStatusId(deal.amoLeadId, updated.stage);
@@ -940,6 +955,7 @@ export async function revertCompanyStep(
       { at: new Date().toISOString(), who, action: `Вернули задачу «${kind}» в работу` },
     ],
   };
+  if(localMode())return saveLocalChange(updated,deal,who);
   if(updated.stage === "Сертификат оплачен" && deal.stage !== updated.stage && (updated.kind === "cert_digital" || updated.kind === "cert_plastic")) {
     const {issueCertificateIfNeeded}=await import("./sale.js");await issueCertificateIfNeeded(updated);
   }
@@ -977,6 +993,7 @@ export async function handoverCompany(
       { at: new Date().toISOString(), who, action: `Выдача клиенту — ${actions.join(", ")}` },
     ],
   };
+  if(localMode())return saveLocalChange(updated,deal,who);
   await persist(updated);
   broadcast("deal.updated", { number: deal.number });
   return updated;
@@ -989,6 +1006,7 @@ export async function addComment(ref: string, text: string, who: string): Promis
     ...deal,
     history: [...(deal.history ?? []), { at: new Date().toISOString(), who, action: `Комментарий: ${text}` }],
   };
+  if(localMode())return saveLocalChange(updated,deal,who);
   if(updated.stage === "Сертификат оплачен" && deal.stage !== updated.stage && (updated.kind === "cert_digital" || updated.kind === "cert_plastic")) {
     const {issueCertificateIfNeeded}=await import("./sale.js");await issueCertificateIfNeeded(updated);
   }
@@ -1073,12 +1091,19 @@ function funnelFromStore(store: Deal["store"]): FunnelType {
   return store === "Онлайн-магазин" ? "online" : "offline";
 }
 
+async function saveLocalChange(updated:Deal,before:Deal,who:string) {
+  const {postLocal}=await import("./sale.js");
+  const saved=await postLocal(updated,who,[],before);
+  broadcast("deal.updated",{number:saved.number});
+  return saved;
+}
 export async function requireDealStore(deal: Deal): Promise<void> {
   const conflict = (message: string) => Object.assign(new Error(message), { statusCode: 409 });
   if (!deal.store || deal.store === "Не определён") {
     throw conflict("Уточните магазин в amoCRM и обновите заявку.");
   }
   if (!deal.amoLeadId) return;
+  if (localMode() && deal.storeAddress===deal.store && !deal.id.startsWith("amo-")) return;
   const lead = await amo.getLead(deal.amoLeadId);
   const field = await getFieldIdByName(AMO_LEAD_FIELDS.storeAddress);
   if (!lead || lead.id !== Number(deal.amoLeadId) || storeFromLead(lead, field) !== deal.store) {

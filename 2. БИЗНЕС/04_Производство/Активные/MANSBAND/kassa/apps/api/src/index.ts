@@ -1,6 +1,8 @@
 import { refreshStageSla } from "./services/stageSla.js";
 import { buildServer } from "./server.js";
-import { getEnv } from "./env.js";
+import { verifyMode } from "./services/localOperations.js";
+import { importCatalog } from "./services/localImport.js";
+import { localMode, getEnv } from "./env.js";
 import { runBootstrap, syncProducts, syncStock } from "./services/bootstrap.js";
 import { scanOverdueRentals, scanOverdueReserves } from "./services/taskFlow.js";
 import { enqueueWeeklySalary } from "./services/payroll.js";
@@ -20,6 +22,7 @@ function msUntilNextHour(hour: number): number {
 
 async function main() {
   const env = getEnv();
+  await verifyMode();
   const app = await buildServer();
 
   await app.listen({ port: env.PORT, host: env.HOST });
@@ -28,9 +31,15 @@ async function main() {
   setInterval(refreshStageSla, 15000).unref();
   // Bootstrap-синк в фоне (не блокирует старт; ошибки не валят сервер).
   runBootstrap((m) => app.log.info(m));
-  setInterval(() => { flushAmoEdits().catch(() => app.log.warn("Очередь правок CRM недоступна")); }, 3000);
+  if (!localMode()) setInterval(() => { flushAmoEdits().catch(() => app.log.warn("Очередь правок CRM недоступна")); }, 3000);
 
-  setInterval(() => { void processSaveJobs().catch(() => app.log.warn("Недоступна очередь сохранений")); }, 1000);
+  if(localMode()){
+    const {flushLocalCrm}=await import("./services/localCrm.js");
+    setInterval(()=>void flushLocalCrm().catch(()=>app.log.warn("Не удалось обработать очередь CRM")),3000).unref();
+    const load=()=>void importCatalog().catch(()=>app.log.warn("Загрузка каталога и приходов отложена"));
+    setInterval(load,15*60_000).unref();
+    load();
+  } else setInterval(() => { void processSaveJobs().catch(() => app.log.warn("Недоступна очередь сохранений")); }, 1000);
 
   setInterval(() => { void deliverTaskPush().catch(() => app.log.warn("Недоступны уведомления задач")); }, 20000);
 
@@ -45,7 +54,7 @@ async function main() {
 
   // Остатки — часто (по умолчанию каждые 10 мин): лёгкий отчёт по двум складам.
   const stockIntervalMs = env.STOCK_SYNC_INTERVAL_MIN * 60_000;
-  setInterval(() => {
+  if(!localMode()) setInterval(() => {
     syncStock()
       .then((r) => app.log.info(`Синк остатков: ${r.stock} строк.`))
       .catch((e) => app.log.warn(`Синк остатков не удался: ${(e as Error).message}`));
@@ -62,7 +71,7 @@ async function main() {
         .finally(scheduleCatalogSync);
     }, delay);
   };
-  scheduleCatalogSync();
+  if(!localMode())scheduleCatalogSync();
 
   // Просроченные отложки: при старте и раз в 15 мин — колл-менеджеру «Связаться»,
   // консультанту магазина «Убрать отложку» (кнопка «Отложка убрана»).

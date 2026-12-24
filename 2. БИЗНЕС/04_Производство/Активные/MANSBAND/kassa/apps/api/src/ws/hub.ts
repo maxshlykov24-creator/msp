@@ -1,3 +1,4 @@
+import { afterCommit } from "../db/index.js";
 import { sessionEnd, type SessionClaims } from "../plugins/auth.js";
 import type { FastifyInstance } from "fastify";
 import type { WebSocket } from "@fastify/websocket";
@@ -22,6 +23,7 @@ export function addClient(ws: WebSocket, role = "") {
 }
 
 export function broadcast<T>(type: WsEventType, payload: T) {
+  if (afterCommit(() => broadcast(type, payload))) return;
   const event: WsEvent<T> = { type, at: new Date().toISOString(), payload };
   const data = JSON.stringify(event);
   for (const [ws, role] of clients) {

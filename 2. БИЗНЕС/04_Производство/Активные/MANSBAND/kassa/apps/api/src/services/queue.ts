@@ -7,6 +7,7 @@ import { db } from "../db/index.js";
 import { accountBalances, expenses, queue, queuePayouts, sary, tasks, deals as dealsTable, certificates, ledger, auditLog, idempotencyKeys, dealItemState } from "../db/schema.js";
 import type { AccountBalance, Deal, Expense, ExpenseSplit, QueueItem, SaryPayout } from "@kassa/shared";
 import { canCancelMoney, isTestDeal, paymentKindOf, findPaymentMethod } from "@kassa/shared";
+import { localMode } from "../env.js";
 import { withOperationLock } from "../lib/idempotency.js";
 import type { AuditActor } from "./audit.js";
 import { broadcast } from "../ws/hub.js";
@@ -140,6 +141,11 @@ export async function issueQueue(
       issuedBy: input.by,
       note: input.note ?? null,
     }).returning();
+    if (localMode() && current.dealNumber>0 && (current.metadata as Record<string,unknown>)?.source!=="money_cancellation" &&
+        ["change","tips","refund"].includes(current.kind)) {
+      await tx.insert(ledger).values({dealNumber:current.dealNumber,methodId:input.methodId,
+        kind:current.kind+"_out",amount:-amount,idempotencyKey:"queue:"+payout!.id,createdBy:input.by});
+    }
     if ((current.metadata as Record<string,unknown>)?.source === "money_cancellation") {
       if (!findPaymentMethod(input.methodId) || paymentKindOf(input.methodId) === "certificate") throw Object.assign(new Error("Выберите денежный способ возврата"), {statusCode:400});
       await tx.insert(ledger).values({dealNumber:current.dealNumber,methodId:input.methodId,
@@ -156,7 +162,7 @@ export async function issueQueue(
         issuedBy: input.by,
         issueMethod: input.methodId,
         issueAccount: input.methodId,
-        metadata: (current.metadata as Record<string, unknown>)?.source === "money_cancellation" ? {...(current.metadata as Record<string,unknown>),financialSyncError:"Документ МойСклад ещё не подтверждён"} : input.metadata ?? current.metadata ?? undefined,
+        metadata: (current.metadata as Record<string, unknown>)?.source === "money_cancellation" ? {...(current.metadata as Record<string,unknown>),financialSyncError:localMode()?null:"Документ МойСклад ещё не подтверждён"} : input.metadata ?? current.metadata ?? undefined,
       })
       .where(eq(queue.id, id))
       .returning();
@@ -311,6 +317,10 @@ export async function reopenQueue(id: string, by: string): Promise<QueueItem | n
     }
 
     const payouts = await tx.select().from(queuePayouts).where(eq(queuePayouts.queueId, id));
+    if(localMode() && current.kind==="invoice_check"){
+      const [payment]=await tx.select({id:ledger.id}).from(ledger).where(and(eq(ledger.dealNumber,current.dealNumber),eq(ledger.kind,"account"))).limit(1);
+      if(payment)throw Object.assign(new Error("Платёж по счёту уже проведён. Нужна отдельная корректировка."),{statusCode:409});
+    }
     if (payouts.length || current.issuedAmount > 0) {
       throw Object.assign(new Error("Выплата уже записана. Нужна отдельная корректировка, история выплат сохраняется."), { statusCode: 409 });
     }
@@ -704,7 +714,7 @@ async function refundableLimit(tx: FinanceTransaction, deal: Deal) {
   const outgoing=await tx.select().from(ledger).where(and(eq(ledger.dealNumber,number),sql`${ledger.amount}<0`));
   const cashPaid=deal.payments.filter(p=>paymentKindOf(p.methodId)!=="certificate").reduce((s,p)=>s+Math.round(p.amount*100),0);
   const incoming=await tx.select().from(ledger).where(and(eq(ledger.dealNumber,number),sql`${ledger.amount}>0 and ${ledger.kind} in ('cash','card','account')`));
-  if(incoming.reduce((s,p)=>s+p.amount,0)!==cashPaid || incoming.some(p=>!p.msPaymentId))throw Object.assign(new Error(`Заявка №${number}: ожидаемый приход ${cashPaid/100} ₽, по журналу ${incoming.reduce((sum,p)=>sum+p.amount,0)/100} ₽. Сверьте входящий документ МойСклад.`),{statusCode:409});
+  if(incoming.reduce((s,p)=>s+p.amount,0)!==cashPaid || (!localMode() && incoming.some(p=>!p.msPaymentId)))throw Object.assign(new Error(`Заявка №${number}: ожидаемый приход ${cashPaid/100} ₽, по журналу ${incoming.reduce((sum,p)=>sum+p.amount,0)/100} ₽. Сверьте строки оплаты и журнал кассы.`),{statusCode:409});
   const paid=Math.min(Math.round(deal.paid*100),cashPaid);
   // Сдача/чаевые остаются отдельными обязательствами, их нельзя выдать дважды.
   const reservedChange=Math.max(0,Math.round((deal.paid-Math.max(0,deal.total))*100));

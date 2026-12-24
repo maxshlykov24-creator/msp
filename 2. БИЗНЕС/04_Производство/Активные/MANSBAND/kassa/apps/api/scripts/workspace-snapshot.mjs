@@ -160,7 +160,7 @@ async function build(tx) {
       kind: d.kind,
       amount: cents(d.total),
       items,
-      shipped: !!d.msDemandId,
+      shipped: !!(d.localPostedAt || d.msDemandId),
     });
   }
   const movements = [],

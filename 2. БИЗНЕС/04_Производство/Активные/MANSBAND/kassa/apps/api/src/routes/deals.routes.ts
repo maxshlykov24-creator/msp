@@ -1,3 +1,6 @@
+import { localMode } from "../env.js";
+import { broadcast } from "../ws/hub.js";
+import { atomic, sql as localSql } from "../db/index.js";
 import { checkedSurchargeItems } from "../services/suitPricing.js";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
@@ -286,7 +289,7 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
     const idempotencyKey = raw.idempotencyKey ?? raw.id!;
     const requested = raw as unknown as Omit<Deal, "number" | "createdAt">;
     requested.id = raw.id ?? idempotencyKey;
-    for (const field of ["amoLeadId", "msOrderId", "msDemandId", "paymentStatus", "syncStatus", "syncError", "amoEditOutbox", "history", "completedAt", "financialSyncRequired", "photoAttached"] as const) delete requested[field];
+    for (const field of ["amoLeadId", "localPostedAt", "crmState", "msOrderId", "msDemandId", "paymentStatus", "syncStatus", "syncError", "amoEditOutbox", "history", "completedAt", "financialSyncRequired", "photoAttached"] as const) delete requested[field];
     if (req.user.role !== "admin") delete requested.isTest;
     requested.subtotal = requested.items.reduce((sum, i) => sum + i.price * i.qty, 0);
     const extras = requested.suitSurcharge == null || requested.kind === "exchange" ? 0
@@ -302,7 +305,7 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
       if (until) requested.reservedUntil = until;
     }
     const background = (req.query as {background?:string}).background === "1";
-    if (background) {
+    if (background || localMode()) {
       const prior = await savedByKey(idempotencyKey,req.user.sub);
       if (prior) return prior;
       const invalid = financialDealError(requested as Deal, photos?.length ?? 0);
@@ -317,6 +320,29 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
     const fulfillNow = (requested.stage === "Успех" || (requested.kind === "company" && requested.stage === "Товар выдан" && requested.issued === true))
       && (requested.total <= 0 || requested.paid >= requested.total) && FULFILLABLE.has(requested.kind)
       && (requested.kind !== "company" || requested.issued === true);
+    if(localMode()) {
+      const result=await atomic(async()=>{
+        const {deal,duplicate}=await deals.reserveServerDeal({...requested,createdAt},idempotencyKey,{
+          checkoutUserId:req.user.sub,checkoutDay,
+          saveJob:{actorId:req.user.sub,who:req.user.name,role:req.user.role,photos:[],fulfill:fulfillNow}
+        });
+        if(duplicate){
+          const owned=await savedByKey(idempotencyKey,req.user.sub);
+          if(!owned) throw Object.assign(new Error("Ключ сохранения уже занят"),{statusCode:409});
+          return {saved:owned,duplicate};
+        }
+        const saved=await sale.postLocal(deal,req.user.name,photos??[]);
+        await localSql`update deal_save_jobs set state='done' where deal_number=${deal.number}`;
+        await appendAudit({actor:{id:req.user.sub,name:req.user.name,role:req.user.role},
+          action:"deal.created",entityType:"deal",entityId:String(deal.number),after:saved});
+        return {saved,duplicate};
+      });
+      if(!result.duplicate && !result.saved.isTest){
+        broadcast("deal.created",{number:result.saved.number});
+        void notifyDeal(result.saved,result.saved.stage==="Успех"?"success":"created").catch(()=>{});
+      }
+      return result.saved;
+    }
     const reserved = await deals.reserveServerDeal({ ...requested, createdAt }, idempotencyKey, {
       checkoutUserId: req.user.sub, checkoutDay,
       saveJob: background ? {actorId:req.user.sub, who:req.user.name, role:req.user.role, photos:photos ?? [], fulfill:fulfillNow} : undefined
@@ -391,14 +417,14 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
       }
       const editError = completedDealEditError(existing.stage, req.user.role, parsed.data.reason);
       if (editError) return reply.code(editError.status).send({ message: editError.message });
-      if (existing.msOrderId || existing.msDemandId) {
+      if (existing.localPostedAt || existing.msOrderId || existing.msDemandId) {
         const financialFields = ["items", "checkDiscount", "saryBonus", "atelierAmount", "deliveryAmount", "suitSurcharge", "tips", "tipsPayouts", "changePayouts", "returnPayouts", "linkedDealNumber"] as const;
         if (financialFields.some(key => key in parsed.data && !isDeepStrictEqual((parsed.data as Partial<Deal>)[key], existing[key]))) {
-          return reply.code(409).send({ message: "Товары, скидки и выплаты уже проведены в МойСклад. Для изменения нужна отдельная корректировка или возврат." });
+          return reply.code(409).send({ message: "Товары, скидки и выплаты уже проведены. Для изменения нужна отдельная корректировка или возврат." });
         }
       }
       const historicalClosed = ["Успех", "Провал", "Не слив"].includes(existing.stage) && existing.suitSurcharge == null && parsed.data.suitSurcharge == null;
-      if (!historicalClosed && !existing.msOrderId && !existing.msDemandId && (parsed.data.items || parsed.data.suitSurcharge !== undefined)) {
+      if (!historicalClosed && !existing.localPostedAt && !existing.msOrderId && !existing.msDemandId && (parsed.data.items || parsed.data.suitSurcharge !== undefined)) {
         const amount = parsed.data.suitSurcharge === undefined ? existing.suitSurcharge : parsed.data.suitSurcharge;
         parsed.data.items = await checkedSurchargeItems(existing.kind, parsed.data.items ?? existing.items, amount);
       }
@@ -710,6 +736,12 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
       const { ref } = req.params as { ref: string };
       const deal = await openDeal(ref, req.user.role);
       if (!deal) return reply.code(404).send({ message: "Заявка не найдена" });
+      if(localMode()) {
+        const [job]=await localSql`update local_crm_queue set due=now() where deal_number=${deal.number}
+          and state='pending' returning deal_number`;
+        if (!job) return reply.code(409).send({message:"Нужна сверка. Повторное проведение отключено."});
+        return reply.code(202).send(deal);
+      }
       const pendingJob = await jobState(deal.number);
       if (pendingJob === "failed" || pendingJob === "pending") {
         await retrySave(deal.number);

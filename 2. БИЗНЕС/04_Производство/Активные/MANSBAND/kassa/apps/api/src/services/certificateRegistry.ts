@@ -95,7 +95,8 @@ async function claimNumber(tx:RegistryTx,sourceKey:string,preferred?:string,buye
       const held=await tx.execute(sql`SELECT * FROM certificate_numbers WHERE number=${requested} FOR UPDATE`);
       if (held.length) {
         const [financial]=await tx.select().from(certificates).where(sql`${certificates.number}=${requested}`);
-        if (!financial || !buyerDealNumber || financial.buyerDealNumber!==buyerDealNumber || held[0]!.source_key) {
+        const promote = sourceKey.startsWith("amo:") && String(held[0]!.source_key).startsWith("local:");
+        if (!financial || !buyerDealNumber || financial.buyerDealNumber!==buyerDealNumber || (held[0]!.source_key && !promote)) {
           throw new Error("Номер сертификата занят или требует сверки; новый автоматически не выдаётся");
         }
         await tx.execute(sql`UPDATE certificate_numbers SET source_key=${sourceKey} WHERE number=${requested}`);

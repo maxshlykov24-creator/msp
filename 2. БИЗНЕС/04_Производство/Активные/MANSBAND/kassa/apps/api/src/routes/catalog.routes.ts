@@ -8,6 +8,7 @@ import {
   saleAccessories,
   searchCatalog,
 } from "../services/catalog.js";
+import { localMode } from "../env.js";
 import * as ms from "../clients/ms.js";
 import { getMsRef } from "../services/bootstrap.js";
 import { appendSystemAudit } from "../services/audit.js";
@@ -77,6 +78,7 @@ export default async function catalogRoutes(app: FastifyInstance) {
   // Список шаблонов этикеток/ценников из МойСклад (кэш на процесс).
   let templatesCache: { at: number; rows: Awaited<ReturnType<typeof ms.listLabelTemplates>> } | null = null;
   app.get("/catalog/label-templates", { preHandler: [app.authenticate] }, async () => {
+    if(localMode())return [{id:"local",name:"Бирка 58 × 40 мм",templateType:"local"}];
     if (!templatesCache || Date.now() - templatesCache.at > 10 * 60_000) {
       templatesCache = { at: Date.now(), rows: await ms.listLabelTemplates() };
     }
@@ -90,6 +92,12 @@ export default async function catalogRoutes(app: FastifyInstance) {
     if (!productId?.trim()) return reply.code(400).send({ message: "Нет productId" });
     const body = (req.body ?? {}) as { templateId?: string; count?: number };
 
+    if(localMode()){
+      const {localLabel}=await import("../services/localLabel.js");
+      const pdf=await localLabel(productId.trim(),body.count??1);
+      await appendSystemAudit({action:"label_printed",entityType:"product",entityId:productId.trim(),metadata:{source:"local"}});
+      return reply.type("application/pdf").send(pdf);
+    }
     const assortment = await resolveAssortment(productId.trim());
     if (!assortment) return reply.code(404).send({ message: "Позиция не найдена в каталоге" });
     const entityType = assortment.type === "variant" ? "variant" : "product";

@@ -132,7 +132,7 @@ async function applyAmoLeadStatusEventLocked(event: LeadStatusEvent): Promise<{
   const pipelineAllowed = allowedAmoPipeline(lead.pipeline_id);
   const stage = lead.status_id ? await deals.stageNameByStatusId(lead.status_id, lead.pipeline_id) : null;
   const deal = pipelineAllowed ? await deals.getByAmoLeadId(lead.id) : null;
-  if (deal?.syncStatus === "pending") return { skipped: "checkout_pending", tasks:false };
+  if (deal?.crmState==="pending" || deal?.crmState==="review" || deal?.syncStatus === "pending") return { skipped: "checkout_pending", tasks:false };
   const typed = readTypedLead(lead);
   if (deal) assertTypedBinding(typed, deal);
   const decision = planAmoStatus({

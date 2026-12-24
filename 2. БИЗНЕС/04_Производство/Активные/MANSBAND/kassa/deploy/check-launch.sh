@@ -53,7 +53,13 @@ if [ -f "${REMOTE_DIR}/.env" ]; then
   perms="$(stat -c '%a' "${REMOTE_DIR}/.env" 2>/dev/null || echo '?')"
   [ "$perms" = "600" ] && ok ".env с правами 600" || warn ".env с правами $perms, лучше chmod 600"
   # Токены amoCRM и МойСклад светились в переписке — после запуска обязателен перевыпуск.
-  for key in AMOCRM_LONG_LIVED_TOKEN MOYSKLAD_API_TOKEN JWT_SECRET WEBHOOK_SECRET POSTGRES_PASSWORD; do
+  keys="AMOCRM_LONG_LIVED_TOKEN JWT_SECRET WEBHOOK_SECRET POSTGRES_PASSWORD"
+  if ! grep -Eq '^KASSA_MODE="?local"?$' "${REMOTE_DIR}/.env"; then
+    keys="$keys MOYSKLAD_API_TOKEN"
+  elif grep -Eq '^MS_IMPORT_ENABLED="?true"?$' "${REMOTE_DIR}/.env" && ! grep -Eq '^MOYSKLAD_API_TOKEN=.{20,}' "${REMOTE_DIR}/.env"; then
+    warn "Автозагрузка недоступна. Касса продолжит работать локально"
+  fi
+  for key in $keys; do
     val="$(grep -E "^${key}=" "${REMOTE_DIR}/.env" | head -1 | cut -d= -f2- | tr -d '"')"
     if [ -z "$val" ]; then
       bad "$key пуст"

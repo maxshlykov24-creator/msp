@@ -234,7 +234,7 @@ export function isKassaWeekSuccess(sale, from, to) {
   if (typeof sale.id === "string" && sale.id.startsWith("amo-")) {
     const paid = sale.paid ?? 0;
     const paidLine = (sale.payments ?? []).some((payment) => payment.amount > 0);
-    if (paid <= 0 && !paidLine && !sale.msOrderId && !sale.msDemandId) return false;
+    if (paid <= 0 && !paidLine && !sale.localPostedAt && !sale.msOrderId && !sale.msDemandId) return false;
   }
   const success = sale.stage === "Успех" || (sale.kind === "company" && sale.stage === "Товар выдан" && sale.issued === true);
   if (!success) return false;

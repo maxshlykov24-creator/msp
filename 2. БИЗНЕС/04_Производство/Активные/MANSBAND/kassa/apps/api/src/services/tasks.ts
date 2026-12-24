@@ -14,6 +14,9 @@ import {
   taskTitle,
   isObsoleteStageTask,
 } from "@kassa/shared";
+import { atomic } from "../db/index.js";
+import { localMode } from "../env.js";
+import { postTransfer } from "./localOperations.js";
 import * as ms from "../clients/ms.js";
 import { getMsRef } from "./bootstrap.js";
 import { lookupBarcode, refreshReceiptStock, productCodesByMsIds, productNamesByMsIds, resolveAssortment } from "./catalog.js";
@@ -283,7 +286,7 @@ async function taskOperation<T>(id:string,fn:()=>Promise<T>) {
 }
 
 export async function completeTask(id: string, by: string, receipt?: ReceiptInput): Promise<Task | null> {
-  return taskOperation(id, () => completeTaskLocked(id,by,receipt));
+  return taskOperation(id, () => localMode()?atomic(()=>completeTaskLocked(id,by,receipt)):completeTaskLocked(id,by,receipt));
 }
 async function completeTaskLocked(id:string,by:string,receipt?:ReceiptInput): Promise<Task | null> {
   const [current] = await db.select().from(tasks).where(eq(tasks.id, id)).limit(1);
@@ -316,7 +319,7 @@ async function completeTaskLocked(id:string,by:string,receipt?:ReceiptInput): Pr
 
   if (current.kind === "movement_accept") {
     const accepted = await acceptMovement(current, by, receipt);
-    if (accepted.status === "done") await taskFlow.onTaskCompleted(accepted, by).catch(() => {});
+    if (accepted.status === "done") await taskFlow.onTaskCompleted(accepted, by).catch(e => {if(localMode())throw e;});
     return accepted;
   }
 
@@ -343,7 +346,7 @@ async function completeTaskLocked(id:string,by:string,receipt?:ReceiptInput): Pr
   if (!row) return null;
 
   const task = toTask(row);
-  await taskFlow.onTaskCompleted(task, by).catch(() => {});
+  await taskFlow.onTaskCompleted(task, by).catch(e=>{if(localMode())throw e;});
   return task;
 }
 
@@ -368,7 +371,7 @@ async function reopenTaskLocked(id:string,by:string): Promise<Task | null> {
   }
 
   const meta = (current.metadata as MovementMeta | null) ?? {};
-  if (current.kind === "movement_accept" && meta.msMovementId) {
+  if (current.kind === "movement_accept" && (meta.msMovementId || meta.localMovementId)) {
     throw new Error("Приёмка уже проведена в МойСклад — отменить выполнение нельзя");
   }
 
@@ -611,7 +614,7 @@ async function acceptMovement(row: TaskRow, by: string, input?:ReceiptInput): Pr
   const source = refs.find((r) => r.msId === meta.fromStoreMsId)?.payload as ms.MsRow | undefined;
   const target = refs.find((r) => r.msId === meta.toStoreMsId)?.payload as ms.MsRow | undefined;
   const org = await getMsRef("organization", "default");
-  if (!source || !target || !org) throw new Error("Не найдены организация или склады МойСклад");
+  if (!source || !target || (!localMode() && !org)) throw new Error("Не найдены склады или организация");
 
   if (input && meta.receipts?.[input.operationId]) return toTask(row);
   if (meta.activeReceipt && input && meta.activeReceipt.operationId!==input.operationId) throw new Error("Предыдущая приёмка уже отправлена. Обновите задачу для сверки");
@@ -628,6 +631,7 @@ async function acceptMovement(row: TaskRow, by: string, input?:ReceiptInput): Pr
     if (!qty) continue;
     if (!meta.scans?.[item.productId] || qty > item.quantity - (received[item.productId] ?? 0)) throw new Error("Проверьте скан позиции и фактическое количество");
     received[item.productId] = (received[item.productId] ?? 0)+qty;
+    if(localMode())continue;
     const assortment = await resolveAssortment(item.productId);
     if (!assortment) throw new Error(`Товар ${item.productId} не найден в каталоге`);
     positions.push({
@@ -639,10 +643,10 @@ async function acceptMovement(row: TaskRow, by: string, input?:ReceiptInput): Pr
   }
   if (!meta.activeReceipt) await db.update(tasks).set({metadata:{...meta,activeReceipt:batch}}).where(eq(tasks.id,row.id));
   const code = "kassa-move-"+row.id+"-"+batch.version;
-  const previous = await ms.moveByExternalCode(code);
+  const previous = localMode() ? await postTransfer(code,meta.fromStoreMsId,meta.toStoreMsId,batch.quantities,by,row.dealNumber??undefined) : await ms.moveByExternalCode(code);
   const movement = previous ?? (await withIdempotency(code,"ms",()=>ms.createMove({
     externalCode:code,
-    organization: org.meta,
+    organization: org!.meta,
     sourceStore: source.meta,
     targetStore: target.meta,
     positions,
@@ -651,7 +655,7 @@ async function acceptMovement(row: TaskRow, by: string, input?:ReceiptInput): Pr
   await refreshReceiptStock(Object.keys(batch.quantities),[meta.fromStoreMsId,meta.toStoreMsId]);
   const done = movePositions.every(p=>received[p.productId] === p.quantity);
   const receiptMeta:MovementMeta = {...meta,received,scans:{},scanEvents:{},receiptVersion:batch.version+1,
-    receipts:{...meta.receipts,[batch.operationId]:movement.id}, msMovementId:movement.id};
+    receipts:{...meta.receipts,[batch.operationId]:movement.id}, ...(localMode()?{localMovementId:movement.id,local:true}:{msMovementId:movement.id})};
   delete receiptMeta.activeReceipt;
   if (!done) receiptMeta.discrepancy = {responsible:meta.sentBy, at:new Date().toISOString()};
   else delete receiptMeta.discrepancy;
@@ -684,6 +688,16 @@ export async function closeMovementLoss(id:string,lossId:string,by:string) {
       throw new Error("Нет открытого расхождения для сверки");
     const [used]=await db.select({id:tasks.id}).from(tasks).where(sql`${tasks.metadata}->>'lossId'=${lossId}`).limit(1);
     if(used) throw new Error("Это списание уже учтено");
+    if(localMode())return atomic(async()=>{
+      if(lossId!==id)throw new Error("Обновите задачу и подтвердите локальное списание");
+      if(!meta.fromStoreMsId)throw new Error("Не определён склад");
+      const outstanding=Object.fromEntries(movementPositions(meta.positions).map(p=>[p.productId,p.quantity-(meta.received?.[p.productId]??0)] as const).filter(([,n])=>n>0));
+      if(!Object.keys(outstanding).length) throw new Error("Нет недостачи");
+      await postTransfer("loss:"+id,meta.fromStoreMsId,undefined,outstanding,by,row.dealNumber??undefined);
+      const next:MovementMeta={...meta,lossId,lossConfirmedBy:by};delete next.discrepancy;
+      const [done]=await db.update(tasks).set({status:"done",metadata:next,completedAt:new Date(),completedBy:by}).where(eq(tasks.id,id)).returning();
+      return toTask(done!);
+    });
     const {doc,positions}=await ms.readMovementLoss(lossId);
     const org=await getMsRef("organization","default");
     if(!doc.applicable || !org || doc.organization?.meta.href!==org.meta.href ||
@@ -768,7 +782,7 @@ export async function createMovement(input: {
     const refs = await tx.select().from(msRefs).where(eq(msRefs.kind, "store"));
     const source = refs.find((r) => r.msId === input.fromStoreMsId);
     const target = refs.find((r) => r.msId === input.toStoreMsId);
-    if (!source || !target) throw new Error("Не найдены склады МойСклад");
+    if (!source || !target || source.msId===target.msId) throw new Error("Проверьте склады отправления и назначения");
 
     // Перемещение с центрального склада ведёт логист, из магазина — консультант
     // магазина-источника (п.15). Ответственность всегда на источнике.

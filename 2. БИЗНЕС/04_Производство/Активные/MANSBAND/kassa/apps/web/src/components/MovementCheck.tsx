@@ -7,7 +7,7 @@ import { positionsFromTaskMeta, routeFromTaskMeta, type TaskDetailModel } from "
 
 type Counts = Record<string,number>;
 type Receipt = {operationId:string; version:number; quantities:Counts};
-type Progress = { scans?:Counts; received?:Counts; receiptVersion?:number; activeReceipt?:Receipt; discrepancy?:{responsible?:string} };
+type Progress = { local?:boolean; scans?:Counts; received?:Counts; receiptVersion?:number; activeReceipt?:Receipt; discrepancy?:{responsible?:string} };
 
 export function MovementCheck({initial,onClose}:{initial:TaskDetailModel;onClose:()=>void}) {
   const {user}=useAuth();
@@ -85,14 +85,14 @@ export function MovementCheck({initial,onClose}:{initial:TaskDetailModel;onClose
     <h2 className="text-lg font-bold">{receive?"Приёмка":"Отправка"} · {route.from} → {route.to}</h2>
     {meta.discrepancy && <p className="text-amber-300">Открыто расхождение. Ответственный: {meta.discrepancy.responsible || "отправитель"}</p>}
     {meta.discrepancy && !meta.activeReceipt && ["admin","rop"].includes(user?.role??"") && <details>
-      <summary>Сверить проведённое списание</summary>
-      <label>ID документа МойСклад<input className="input" value={loss} onChange={e=>setLoss(e.target.value)}/></label>
-      <Button disabled={busy || !loss.trim()} onClick={async()=>{
+      <summary>{meta.local?"Списать подтверждённую недостачу":"Сверить проведённое списание"}</summary>
+      {!meta.local && <label>ID документа МойСклад<input className="input" value={loss} onChange={e=>setLoss(e.target.value)}/></label>}
+      <Button disabled={busy || (!meta.local && !loss.trim())} onClick={async()=>{
         setBusy(true);
-        try { const result=await api.post<TaskDetailModel>("/tasks/"+task.id+"/loss",{document:loss.trim()});
+        try { const result=await api.post<TaskDetailModel>("/tasks/"+task.id+"/loss",{document:meta.local?task.id:loss.trim()});
           setTask(result);window.dispatchEvent(new Event("kassa:tasks"));onClose();
         } catch(e) {setError((e as Error).message);} finally {setBusy(false);}
-      }}>Сверить и закрыть расхождение</Button></details>}
+      }}>{meta.local?"Подтвердить списание":"Сверить и закрыть расхождение"}</Button></details>}
     {lines.map(([id,p])=><div key={id} className="rounded border border-ink-700 px-3 py-2">
       <strong>{p.name}</strong>
       <div>{receive ? "Принято "+(meta.received?.[id] ?? 0)+" из "+p.qty : "Отсканировано "+(meta.scans?.[id] ?? 0)+" из "+p.qty}</div>

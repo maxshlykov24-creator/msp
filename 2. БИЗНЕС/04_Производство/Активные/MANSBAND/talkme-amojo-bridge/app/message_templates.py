@@ -1212,6 +1212,69 @@ def native_conversation_changed(c, lead_id, route, stamp):
                for e in events for v in e.get("value_after") or [])
 
 
+def meeting_identities(job, route):
+    contact = (job.snapshot or {}).get("verified_contact")
+    if contact:
+        yield digest(["contact", str(contact)])
+    if route.get("chat_hash"):
+        yield digest(["native", route["transport"], route["chat_hash"]])
+    for field in ("phone", "chatId"):
+        address = recipient_hash(field, (route.get("recipient") or {}).get(field))
+        if address:
+            yield digest([route.get("channelId"), route["transport"], address])
+
+
+def reserve_meeting_send(db, job, route, lead):
+    """Commit identity claims with the inflight attempt, before contacting a provider."""
+    from sqlalchemy.exc import IntegrityError
+    from app.reservation_reminders import primary_contact
+    contact = (job.snapshot or {}).get("verified_contact")
+    if contact and primary_contact(lead) != contact:
+        raise ValueError("Контакт встречи изменился")
+    identities = set(meeting_identities(job, route))
+    if not identities:
+        raise ValueError("Нет подтверждённого получателя встречи")
+    shop = (job.snapshot or {}).get("meeting_store")
+    body = body_hash(job.rendered)
+    # Older workers left attempts without claims. A callback cannot prove two sends.
+    peers = select(Job, Attempt).join(Attempt, Job.id == Attempt.job_id).where(
+        Job.id != job.id, Job.rule_id == job.rule_id, Job.occurrence == job.occurrence,
+        Attempt.state.notin_(["error", "skipped"]))
+    for other, attempt in db.execute(peers):
+        other_shop = (other.snapshot or {}).get("meeting_store")
+        if shop and other_shop and shop != other_shop:
+            continue
+        plan = other.plan or []
+        used = plan[attempt.position] if 0 <= attempt.position < len(plan) else {}
+        if body_hash(other.rendered) == body and identities.intersection(meeting_identities(other, used)):
+            return False
+    # A unique primary key closes the race between two workers on different leads.
+    keys = sorted(digest([job.rule_id, job.occurrence, shop, body, key]) for key in identities)
+    class Duplicate(Exception):
+        pass
+    try:
+        with db.begin_nested():
+            for key in keys:
+                name = "meeting-" + key
+                claim = db.get(Operation, name, with_for_update=True)
+                if claim is None:
+                    db.add(Operation(id=name, digest=key, state="claimed", result={"job":job.id}))
+                    db.flush()
+                elif claim.result.get("job") != job.id:
+                    owner = db.get(Job, claim.result["job"])
+                    if not owner or owner.state != "failed" or db.scalar(select(Attempt.id).where(
+                            Attempt.job_id == owner.id, Attempt.state.notin_(["error", "skipped"])).limit(1)):
+                        raise Duplicate()
+                    claim.result = {"job":job.id}
+    except Duplicate:
+        return False
+    except IntegrityError:
+        if not any((op := db.get(Operation, "meeting-" + key)) and op.result.get("job") != job.id for key in keys):
+            raise
+        return False
+    return True
+
+
 def send(db,j,c,stamp):
     if j.state not in ("ready", "blocked"): return
     from app.reservation_reminders import MSK, ReminderSettings, REJECTED
@@ -1286,6 +1349,8 @@ def send(db,j,c,stamp):
             if j.rule_id in CALENDAR_RULES:
                 from app.reservation_reminders import primary_contact
                 j.snapshot["verified_contact"] = primary_contact(lead)
+                if j.rule_id in MEETING_RULES:
+                    j.snapshot["meeting_store"] = [v.get("enum_id") for v in entries(lead, 3158921)]
             db.commit()
         if not j.rendered.strip():
             raise ValueError("Пустой текст сообщения: требуется проверка шаблона")
@@ -1371,6 +1436,10 @@ def send(db,j,c,stamp):
                         raise ValueError("instagram_preflight_changed")
                     bot_id = config["bot"]
             if apply_confirmed_copy(db, j, c): return
+            if available and j.rule_id in MEETING_RULES and not reserve_meeting_send(db, j, route, fresh):
+                j.state, j.reason = "cancelled", "duplicate_meeting"
+                db.commit()
+                return
             a=prior or Attempt(job_id=j.id,position=pos,transport=route["transport"],crm_id=f"rule-{j.id}-{pos}-{uuid.uuid4().hex}")
             a.state="inflight" if available else "skipped"
             if not available:a.reason=native_skip or ("no_recipient" if not route["recipient"] else "inactive_channel")

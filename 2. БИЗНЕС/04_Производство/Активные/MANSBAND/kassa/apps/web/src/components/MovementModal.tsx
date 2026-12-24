@@ -119,6 +119,7 @@ export function MovementModal({
     name: string;
     loading: boolean;
     error?: string;
+    preliminary?:boolean;
     warehouses?: WarehouseStockLine[];
   } | null>(null);
 
@@ -264,7 +265,7 @@ export function MovementModal({
         addProduct(rows[0]!);
         flash(`Добавлено: ${rows[0]!.name}`);
       } else if (rows.length > 1) {
-        flash("Один штрихкод у нескольких карточек. Сверьте этикетку в МойСклад.");
+        flash("Один штрихкод у нескольких карточек. Сверьте этикетку с карточкой товара.");
       } else {
         flash(`Товар со штрихкодом «${code}» не найден в каталоге`);
       }
@@ -292,14 +293,14 @@ export function MovementModal({
       if (!knownStock.current.has(item.productId)) void api.get<{warehouses: WarehouseStockLine[]}>(url + "?cache=1").then(data => {
         if (request === stockSequence.current) setStockFor(prev => prev?.loading ? {...prev, warehouses:data.warehouses} : prev);
       }).catch(() => {});
-      const data = await api.get<{ warehouses: WarehouseStockLine[] }>(url);
+      const data = await api.get<{ preliminary?:boolean; warehouses: WarehouseStockLine[] }>(url);
       if (request !== stockSequence.current) return;
       knownStock.current.set(item.productId, data.warehouses);
       setStockFor({
         productId: item.productId,
         name: item.name,
         loading: false,
-        warehouses: data.warehouses ?? [],
+        preliminary:data.preliminary, warehouses: data.warehouses ?? [],
       });
     } catch {
       if (request === stockSequence.current) setStockFor(prev => prev && {...prev, loading:false, error:"Не удалось уточнить остатки"});
@@ -346,7 +347,7 @@ export function MovementModal({
           const fromStoreMsId = warehouseId(from);
           const toStoreMsId = warehouseId(target);
           if (!fromStoreMsId || !toStoreMsId) {
-            setError("Не найдены склады МойСклад — обновите справочники");
+            setError("Не найдены склады — обновите справочники");
             return;
           }
           const contents = positions.map(p => [p.productId,p.quantity]).sort();
@@ -638,7 +639,7 @@ export function MovementModal({
               </tbody>
             </table>
             <p className="hint-only mt-3 text-[12px] text-mute">
-              Доступно = остаток − резерв. Склады с МойСклад. СДЭК касса считает сама: товар в доставке клиенту, это не «В пути» между своими складами.
+              Доступно = остаток − резерв. {stockFor.preliminary && "До инвентаризации остатки предварительные."} СДЭК касса считает сама: товар в доставке клиенту, это не «В пути» между своими складами.
             </p>
           </div>
         )}

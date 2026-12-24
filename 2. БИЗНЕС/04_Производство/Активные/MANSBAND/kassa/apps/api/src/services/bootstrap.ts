@@ -291,6 +291,7 @@ export async function getWritebackFieldIds(): Promise<{
 // ── Синк meta МойСклад (организация/склады/контрагент/счёт) ──────────
 
 export async function syncMsRefs(): Promise<void> {
+  if (localMode()) return;
   const orgs = await ms.getOrganizations();
   const org = orgs.find((o) => o.name === MS_ORGANIZATION_NAME) ?? orgs[0];
   if (org) {
@@ -362,9 +363,12 @@ export async function getWarehouseForStore(store: string): Promise<ms.MsRow | nu
  * Дерево групп товаров из МойСклад — эталон иерархии категорий (подтверждено 31.07.2026).
  * Переименовали группу в МС — касса подхватит на следующем синке.
  */
-export async function syncProductFolders(): Promise<{ folders: number }> {
+import { atomic } from "../db/index.js";
+import { localMode, importEnabled } from "../env.js";
+
+export async function syncProductFolders(pages=ms.iterateProductFolders()): Promise<{ folders: number }> {
   let count = 0;
-  for await (const batch of ms.iterateProductFolders()) {
+  for await (const batch of pages) {
     for (const row of batch) {
       const parentPath = row.pathName?.trim() ?? "";
       const path = parentPath ? `${parentPath}/${row.name}` : row.name;
@@ -433,9 +437,28 @@ function suitFields(row: ms.MsAssortmentRow) {
 }
 
 export async function syncProducts(): Promise<{ products: number }> {
+  if(localMode()) {
+    if(!importEnabled()) return {products:0};
+    const folders=await collect(ms.iterateProductFolders());
+    const rows=await collect(ms.iterateAssortment());
+    if(!folders.length || !rows.length) throw new Error("Каталог загружен не полностью");
+    return atomic(async()=>{
+      await syncProductFolders(stream(folders));
+      return saveAssortment(stream(rows));
+    });
+  }
   await syncProductFolders().catch(() => ({ folders: 0 }));
+  return saveAssortment(ms.iterateAssortment());
+}
+async function collect<T>(pages:AsyncGenerator<T[]>) {
+  const all:T[][]=[];
+  for await(const page of pages) all.push(page);
+  return all;
+}
+async function* stream<T>(batches:T[][]){yield* batches;}
+async function saveAssortment(pages:AsyncGenerator<ms.MsAssortmentRow[]>) {
   let productCount = 0;
-  for await (const batch of ms.iterateAssortment()) {
+  for await (const batch of pages) {
     for (const row of batch) {
       if (row.meta.type !== "product" && row.meta.type !== "variant") continue;
       const barcodes = [...new Set((row.barcodes ?? []).flatMap(item => Object.values(item)).map(code => code.trim()).filter(Boolean))];
@@ -470,7 +493,7 @@ export async function syncProducts(): Promise<{ products: number }> {
           barcodes,
             // Не затираем уже проставленный backfill пустым pathName у variant.
             ...(category ? { category } : {}),
-            price,
+            ...(localMode() && !(price>0) ? {} : {price}),
             ...suit,
             msMetaHref: row.meta.href,
             msType: row.meta.type,
@@ -480,13 +503,15 @@ export async function syncProducts(): Promise<{ products: number }> {
       productCount++;
     }
   }
-  await backfillVariantCategories().catch(() => ({ updated: 0 }));
+  if (localMode()) await backfillVariantCategories();
+  else await backfillVariantCategories().catch(() => ({ updated: 0 }));
   return { products: productCount };
 }
 
 // Синк остатков (без номенклатуры). Лёгкий (только два физических склада шоурумов) —
 // запускается часто (каждые ~10 мин), чтобы остатки в поиске были свежими.
 export async function syncStock(): Promise<{ stock: number }> {
+  if (localMode()) return {stock:0};
   let stockCount = 0;
   // Считаем по всем складам из списка расположений (п.13): шоурумы, центральный,
   // полупарки, ателье, в пути. Выгрузка постраничная — иначе report/stock/bystore
@@ -534,6 +559,7 @@ export async function syncStock(): Promise<{ stock: number }> {
 
 // Обёртка: номенклатура + остатки. Для первичного bootstrap и ручного /admin/sync.
 export async function syncCatalog(): Promise<{ products: number; stock: number }> {
+  if (localMode()) return (await import("./localImport.js")).importCatalog();
   const { products: productCount } = await syncProducts();
   const { stock: stockCount } = await syncStock();
   return { products: productCount, stock: stockCount };
@@ -560,6 +586,7 @@ export async function runBootstrap(
     log("bootstrap: этап «Товар в пути» в воронке Продажи…");
     await ensureInTransitStage();
     await syncAmoMeta(); // повторный синк, чтобы подтянуть id только что созданных полей/этапов
+    if(localMode())return;
     log("bootstrap: резолв meta МойСклад…");
     await syncMsRefs();
     log("bootstrap: синк каталога МойСклад…");

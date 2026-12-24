@@ -19,6 +19,7 @@ import {
   suitFamilyOf,
 } from "@kassa/shared";
 import type { HallSectionId } from "@kassa/shared";
+import { localMode } from "../env.js";
 import * as ms from "../clients/ms.js";
 import { extractIdFromHref } from "./bootstrap.js";
 import { completeAccessoryIds, isSaleAccessory } from "@kassa/shared";
@@ -98,6 +99,7 @@ export async function transitQuantities(ids: string[]) {
 }
 
 export async function refreshReceiptStock(ids:string[], warehouses:string[]) {
+  if(localMode())return;
   for(const id of ids) {
     const item=await resolveAssortment(id);
     if(!item) throw new Error("Позиция приёмки отсутствует в каталоге");
@@ -131,7 +133,7 @@ async function attachStock(rows: ProductRow[], storeName?: string): Promise<Prod
   for (const s of stockRows) {
     const qty = (Number(s.quantity)||0)-(transit.get(s.productMsId+":"+s.warehouseMsId)??0);
     const line = {
-      updatedAt: s.updatedAt.toISOString(), reserveUnknown: true,
+      updatedAt: s.updatedAt.toISOString(), reserveUnknown: !localMode(),
       warehouseMsId: s.warehouseMsId,
       name: s.warehouseName || s.warehouseMsId,
       available: qty,
@@ -433,6 +435,7 @@ export async function getProductStockByWarehouses(
   name: string;
   warehouses: WarehouseStockLine[];
   source: "cache" | "live" | "mixed";
+  preliminary?: boolean;
 }> {
   const productRows = await db.select().from(products).where(eq(products.msId, productMsId)).limit(1);
   const product = productRows[0];
@@ -443,7 +446,7 @@ export async function getProductStockByWarehouses(
   const byId = new Map<string, WarehouseStockLine>();
   for (const s of knownStores) {
     byId.set(s.msId, {
-      unknown: true,
+      unknown: !localMode(),
       warehouseMsId: s.msId,
       name: s.name,
       available: 0,
@@ -459,7 +462,7 @@ export async function getProductStockByWarehouses(
     fromCache = true;
     const qty = Number(s.quantity) || 0;
     byId.set(s.warehouseMsId, {
-      updatedAt: s.updatedAt.toISOString(), reserveUnknown: true,
+      updatedAt: s.updatedAt.toISOString(), reserveUnknown: !localMode(),
       warehouseMsId: s.warehouseMsId,
       name: s.warehouseName || byId.get(s.warehouseMsId)?.name || s.warehouseMsId,
       available: qty,
@@ -469,7 +472,7 @@ export async function getProductStockByWarehouses(
   }
 
   let fromLive = false;
-  if (!opts?.cacheOnly) {
+  if (!localMode() && !opts?.cacheOnly) {
     const report = await withTimeout(
       ms.getStockForProduct(productMsId, assortmentType === "variant" ? "variant" : "product").catch(
         (error) => {
@@ -514,7 +517,7 @@ export async function getProductStockByWarehouses(
   const source: "cache" | "live" | "mixed" =
     fromLive && fromCache ? "mixed" : fromLive ? "live" : "cache";
 
-  return { productId: productMsId, name: productName, warehouses, source };
+  return { productId: productMsId, name: productName, warehouses, source, ...(localMode()?{preliminary:true}:{}) };
 }
 
 export async function resolveAssortment(productMsId: string): Promise<{ href: string; type: string } | null> {

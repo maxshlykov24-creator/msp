@@ -106,7 +106,7 @@ async function applyBasket(d,wanted) {
   });
 }
 const closed = l => [142,143].includes(l.status_id);
-const frozen = d => d.financialSyncRequired || d.msOrderId || d.msDemandId || d.moneyCancellation || d.completedAt ||
+const frozen = d => d.financialSyncRequired || d.localPostedAt || d.msOrderId || d.msDemandId || d.moneyCancellation || d.completedAt ||
   d.paid || d.payments?.length || ["Успех","Провал"].includes(d.stage) ||
   !["sale","company","rental","delivery","deferred","promise"].includes(d.kind);
 function links(id,quantity) {
@@ -158,7 +158,7 @@ async function reconcile(lead){
     d=await deals.getByNumber(d.number);
     if(!d||d.amoLeadId!==lid) throw Error("Изменилась привязка сделки");
     const [activeSave]=await sql`select 1 from deal_save_jobs where deal_number=${d.number} and state='pending' limit 1`;
-    if(activeSave||d.syncStatus==="pending"||d.amoEditOutbox) return hold("Касса ещё сохраняет заказ");
+    if(activeSave||["pending","review"].includes(d.crmState)||d.syncStatus==="pending"||d.amoEditOutbox) return hold("Касса ещё сохраняет заказ");
     if(d.items.some(item=>!map[item.productId] && !(d.kind==="rental" && item.productId==="rent"))) return hold("В заказе есть позиция без соответствия в товарном каталоге кассы");
     const cash=basket(d.items,d.kind), baseline=state.baseline??{};
     if(state.number && state.number!==d.number){

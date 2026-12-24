@@ -1,5 +1,5 @@
 import { HttpClient, HttpError } from "../lib/http.js";
-import { getEnv } from "../env.js";
+import { getEnv, importEnabled, localMode } from "../env.js";
 
 // Клиент МойСклад JSON API 1.2 (Bearer). Касса — единственный, кто пишет в МойСклад:
 // заказ покупателя → отгрузка → входящий платёж, плюс фотофиксации (файлы к документу).
@@ -7,7 +7,14 @@ import { getEnv } from "../env.js";
 const env = getEnv();
 
 const http = new HttpClient({
-  baseUrl: env.MOYSKLAD_API_BASE,
+  baseUrl: env.MOYSKLAD_API_BASE ?? "",
+  beforeRequest(method, path) {
+    if (!localMode()) return;
+    if (!importEnabled() || method !== "GET" ||
+        !/^\/entity\/(?:assortment|productfolder|enter(?:\/[\da-f-]+\/positions)?)(?:\?|$)/i.test(path)) {
+      throw new Error("Касса работает локально. Запрос в МойСклад запрещён");
+    }
+  },
   headers: {
     Authorization: `Bearer ${env.MOYSKLAD_API_TOKEN}`,
     "Content-Type": "application/json",
@@ -35,6 +42,16 @@ export interface MsRow {
 interface MsList<T> {
   meta: { size: number };
   rows: T[];
+}
+
+// Do not accept a truncated list as the complete baseline at cutover.
+function verifyPage<T>(page:MsList<T>,offset:number,limit:number,size?:number) {
+  if(!localMode())return;
+  const expected=page.meta?.size;
+  if(!Number.isSafeInteger(expected) || expected<0 || (size!=null && expected!==size) ||
+      !Array.isArray(page.rows) || page.rows.length!==Math.min(limit,Math.max(0,expected-offset)))
+    throw new Error("Список изменился или получен не полностью. Повторим загрузку.");
+  return expected;
 }
 
 const metaRef = (m: MsMeta) => ({ meta: { href: m.href, type: m.type, mediaType: m.mediaType } });
@@ -100,11 +117,12 @@ export interface MsAssortmentRow extends MsRow {
 
 export async function* iterateAssortment(): AsyncGenerator<MsAssortmentRow[]> {
   const limit = 1000;
-  let offset = 0;
+  let offset = 0, size:number|undefined;
   while (true) {
     const res = await http.get<MsList<MsAssortmentRow>>(
       `/entity/assortment?limit=${limit}&offset=${offset}`
     );
+    size=verifyPage(res,offset,limit,size);
     if (res.rows.length === 0) break;
     yield res.rows;
     offset += res.rows.length;
@@ -117,16 +135,21 @@ export async function* iterateAssortment(): AsyncGenerator<MsAssortmentRow[]> {
  * это дата, когда товар физически появился на складе.
  */
 export interface MsEnterRow extends MsRow {
+  applicable: boolean;
+  updated: string;
+  store: {meta:MsMeta};
+  positions: {meta:{size:number}};
   moment: string;
 }
 
 export async function* iterateEnters(): AsyncGenerator<MsEnterRow[]> {
   const limit = 100;
-  let offset = 0;
+  let offset = 0, size:number|undefined;
   while (true) {
     const res = await http.get<MsList<MsEnterRow>>(
       `/entity/enter?limit=${limit}&offset=${offset}&order=moment,asc`
     );
+    size=verifyPage(res,offset,limit,size);
     if (res.rows.length === 0) break;
     yield res.rows;
     offset += res.rows.length;
@@ -142,11 +165,12 @@ export interface MsEnterPosition {
 
 export async function* iterateEnterPositions(enterId: string): AsyncGenerator<MsEnterPosition[]> {
   const limit = 1000;
-  let offset = 0;
+  let offset = 0, size:number|undefined;
   while (true) {
     const res = await http.get<MsList<MsEnterPosition>>(
       `/entity/enter/${enterId}/positions?limit=${limit}&offset=${offset}`
     );
+    size=verifyPage(res,offset,limit,size);
     if (res.rows.length === 0) break;
     yield res.rows;
     offset += res.rows.length;
@@ -163,11 +187,12 @@ export interface MsProductFolderRow extends MsRow {
 
 export async function* iterateProductFolders(): AsyncGenerator<MsProductFolderRow[]> {
   const limit = 1000;
-  let offset = 0;
+  let offset = 0, size:number|undefined;
   while (true) {
     const res = await http.get<MsList<MsProductFolderRow>>(
       `/entity/productfolder?limit=${limit}&offset=${offset}`
     );
+    size=verifyPage(res,offset,limit,size);
     if (res.rows.length === 0) break;
     yield res.rows;
     offset += res.rows.length;
@@ -485,6 +510,7 @@ export async function printLabels(input: {
   priceType: MsMeta | null;
   count: number;
 }): Promise<Buffer> {
+  if (localMode()) throw new Error("Включена локальная печать");
   const url = `${env.MOYSKLAD_API_BASE}/entity/${input.entityType}/${input.id}/export`;
   const body: Record<string, unknown> = {
     organization: metaRef(input.organization),

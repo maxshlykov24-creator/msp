@@ -18,6 +18,7 @@ import { getAppSettings } from "./settings.js";
 
 /** Даты оприходований из МойСклад в локальную таблицу. Зовётся синком. */
 export async function syncEnterDates(): Promise<{ positions: number }> {
+  if((await import("../env.js")).localMode())return {positions:0};
   const first = new Map<string, Date>();
   const last = new Map<string, Date>();
   for await (const batch of ms.iterateEnters()) {

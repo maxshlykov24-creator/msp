@@ -34,7 +34,7 @@ export function warehouseSource(): OrderSource {
   const products = new Map<string, Product>();
   function validate(deal: Deal) {
     if (deal.amoLeadId !== pilot.lead || deal.number !== pilot.order || !deal.isTest || deal.kind !== "sale"
-      || deal.stage !== "Новая заявка" || deal.msOrderId || deal.msDemandId || deal.paid || deal.payments?.length
+      || deal.stage !== "Новая заявка" || deal.localPostedAt || deal.msOrderId || deal.msDemandId || deal.paid || deal.payments?.length
       || deal.moneyCancellation || deal.financialSyncRequired || deal.completedAt || deal.syncStatus==="pending" || deal.syncStatus==="failed") {
       throw Error("Редактор доступен только для открытого тестового заказа без оплат и документов.");
     }

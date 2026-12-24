@@ -190,7 +190,7 @@ function CompletenessTab() {
         {error && <div className="text-[12px] text-red-300">{error}</div>}
         {USE_MOCK && (
           <div className="text-[12px] text-mute">
-            Демо-режим: комплектность считается на живых остатках МойСклад.
+            До инвентаризации комплектность предварительная.
           </div>
         )}
       </Card>

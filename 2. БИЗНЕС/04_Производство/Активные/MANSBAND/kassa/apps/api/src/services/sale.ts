@@ -2,7 +2,10 @@ import { targetPipeline } from "./amoRouting.js";
 import { HttpError } from "../lib/http.js";
 import { createHash } from "node:crypto";
 import { and, eq, sql } from "drizzle-orm";
-import { db } from "../db/index.js";
+import { atomic, db, sql as pg } from "../db/index.js";
+import { isDeepStrictEqual } from "node:util";
+import { localMode } from "../env.js";
+import { enqueueCrm, keepPhotos, postGoods, recordIncoming } from "./localOperations.js";
 import { ledger, stock } from "../db/schema.js";
 import * as amo from "../clients/amo.js";
 import * as ms from "../clients/ms.js";
@@ -80,12 +83,73 @@ function saleLineItems(deal: Deal) {
   return deal.items.filter((i) => i.qty > 0);
 }
 
+// The original snapshot is immutable. A historical payment is never re-created by editing a deal.
+export async function postLocal(deal:Deal, who:string, photos:PhotoInput[]=[], before?:Deal) {
+  return atomic(async()=>{
+    const [row]=await pg`select data from deals where number=${deal.number} for update`;
+    const current=row?.data as Deal | undefined;
+    if(!current || current.moneyCancellation || deal.moneyCancellation)
+      throw Object.assign(new Error("Заявка недоступна для проведения"),{statusCode:409});
+    if(current.id!==deal.id || before && (!isDeepStrictEqual(current.history??[],before.history??[]) ||
+       current.localPostedAt!==before.localPostedAt || !isDeepStrictEqual(current.payments,before.payments)))
+      throw Object.assign(new Error("Заявка уже изменилась. Обновите карточку."),{statusCode:409});
+    if(current.amoLeadId)deal.amoLeadId=current.amoLeadId;
+    if(current.crmState)deal.crmState=current.crmState;
+    if(deal.isTest) return deals.persist({...deal,syncStatus:"synced"});
+    const baseline=before ? (await pg`select snapshot,sync_status,reconciled_at from local_baseline where deal_number=${deal.number}`)[0] : undefined;
+    const historical=baseline?.snapshot as Deal|undefined;
+    const closedBefore=historical && ["Успех","Товар выдан","Сертификат оплачен","Сертификат продан"].includes(historical.stage);
+    const unresolved=baseline && baseline.sync_status!=="synced" && !baseline.reconciled_at;
+    const commentOnly=before && deal.history?.at(-1)?.action.startsWith("Комментарий: ");
+    const validation=commentOnly ? null : financialDealError(deal,photos.length);
+    if(validation)throw Object.assign(new Error(validation),{statusCode:400});
+    await keepPhotos(deal,photos);
+    deal.paymentStatus=paymentStatusLabel(deal);
+    if(deal.stage==="Успех")deal.completedAt??=new Date().toISOString();
+    if(!before && deal.kind==="company" && deal.invoiceStatus==="paid")
+      throw Object.assign(new Error("Оплату счёта подтверждают из очереди проверки"),{statusCode:409});
+    if(closedBefore && before && (!isDeepStrictEqual(deal.items,before.items) || !isDeepStrictEqual(deal.payments,before.payments)))
+      throw Object.assign(new Error("Для завершённой заявки нужна отдельная корректировка"),{statusCode:409});
+    const confirmAccount=deal.kind==="company" && deal.invoiceStatus==="paid" && before?.invoiceStatus!=="paid";
+    const prior=confirmAccount && before ? {...before,payments:before.payments.filter(p=>paymentKind(p.methodId)!=="account")}:before;
+    if(!commentOnly)await recordIncoming(deal,who,prior);
+    if(!commentOnly && !closedBefore && !deal.localPostedAt && !deal.msDemandId && !deal.msOrderId) {
+      await issueCertificateIfNeeded(deal);
+      const fulfill=["sale","company","delivery","refund","exchange"].includes(deal.kind)
+        && (deal.stage==="Успех" || deal.kind==="company" && deal.stage==="Товар выдан")
+        && (deal.kind!=="company" || deal.issued && (deal.invoiceStatus==="paid" || !deal.invoiceNo && !deal.payments.some(p=>paymentKind(p.methodId)==="account")))
+        && (deal.total<=0 || deal.paid>=deal.total);
+      if(fulfill) {
+        await postGoods(deal,who);
+        await processCashOuts(deal,undefined,undefined,who);
+        await noteSuitBreaks(deal);
+      }
+      await enqueueOperationalTasks(deal,who);
+      await enqueueEdwin(deal);
+      await enqueueSary(deal,who);
+    }
+    if(!commentOnly)await taskFlow.cancelObsoleteStageTasks(deal,who);
+    await enqueueCrm(deal,who,before,Boolean(unresolved && !deal.amoLeadId));
+    if(!unresolved){
+      deal.syncStatus="synced";
+      deal.syncError=undefined;
+      deal.financialSyncRequired=false;
+    }
+    if(!commentOnly && !closedBefore && (!before || !isDeepStrictEqual(before.payments,deal.payments))){
+      const oldIds=new Set(before?.payments.map(p=>p.id));
+      await redeemCertificatesFromPayments({...deal,payments:deal.payments.filter(p=>!oldIds.has(p.id))});
+    }
+    return deals.persist(deal);
+  });
+}
+
 // Полное проведение продажи: amo (контакт+сделка+Успех) + МойСклад (заказ+отгрузка+платежи)
 // + фотофиксации + writeback в amo. Идемпотентно по deal.id.
 export async function processSale(
   deal: Deal,
   opts: { fulfill: boolean; photos?: PhotoInput[]; who: string }
 ): Promise<Deal> {
+  if(localMode()) throw new Error("Повтор внешнего проведения отключён");
   return withOperationLock(`sale:${deal.id}`, async () => {
     const current = await deals.getByNumber(deal.number);
     if(deal.isTest || current?.isTest)throw Object.assign(new Error("Подтверждённая тестовая заявка исключена из финансового проведения"),{statusCode:409});
@@ -236,6 +300,17 @@ export async function afterKindConverted(
   who: string,
   photos?: PhotoInput[]
 ): Promise<void> {
+  if (localMode()) {
+    if(photos?.length)await atomic(async()=>{
+      const [row]=await pg`select data from deals where number=${deal.number} for update`;
+      const latest=row?.data as Deal;
+      if(!latest||latest.kind!==deal.kind)throw new Error("Заявка уже изменилась");
+      await keepPhotos(latest,photos);
+      await enqueueCrm(latest,who,latest);
+      Object.assign(deal,await deals.persist(latest));
+    });
+    return;
+  }
   if (!["Дано обещание", "Ждет товар", "Товар в пути", "Товар в магазине", "Товар отложен"].includes(deal.stage)) await taskFlow.cancelOnKindConvert(deal.number);
   if (deal.kind === "company") {
     await enqueueCompanyChain(deal, {
@@ -478,9 +553,9 @@ export async function issueCertificateIfNeeded(deal: Deal): Promise<void> {
   });
   if (deal.kind === "cert_digital") {
     if(deal.paid < deal.total || deal.total <= 0)throw new Error("Сертификат не оплачен полностью");
-    if(!deal.amoLeadId)throw new Error("Для выпуска требуется сохранённая сделка amoCRM");
+    if(!localMode() && !deal.amoLeadId)throw new Error("Для выпуска требуется сохранённая сделка amoCRM");
     const { ensureCertificate }=await import("./certificateRegistry.js");
-    const cert=await ensureCertificate(`amo:32417154:${deal.amoLeadId}`,{...buildCertificate(number??""),validFrom:deal.receivedAt?.slice(0,10)},number);
+    const cert=await ensureCertificate(deal.amoLeadId ? `amo:32417154:${deal.amoLeadId}` : `local:${deal.id}`,{...buildCertificate(number??""),validFrom:deal.receivedAt?.slice(0,10)},number);
     if(cert.nominal!==nominal)throw new Error("Номинал отличается от выпущенного сертификата; нужна сверка");
     if(cert.buyerDealNumber && cert.buyerDealNumber!==deal.number)throw new Error("Сертификат уже связан с другой заявкой кассы");
     number=cert.number;deal.certificateNumber=number;
@@ -492,7 +567,7 @@ export async function issueCertificateIfNeeded(deal: Deal): Promise<void> {
     if(cert.nominal!==nominal)throw new Error("Номинал отличается от выпущенного сертификата; нужна сверка");
     number=cert.number;
   }
-  if(deal.amoLeadId && number){
+  if(!localMode() && deal.amoLeadId && number){
     await amo.updateLead(deal.amoLeadId,{customFields:[{field_id:3135463,values:[{value:number}]},{field_id:AMO_CERTIFICATE_NOMINAL_FIELD_ID,values:[{value:nominal}]}]});
     const fresh=await amo.getLead(deal.amoLeadId);
     if(fresh?.custom_fields_values?.find(f=>f.field_id===3135463)?.values?.[0]?.value!==number)throw new Error("Запись номера в CRM не подтверждена");
@@ -522,12 +597,14 @@ function addYearFromToday(): string {
 }
 
 /** Проставляет «Был возврат» / «Был обмен» на исходной сделке amo (только API-поле). */
-async function markOriginalReturnFlags(
+export async function markOriginalReturnFlags(
   linkedNumber: number,
   kind: "refund" | "exchange"
 ): Promise<void> {
   const local = await deals.getByNumber(linkedNumber);
-  const leadId = local?.amoLeadId ?? linkedNumber;
+  const exact=local??(localMode()?await deals.getByAmoLeadId(linkedNumber):null);
+  if(localMode() && !exact?.amoLeadId)throw new Error("Не подтверждена связь исходной продажи");
+  const leadId = exact?.amoLeadId ?? linkedNumber;
   invalidateLeadFieldCache();
   const fieldName =
     kind === "refund" ? AMO_LEAD_FIELDS.wasRefund : AMO_LEAD_FIELDS.wasExchange;
@@ -547,7 +624,7 @@ async function createLeadResilient(input: amo.CreateLeadInput): Promise<amo.AmoL
   try {
     return await amo.createLead(input);
   } catch (err) {
-    if (!input.customFields?.length || !(err instanceof HttpError) || err.status !== 400) throw err;
+    if (localMode() || !input.customFields?.length || !(err instanceof HttpError) || err.status !== 400) throw err;
     console.warn(`[amo] createLead без кастом-полей после отказа: ${(err as Error).message}`);
     return amo.createLead({ ...input, customFields: [] });
   }
@@ -566,7 +643,7 @@ async function updateLeadResilient(
   }
 }
 
-async function ensureAmoLead(deal: Deal): Promise<number | null> {
+export async function ensureAmoLead(deal: Deal): Promise<number | null> {
   try {
     let contactId: number | undefined;
     if (deal.clientPhone) {
@@ -579,12 +656,13 @@ async function ensureAmoLead(deal: Deal): Promise<number | null> {
     }
 
     // Компания (kind=company): найти/создать сущность и привязать к сделке.
-    const companyId = (await ensureLeadCompany(deal).catch(() => null)) ?? undefined;
+    const companyId = (await (localMode()?ensureLeadCompany(deal):ensureLeadCompany(deal).catch(() => null))) ?? undefined;
 
     const boundLead = deal.amoLeadId ? await amo.getLead(deal.amoLeadId) : null;
     if (deal.amoLeadId && !boundLead) throw new Error("Связанная сделка amoCRM недоступна");
     const pipelineId = boundLead?.pipeline_id ?? targetPipeline(deal);
     const statusId = (await getStatusId(pipelineId, deal.stage)) ?? undefined;
+    if(localMode() && !statusId)throw new Error("Не найден этап CRM");
     const customFields = await buildLeadCustomFields(deal);
     const customer = deal.clientName || (deal.contactDeclined ? "Без контактных данных" : "Клиент");
     const leadName = `${customer} · #${deal.number}`;
@@ -629,7 +707,10 @@ async function ensureAmoLead(deal: Deal): Promise<number | null> {
       if (open) {
         await updateLeadResilient(open.id, { statusId, price: deal.total, customFields });
         if (companyId) await amo.linkCompanyToLead(open.id, companyId);
-        await amo.addLeadNote(open.id, `Касса #${deal.number} · ${deal.kind} · ${deal.stage}`);
+        await withIdempotency("amo-bind:"+deal.id+":"+open.id,"amo",async()=>{
+          await amo.addLeadNote(open.id, `Касса #${deal.number} · ${deal.kind} · ${deal.stage}`);
+          return {noted:true};
+        });
         await writeKassaLink(open.id, deal.number);
         return open.id;
       }
@@ -650,6 +731,7 @@ async function ensureAmoLead(deal: Deal): Promise<number | null> {
     return lead.id;
     });
   } catch (err) {
+    if(localMode()) throw err;
     // amo недоступен — не блокируем продажу (локально сохраним, синхронизируем позже),
     // но причину пишем в лог: молчаливый null раньше маскировал отказы синка.
     console.error(
@@ -664,7 +746,8 @@ async function ensureAmoLead(deal: Deal): Promise<number | null> {
  * с бонусом 1000 ₽ (списан в чеке или уходит переводом). Пишется один раз —
  * отметка `saryNotedAt` в заявке защищает от дублей при повторных сохранениях.
  */
-export async function noteSaryInAmo(deal: Deal, who: string): Promise<void> {
+export async function noteSaryInAmo(deal: Deal, who: string, fromWorker=false): Promise<void> {
+  if(localMode() && !fromWorker) return;
   const phone = deal.saryPhone?.trim();
   const bonus = deal.saryBonus ?? 0;
   if (!phone && bonus <= 0) return;
@@ -680,6 +763,14 @@ export async function noteSaryInAmo(deal: Deal, who: string): Promise<void> {
     `Провёл: ${who} · ${new Date().toLocaleString("ru-RU", { timeZone: "Europe/Moscow" })}`,
   ].filter(Boolean) as string[];
 
+  if (fromWorker) {
+    const lead=deal.amoLeadId;
+    await withIdempotency("local-sary:"+deal.number,"amo",async()=>{
+      await amo.addLeadNote(lead,lines.join("\n")); return {noted:true};
+    });
+    await pg`update deals set data=jsonb_set(data,'{saryNotedAt}',to_jsonb(now())) where number=${deal.number}`;
+    return;
+  }
   await amo.addLeadNote(deal.amoLeadId, lines.join("\n"));
   deal.saryNotedAt = new Date().toISOString();
   await deals.persist(deal);
@@ -712,7 +803,7 @@ export async function resyncToAmo(number: number, who: string): Promise<Deal | n
   return deals.markSync(deal, "synced");
 }
 
-async function attachPhotosToLead(amoLeadId: number, photos: PhotoInput[]): Promise<void> {
+export async function attachPhotosToLead(amoLeadId: number, photos: PhotoInput[]): Promise<void> {
   for (const p of photos) {
     const hash = createHash("sha256").update(p.contentBase64).digest("hex");
     await withIdempotency(`amo-photo:${amoLeadId}:${hash}`, "amo", async () => {
@@ -754,7 +845,7 @@ async function buildMsPositions(
     if (isSaleAccessory(item.productId)) {
       const id = serviceIds[item.productId];
       if (!id || !/^[a-f0-9-]{36}$/i.test(id)) throw new Error("Не настроен обмен аксессуара " + item.productId);
-      positions.push({ assortmentHref: getEnv().MOYSKLAD_API_BASE.replace(/\/$/, "") + "/entity/service/" + id,
+      positions.push({ assortmentHref: getEnv().MOYSKLAD_API_BASE!.replace(/\/$/, "") + "/entity/service/" + id,
         assortmentType: "service", quantity: item.qty, price: item.price });
       continue;
     }
@@ -989,8 +1080,8 @@ async function processPayments(
  */
 async function processCashOuts(
   deal: Deal,
-  org: ms.MsMeta,
-  agent: ms.MsMeta,
+  org: ms.MsMeta | undefined,
+  agent: ms.MsMeta | undefined,
   who: string
 ): Promise<void> {
   const change = Math.max(0, (deal.paid ?? 0) - Math.max(0, deal.total ?? 0));
@@ -1042,13 +1133,14 @@ async function processCashOuts(
 
   const target = toKopecks(cashOutRub);
   const previous = await db.select().from(ledger).where(and(eq(ledger.dealNumber, deal.number), eq(ledger.kind, "cash_out")));
-  if (previous.some(row => !row.msPaymentId)) throw new Error("У прежней выплаты нет документа МойСклад. Сначала нужна сверка.");
+  if (!localMode() && previous.some(row => !row.msPaymentId)) throw new Error("У прежней выплаты нет документа МойСклад. Сначала нужна сверка.");
   const recorded = previous.reduce((sum, row) => sum - row.amount, 0);
   if (recorded > target) throw new Error("Нельзя уменьшить уже проведённую выплату без корректировки");
   const sum = target - recorded;
   if (sum === 0) return;
   let msPaymentId: string | undefined;
-  try {
+  if(!localMode()) {
+    if(!org || !agent)throw new Error("Не определена организация");
     const doc = (await withIdempotency(`ms:${deal.id}:cashout:${target}`, "ms", () => ms.createCashOut({
       organization: org,
       agent,
@@ -1056,8 +1148,6 @@ async function processCashOuts(
       description: `Касса #${deal.number}: ${parts.join(", ")}`,
     }))).result;
     msPaymentId = doc.id;
-  } catch (error) {
-    throw error;
   }
 
   await db
@@ -1103,7 +1193,7 @@ async function recordNonCashPayouts(
     ...payout.tips.map((row) => ({ kind: "tips_out", ...row })),
     ...payout.refund.map((row) => ({ kind: "refund_out", ...row })),
   ].filter((r) => r.amount > 0);
-  for (const row of rows) {
+  for (const [index,row] of rows.entries()) {
     await db
       .insert(ledger)
       .values({
@@ -1111,7 +1201,7 @@ async function recordNonCashPayouts(
         methodId: row.methodId,
         kind: row.kind,
         amount: -toKopecks(row.amount),
-        idempotencyKey: `${deal.number}:${row.kind}:${row.methodId}:${row.amount}`,
+        idempotencyKey: localMode() ? `payout:${deal.number}:${row.kind}:${index}` : `${deal.number}:${row.kind}:${row.methodId}:${row.amount}`,
         createdBy: who,
       })
       .onConflictDoNothing();
@@ -1153,6 +1243,7 @@ async function writeback(amoLeadId: number, deal: Deal): Promise<void> {
 
 /** Финансовый переход и доплата используют тот же возобновляемый процесс, что создание. */
 export async function synchronizeFinancialDeal(deal: Deal, who: string, photos?: PhotoInput[]): Promise<Deal> {
+  if(localMode()) return deal;
   if (deal.amoEditOutbox) throw Object.assign(new Error("Дождитесь синхронизации предыдущей правки"),{statusCode:409});
   deal.financialSyncRequired = true;
   await deals.persist(deal);
@@ -1172,6 +1263,7 @@ export async function synchronizeFinancialDeal(deal: Deal, who: string, photos?:
 
 /** Каждая подтверждённая часть возврата имеет собственный документ МС и ключ повтора. */
 export async function synchronizeCancellationPayouts(item: import("@kassa/shared").QueueItem):Promise<void>{
+  if(localMode())return;
   if(item.metadata?.source!=="money_cancellation" || !item.payouts?.length)return;
   const deal=await deals.getByNumber(item.dealNumber);
   if(!deal?.moneyCancellation || deal.moneyCancellation.queueId!==item.id)throw new Error("Не найдена подтверждённая отмена");

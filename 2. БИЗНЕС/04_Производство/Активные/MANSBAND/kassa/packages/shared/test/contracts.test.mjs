@@ -309,9 +309,9 @@ test("promise-to-reserve logistics preserves kind, source queue and idempotency"
       };
       const dependencies = {
         "@kassa/shared": shared, "drizzle-orm": orm, "../db/index.js": { db }, "../db/schema.js": schema,
-        "./deals.js": dealService, "./audit.js": { appendSystemAudit: async () => {} }, "./queue.js": {},
+        "./deals.js": dealService, "./localOperations.js": {}, "./audit.js": { appendSystemAudit: async () => {} }, "./queue.js": {},
         "./sale.js": { enqueueCompanyChain: async () => {} },
-        "../env.js": { getEnv: () => ({ CRM_AUTOMATION_TASKS_ENABLED: "false" }) },
+        "../env.js": { localMode: () => false, getEnv: () => ({ CRM_AUTOMATION_TASKS_ENABLED: "false" }) },
         "../lib/idempotency.js": {withOperationLock: async (_key,fn)=>fn(), withIdempotency: async (_key,_scope,fn)=>({result:await fn()})},
         "../clients/ms.js": { moveByExternalCode: async () => null, createMove: async () => { moves++; return { id: "test-move" }; } },
         "./bootstrap.js": { getMsRef: async () => ({ meta: {} }) },
@@ -512,7 +512,7 @@ test("online conversion preserves the order and rental conversion prices all sui
       "./sale.js": {}, "./amoRouting.js": {readTypedLead: () => null}, "./audit.js": { appendSystemAudit: async () => {} },
       "./amoStatusPolicy.js": { mergeInboundAmoStage: (deal) => ({ deal, changed: false }) },
       "../lib/idempotency.js": { withOperationLock: async (_key, fn) => fn() },
-      "../env.js": { getEnv: () => ({ AMOCRM_ASYNC_EDITS: "false" }) },
+      "../env.js": { localMode: () => false, getEnv: () => ({ AMOCRM_ASYNC_EDITS: "false" }) },
       "./amoEditQueue.js": { prepareAmoEdit: async () => { throw new Error("Conversion must not enqueue a descriptive edit"); } },
     };
     function load(name) {

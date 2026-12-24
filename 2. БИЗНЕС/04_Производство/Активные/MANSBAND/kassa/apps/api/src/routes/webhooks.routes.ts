@@ -56,6 +56,7 @@ export default async function webhooksRoutes(app: FastifyInstance, dependencies:
   app.post("/webhooks/ms", async (req, reply) => {
     if (!checkSecret(req)) return reply.code(403).send({ message: "forbidden" });
     try {
+      if(getEnv().KASSA_MODE==="local")return {ok:true,scheduled:true};
       // Подтверждаем событие только после обновления каталога и остатков.
       await synchronizeCatalog();
       broadcast("catalog.updated", { source: "ms" });

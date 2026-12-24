@@ -200,7 +200,7 @@ export function DealWorkspace({
   const [items, setItems] = useState<CartItem[]>(
     live.items.map((it) => ({ ...it, itemStatus: it.itemStatus ?? "waiting" }))
   );
-  const posted = !!(live.msOrderId || live.msDemandId);
+  const posted = !!(live.localPostedAt || live.msOrderId || live.msDemandId);
   const fee = useSuitSurcharge(items, live.suitSurcharge, acceptsSuitSurcharge(live.kind) && (!(posted || closed) || live.suitSurcharge != null));
   const feePatch = fee.amount !== undefined ? fee.amount : live.suitSurcharge != null ? null : undefined;
   const sourceDeal = useRef(live);
@@ -685,6 +685,7 @@ export function DealWorkspace({
       {live.kind === "rental" && live.stage !== "Товар отложен" && isDealOverdue(live, new Intl.DateTimeFormat("en-CA", {timeZone:"Europe/Moscow"}).format(new Date())) && (
         <p className="my-2 font-semibold text-red-400">Просрочена аренда{live.rentalTo && " · срок до " + dateRu(live.rentalTo)}</p>
       )}
+      {live.crmState==="review" && <p role="status" className="my-2 text-amber-300">Заявка сохранена. Нужна сверка с amoCRM. Повторять оплату не нужно.</p>}
       {live.syncStatus === "pending" && <p role="status" className="my-2 text-amber-300">Заявка №{live.number} сохранена в кассе. Идёт синхронизация.</p>}
       {live.syncStatus === "failed" && <div role="alert" className="my-2 text-red-300">
         Заявка №{live.number} сохранена. Ошибка синхронизации: {live.syncError}

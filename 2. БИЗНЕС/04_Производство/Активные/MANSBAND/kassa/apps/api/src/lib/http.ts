@@ -46,6 +46,7 @@ class RateLimiter {
 }
 
 export interface HttpClientOptions {
+  beforeRequest?: (method: string, path: string) => void;
   baseUrl: string;
   headers: Record<string, string>;
   rps?: number;
@@ -86,6 +87,7 @@ export class HttpClient {
     body?: unknown,
     extraHeaders?: Record<string, string>
   ): Promise<T> {
+    this.opts.beforeRequest?.(method, path);
     const url = path.startsWith("http") ? path : `${this.opts.baseUrl}${path}`;
     let attempt = 0;
 

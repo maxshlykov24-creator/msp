@@ -253,6 +253,8 @@ export interface Deal {
   paid: number;
   // Связь с amoCRM / МойСклад (заполняется бэкендом)
   amoLeadId?: number;
+  localPostedAt?: string;
+  crmState?: "pending" | "synced" | "review";
   msOrderId?: string;
   msDemandId?: string; // отгрузка
   paymentStatus?: string;

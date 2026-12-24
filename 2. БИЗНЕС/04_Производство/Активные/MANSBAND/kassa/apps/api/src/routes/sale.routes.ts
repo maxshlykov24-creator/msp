@@ -1,3 +1,8 @@
+import { localMode } from "../env.js";
+import { atomic, sql } from "../db/index.js";
+import { savedByKey } from "../services/dealSaveJobs.js";
+import { appendAudit } from "../services/audit.js";
+import { broadcast } from "../ws/hub.js";
 import { withOperationLock } from "../lib/idempotency.js";
 import { checkAccessoryPrices } from "../services/catalog.js";
 import { validateReturnItems } from "./deals.routes.js";
@@ -75,12 +80,31 @@ export default async function saleRoutes(app: FastifyInstance) {
     }
     const source = deal.linkedDealNumber ? (await deals.getByNumber(deal.linkedDealNumber)) ?? (await deals.getByAmoLeadId(deal.linkedDealNumber)) : null;
     return withOperationLock(["refund", "exchange"].includes(deal.kind) && source ? `return-source:${source.id}` : `create:${deal.id}`, async () => {
+    if(localMode()){
+      const prior=await savedByKey(input.idempotencyKey,req.user.sub);
+      if(prior)return prior;
+    }
     const financialError = financialDealError(deal, input.photos?.length ?? 0);
     if (financialError) return reply.code(400).send({ message: financialError });
     await checkAccessoryPrices(deal);
     const returnError = await validateReturnItems(deal);
     if (returnError) return reply.code(400).send({ message: returnError });
     const { number: _number, createdAt, ...requested } = deal;
+    if(localMode()){
+      const saved=await atomic(async()=>{
+        const result=await deals.reserveServerDeal({...requested,createdAt},input.idempotencyKey,{
+          checkoutUserId:req.user.sub,saveJob:{actorId:req.user.sub,who:req.user.name,role:req.user.role,photos:[],fulfill:input.fulfill}
+        });
+        if(result.duplicate)throw Object.assign(new Error("Ключ сохранения занят"),{statusCode:409});
+        const posted=await sale.postLocal(result.deal,req.user.name,input.photos);
+        await sql`update deal_save_jobs set state='done' where deal_number=${posted.number}`;
+        await appendAudit({actor:{id:req.user.sub,name:req.user.name,role:req.user.role},action:"deal.created",entityType:"deal",entityId:String(posted.number),after:posted});
+        return posted;
+      });
+      broadcast("deal.created",{number:saved.number});
+      void notifyDeal(saved,saved.stage==="Успех"?"success":"created").catch(()=>{});
+      return saved;
+    }
     const reserved = await deals.reserveServerDeal({ ...requested, createdAt }, input.idempotencyKey, { checkoutUserId: req.user.sub });
     if (reserved.duplicate) return sale.synchronizeFinancialDeal(reserved.deal, req.user.name, input.photos);
     try {

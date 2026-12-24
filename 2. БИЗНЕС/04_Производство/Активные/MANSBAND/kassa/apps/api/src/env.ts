@@ -29,8 +29,10 @@ const schema = z.object({
   AMOCRM_ASYNC_EDITS: z.enum(["true", "false"]).default("false"),
 
   // МойСклад
-  MOYSKLAD_API_BASE: z.string().url(),
-  MOYSKLAD_API_TOKEN: z.string().min(20),
+  KASSA_MODE: z.enum(["legacy", "local"]).default("legacy"),
+  MS_IMPORT_ENABLED: z.enum(["true", "false"]).default("false"),
+  MOYSKLAD_API_BASE: z.string().optional(),
+  MOYSKLAD_API_TOKEN: z.string().optional(),
 
   // Сидируемые пользователи (логин:пароль), пароли при первом входе меняются
   SEED_ADMIN_LOGIN: z.string().default("max"),
@@ -64,6 +66,15 @@ const schema = z.object({
 
 export type Env = z.infer<typeof schema>;
 
+function msConfigured(env: Env) {
+  return !!env.MOYSKLAD_API_TOKEN && env.MOYSKLAD_API_TOKEN.length >= 20 &&
+    z.string().url().safeParse(env.MOYSKLAD_API_BASE).success;
+}
+export function localMode() { return getEnv().KASSA_MODE === "local"; }
+export function importEnabled() {
+  return localMode() && getEnv().MS_IMPORT_ENABLED === "true" && msConfigured(getEnv());
+}
+
 let cached: Env | null = null;
 
 export function getEnv(): Env {
@@ -72,6 +83,9 @@ export function getEnv(): Env {
   if (!parsed.success) {
     const issues = parsed.error.issues.map((i) => `  - ${i.path.join(".")}: ${i.message}`).join("\n");
     throw new Error(`Некорректное окружение:\n${issues}`);
+  }
+  if (parsed.data.KASSA_MODE === "legacy" && !msConfigured(parsed.data)) {
+    throw new Error("Для старого режима нужен доступ к МойСклад");
   }
   cached = parsed.data;
   return cached;

@@ -1,4 +1,5 @@
 import { and, eq, gt, isNotNull, sql, type SQL } from "drizzle-orm";
+import { localMode } from "../env.js";
 import { db } from "../db/index.js";
 import { products, stock } from "../db/schema.js";
 import {
@@ -34,9 +35,9 @@ async function loadStockLines(): Promise<SuitStockLine[]> {
       qty: stock.quantity,
     })
     .from(products)
-    .innerJoin(stock, sql`${stock.productMsId} = ${products.msId}`)
+    .leftJoin(stock, sql`${stock.productMsId} = ${products.msId}`)
     .where(
-      and(isNotNull(products.suitPart), isNotNull(products.variation), gt(stock.quantity, "0"))
+      and(isNotNull(products.suitPart), isNotNull(products.variation), localMode()?undefined:gt(stock.quantity, "0"))
     );
 
   return rows
@@ -50,10 +51,10 @@ async function loadStockLines(): Promise<SuitStockLine[]> {
       fit: (r.fit ?? "").trim(),
       part: r.part as SuitPart,
       line: (r.line as SuitLine) ?? "regular",
-      warehouse: r.warehouse,
+      warehouse: r.warehouse??"",
       qty: Math.max(0, Math.floor(Number(r.qty) || 0)),
     }))
-    .filter((r) => r.variation && r.qty > 0);
+    .filter((r) => r.variation && (localMode() || r.qty > 0));
 }
 
 /**
@@ -201,6 +202,7 @@ export async function suitCompleteness(query: CompletenessQuery): Promise<SuitCo
     undefined;
   const lines = await loadStockLines();
   return computeCompleteness(lines, {
+    keepZeroSizes:localMode(),
     tolerance: settings.suitSizeTolerance,
     warehouse,
     q: query.q,
