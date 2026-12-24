@@ -142,11 +142,11 @@ export function isAmoMirrorDeal(deal: Pick<Deal, "id">): boolean {
  * Зеркало ещё не проводили в кассе. Такие строки не входят в выручку,
  * визиты, конверсию и зарплату: бюджет amo не должен становиться кассой.
  */
-export function isUnconductedAmoMirror(deal: Pick<Deal, "id" | "paid" | "payments" | "msOrderId" | "msDemandId">): boolean {
+export function isUnconductedAmoMirror(deal: Pick<Deal, "id" | "paid" | "payments" | "localPostedAt" | "msOrderId" | "msDemandId">): boolean {
   if (!isAmoMirrorDeal(deal)) return false;
   if ((deal.paid ?? 0) > 0) return false;
   if (deal.payments?.some(payment => payment.amount > 0)) return false;
-  if (deal.msOrderId || deal.msDemandId) return false;
+  if (deal.localPostedAt || deal.msOrderId || deal.msDemandId) return false;
   return true;
 }
 

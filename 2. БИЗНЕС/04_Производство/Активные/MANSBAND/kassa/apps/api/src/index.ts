@@ -35,7 +35,7 @@ async function main() {
 
   if(localMode()){
     const {flushLocalCrm}=await import("./services/localCrm.js");
-    setInterval(()=>void flushLocalCrm().catch(()=>app.log.warn("Не удалось обработать очередь CRM")),3000).unref();
+    if(env.LOCAL_CRM_ENABLED==="true")setInterval(()=>void flushLocalCrm().catch(()=>app.log.warn("Не удалось обработать очередь CRM")),3000).unref();
     const load=()=>void importCatalog().catch(()=>app.log.warn("Загрузка каталога и приходов отложена"));
     setInterval(load,15*60_000).unref();
     load();

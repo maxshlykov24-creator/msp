@@ -1,5 +1,6 @@
 import { and, eq, inArray, sql } from "drizzle-orm";
 import { db } from "../db/index.js";
+import { localMode, importEnabled } from "../env.js";
 import { amoMeta, msRefs, productFolders, products, stock } from "../db/schema.js";
 import * as amo from "../clients/amo.js";
 import * as ms from "../clients/ms.js";
@@ -364,7 +365,6 @@ export async function getWarehouseForStore(store: string): Promise<ms.MsRow | nu
  * Переименовали группу в МС — касса подхватит на следующем синке.
  */
 import { atomic } from "../db/index.js";
-import { localMode, importEnabled } from "../env.js";
 
 export async function syncProductFolders(pages=ms.iterateProductFolders()): Promise<{ folders: number }> {
   let count = 0;
@@ -442,6 +442,13 @@ export async function syncProducts(): Promise<{ products: number }> {
     const folders=await collect(ms.iterateProductFolders());
     const rows=await collect(ms.iterateAssortment());
     if(!folders.length || !rows.length) throw new Error("Каталог загружен не полностью");
+    for(const batches of [folders,rows]){
+      const seen=new Set<string>();
+      for(const batch of batches)for(const row of batch){
+        if(!row.id || seen.has(row.id))throw new Error("Неполная или повторная карточка каталога");
+        seen.add(row.id);
+      }
+    }
     return atomic(async()=>{
       await syncProductFolders(stream(folders));
       return saveAssortment(stream(rows));
@@ -490,7 +497,7 @@ async function saveAssortment(pages:AsyncGenerator<ms.MsAssortmentRow[]>) {
             article: row.article ?? null,
             code: row.code ?? null,
             barcode,
-          barcodes,
+            barcodes,
             // Не затираем уже проставленный backfill пустым pathName у variant.
             ...(category ? { category } : {}),
             ...(localMode() && !(price>0) ? {} : {price}),

@@ -1,6 +1,6 @@
 import { localMode } from "../env.js";
-import { atomic, sql } from "../db/index.js";
-import { savedByKey } from "../services/dealSaveJobs.js";
+import { atomic } from "../db/index.js";
+import { checkoutSignature, markLocalSaved, savedByKey } from "../services/dealSaveJobs.js";
 import { appendAudit } from "../services/audit.js";
 import { broadcast } from "../ws/hub.js";
 import { withOperationLock } from "../lib/idempotency.js";
@@ -80,8 +80,9 @@ export default async function saleRoutes(app: FastifyInstance) {
     }
     const source = deal.linkedDealNumber ? (await deals.getByNumber(deal.linkedDealNumber)) ?? (await deals.getByAmoLeadId(deal.linkedDealNumber)) : null;
     return withOperationLock(["refund", "exchange"].includes(deal.kind) && source ? `return-source:${source.id}` : `create:${deal.id}`, async () => {
+    const signature=localMode()?checkoutSignature(deal):undefined;
     if(localMode()){
-      const prior=await savedByKey(input.idempotencyKey,req.user.sub);
+      const prior=await savedByKey(input.idempotencyKey,req.user.sub,signature);
       if(prior)return prior;
     }
     const financialError = financialDealError(deal, input.photos?.length ?? 0);
@@ -97,7 +98,7 @@ export default async function saleRoutes(app: FastifyInstance) {
         });
         if(result.duplicate)throw Object.assign(new Error("Ключ сохранения занят"),{statusCode:409});
         const posted=await sale.postLocal(result.deal,req.user.name,input.photos);
-        await sql`update deal_save_jobs set state='done' where deal_number=${posted.number}`;
+        await markLocalSaved(posted.number,signature!);
         await appendAudit({actor:{id:req.user.sub,name:req.user.name,role:req.user.role},action:"deal.created",entityType:"deal",entityId:String(posted.number),after:posted});
         return posted;
       });

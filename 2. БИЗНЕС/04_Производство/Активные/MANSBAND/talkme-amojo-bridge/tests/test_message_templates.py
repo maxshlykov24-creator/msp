@@ -185,6 +185,18 @@ def test_native_instagram_no_wazzup_no_repeat(db, transport, monkeypatch, case, 
     assert j.state == {"valid":"pending","timeout":"uncertain","manual":"blocked"}.get(case,"failed")
 
 
+def test_meeting_year_difference_is_a_warning_and_never_changes_the_booking(db, transport, monkeypatch):
+    j = meeting(db, transport, monkeypatch)
+    before = STAMP - timedelta(hours=2)
+    monkeypatch.setattr(m, "now", lambda:before)
+    fields = transport.document["custom_fields_values"]
+    fields.append({"field_id":3185681, "values":[{"value":int(STAMP.replace(year=2025).timestamp())}]})
+    m.check_upcoming_contact(db,transport,j,transport.document,before)
+    db.commit()
+    assert m.contact_warnings(db,[j]) == {j.id:"meeting_year_conflict"}
+    assert j.state == "ready" and not transport.posts and m.aware(j.due_at) == STAMP
+
+
 def test_forecast_expiry_has_no_send_and_no_stale_warning(db, transport, monkeypatch):
     j = meeting(db, transport, monkeypatch)
     before = STAMP-timedelta(hours=2)

@@ -48,7 +48,8 @@ function toTask(row: typeof tasks.$inferSelect): Task {
     status: row.status as Task["status"],
     title: row.title,
     idempotencyKey: row.idempotencyKey ?? undefined,
-    metadata: (row.metadata as Record<string, unknown> | null) ?? undefined,
+    metadata: localMode() && row.kind==="movement_accept" ? {...(row.metadata as object),local:true}
+      : (row.metadata as Record<string, unknown> | null) ?? undefined,
     createdBy: row.createdBy,
     completedBy: row.completedBy ?? undefined,
     createdAt: row.createdAt.toISOString(),

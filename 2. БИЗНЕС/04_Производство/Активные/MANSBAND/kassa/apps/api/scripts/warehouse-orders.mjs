@@ -106,7 +106,7 @@ async function applyBasket(d,wanted) {
   });
 }
 const closed = l => [142,143].includes(l.status_id);
-const frozen = d => d.financialSyncRequired || d.localPostedAt || d.msOrderId || d.msDemandId || d.moneyCancellation || d.completedAt ||
+const frozen = d => ["pending","review"].includes(d.crmState) || d.financialSyncRequired || d.localPostedAt || d.msOrderId || d.msDemandId || d.moneyCancellation || d.completedAt ||
   d.paid || d.payments?.length || ["Успех","Провал"].includes(d.stage) ||
   !["sale","company","rental","delivery","deferred","promise"].includes(d.kind);
 function links(id,quantity) {

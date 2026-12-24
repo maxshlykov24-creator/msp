@@ -11,7 +11,8 @@ import { eq } from "drizzle-orm";
 import * as amo from "../clients/amo.js";
 import { db } from "../db/index.js";
 import { deals as dealsTable } from "../db/schema.js";
-import { getEnv } from "../env.js";
+import { withIdempotency } from "../lib/idempotency.js";
+import { localMode, getEnv } from "../env.js";
 import { typedRoutingEnabled, typeLabel } from "./amoRouting.js";
 import { getCompanyFieldIdByName, getFieldIdByName, getFieldIdsByName, getLeadFieldMeta, syncAmoMeta } from "./bootstrap.js";
 
@@ -100,7 +101,8 @@ export async function writeKassaLink(leadId: number, dealNumber: number): Promis
   // Повторный вебхук update после нашей же записи не должен писать снова:
   // иначе amo шлёт leads[update] и цикл не кончается.
   // Пишем только в живые поля с этим именем. Текстовый дубль удалён.
-  const current = await amo.getLead(leadId);
+  const current = await amo.getLead(leadId,localMode());
+  if(localMode() && current?.id!==leadId)throw new Error("Нельзя подтвердить сделку CRM");
   const missing = fieldIds.filter((fieldId) => {
     const existing = current?.custom_fields_values
       ?.find((f) => f.field_id === fieldId)
@@ -263,7 +265,7 @@ export async function buildLeadCustomFields(deal: Deal): Promise<LeadCustomField
   if (deal.items.length) put("orderContains", cartSummary(deal));
   put("msOrder", deal.msOrderId);
   put("msDemand", deal.msDemandId);
-  if (deal.total > 0) put("paymentStatus", paymentStatusLabel(deal));
+  if (deal.total > 0) put("paymentStatus", localMode() && deal.kind==="company" && deal.paymentStatus ? deal.paymentStatus : paymentStatusLabel(deal));
   put("meetingDate", deal.meetingDate);
   put("approxMeetingDate", deal.approxMeetingDate);
   put("actualUntil", deal.actualUntil);
@@ -376,9 +378,17 @@ export async function ensureLeadCompany(deal: Deal): Promise<number | null> {
   if (deal.kind !== "company" || !deal.companyName) return null;
   try {
     const managerFieldId = await getCompanyFieldIdByName(AMO_COMPANY_FIELDS.manager);
+    if(localMode()){
+      const exact=await amo.findCompanyByName(deal.companyName,deal.managerPhone??"");
+      if(exact)return exact.id;
+      const created=await withIdempotency("amo-company:"+deal.id,"amo",()=>
+        amo.createCompany(deal.companyName!,deal.managerPhone,managerFieldId,deal.managerName));
+      return created.result.id;
+    }
     const company = await amo.ensureCompany(deal.companyName, deal.managerPhone, managerFieldId, deal.managerName);
     return company.id;
-  } catch {
+  } catch (e) {
+    if(localMode())throw e;
     return null;
   }
 }

@@ -967,6 +967,11 @@ def check_upcoming_contact(db, c, job, lead, stamp):
                     reason = "inactive_channel"
         except (httpx.HTTPError, ValueError):
             reason = "contact_lookup_unavailable"
+    if not reason:
+        from app.stage_notifications import calendar_date
+        exact, estimate = calendar_date(lead, 3382311), calendar_date(lead, 3185681)
+        if exact and estimate and exact.year != estimate.year and (exact.month, exact.day) == (estimate.month, estimate.day):
+            reason = "meeting_year_conflict"
     if not check:
         check = Operation(id=key)
         db.add(check)
@@ -1801,6 +1806,8 @@ REMINDER_REASONS = {
     "instagram_preflight_changed":"Данные Instagram или сделки изменились перед отправкой",
     "instagram_manual_review":"Сегодня в этом чате уже писали клиенту. Сверь переписку перед повторным контактом",
     "meeting_booked_late":"Встречу назначили или перенесли после времени напоминания",
+    "duplicate_meeting":"Это напоминание уже обрабатывается по другой заявке. Сверь журнал отправки",
+    "meeting_year_conflict":"День и месяц встречи совпадают, год в двух датах отличается. Уточни дату",
     "meeting_history_unverified":"Не подтверждено время назначения встречи",
     "kassa_lookup_unavailable":"Не удалось проверить заявку кассы",
     "kassa_binding_ambiguous":"К сделке привязано несколько заявок",

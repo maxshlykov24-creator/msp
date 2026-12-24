@@ -259,39 +259,104 @@ function PayrollEnqueueCard() {
  * приходят только синком, редактировать их здесь нельзя — можно проверить, что
  * новый прайс доехал и нет позиций без цены.
  */
-function OperationsCard(){
-  type Issue={number:number;reason:string};
-  type Monitor={local:boolean;importEnabled?:boolean;overdue:{id:string;number?:number;deadline:string;kind:string}[];
-    review?:Issue[];history?:Issue[];status?:{last_import?:string;import_failure?:string;stale:boolean;pending:number;discrepancies:number}};
-  const [data,setData]=useState<Monitor>();
-  const [error,setError]=useState(false);
-  const refresh=useCallback(async()=>{
-    if(USE_MOCK)return;
-    try{setData(await api.get<Monitor>("/admin/operations"));setError(false);}catch{setError(true);}
-  },[]);
-  useEffect(()=>{void refresh();},[refresh]);
-  if(!data&&!error)return null;
-  const link=(n:number)=><a className="underline" href={"#board/all/all/"+n}>№{n}</a>;
-  const labels:Record<string,string>={paymentin:"проверить оплату",field_type:"поле CRM",review:"сверить историю",
-    binding:"проверить привязку",verify_link_or_fields:"проверить связь и поля CRM",network:"нет связи"};
-  const issues=(title:string,rows?:Issue[])=>rows?.length?<details><summary className="cursor-pointer">{title} · {rows.length}</summary>
-    {rows.map(r=><p key={r.number}>{link(r.number)} · {labels[r.reason]??r.reason}</p>)}</details>:null;
-  const s=data?.status;
-  return <section className="rounded-xl border border-white/10 p-4 text-sm space-y-2">
-    <div className="flex justify-between"><strong>Контроль кассы</strong><button type="button" onClick={refresh} className="underline">Обновить</button></div>
-    {error&&<p role="alert">Не удалось обновить данные проверки</p>}
-    {data?.local&&s&&<>
-      <p>Локальный учёт · расхождений при движении {s.discrepancies} · в очереди CRM {s.pending}</p>
-      <p className={s.import_failure||s.stale?"text-amber-400":""}>
-        {!data.importEnabled?"Автозагрузка отключена":s.import_failure||s.stale?"Загрузка задерживается":"Автозагрузка включена"}
-        {s.last_import&&" · последняя загрузка "+new Date(s.last_import).toLocaleString("ru-RU")}</p>
-      {issues("Требует проверки в CRM",data.review)}
-      {issues("Старые заявки для сверки. Не повторяй оплату",data.history)}
-    </>}
-    {data&&<details><summary className="cursor-pointer">Просроченные задачи · {data.overdue.length}</summary>
-      {data.overdue.map(t=><p key={t.id}>{t.number?link(t.number):"Без заявки"} · {t.kind==="reserve"?"Отложить":t.kind==="movement"?"Отправить":"Принять"} · {t.deadline.slice(0,10)}</p>)}
-    </details>}
-  </section>;
+function OperationsCard() {
+  type Issue = { number: number; reason: string };
+  type Monitor = {
+    local: boolean;
+    importEnabled?: boolean;
+    overdue: { id: string; number?: number; deadline: string; kind: string }[];
+    review?: Issue[];
+    history?: Issue[];
+    status?: {
+      last_import?: string;
+      import_failure?: string;
+      stale: boolean;
+      pending: number;
+      discrepancies: number;
+    };
+  };
+  const [data, setData] = useState<Monitor>();
+  const [error, setError] = useState(false);
+  const refresh = useCallback(async () => {
+    if (USE_MOCK) return;
+    try {
+      setData(await api.get<Monitor>("/admin/operations"));
+      setError(false);
+    } catch {
+      setError(true);
+    }
+  }, []);
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
+  if (!data && !error) return null;
+  const link = (n: number) => (
+    <a className="underline" href={"#board/all/all/" + n}>
+      №{n}
+    </a>
+  );
+  const labels: Record<string, string> = {
+    paymentin: "проверить оплату",
+    field_type: "поле CRM",
+    review: "сверить историю",
+    binding: "проверить привязку",
+    verify_link_or_fields: "проверить связь и поля CRM",
+    network: "нет связи",
+  };
+  const issues = (title: string, rows?: Issue[]) =>
+    rows?.length ? (
+      <details>
+        <summary className="cursor-pointer">
+          {title} · {rows.length}
+        </summary>
+        {rows.map((r) => (
+          <p key={r.number}>
+            {link(r.number)} · {labels[r.reason] ?? r.reason}
+          </p>
+        ))}
+      </details>
+    ) : null;
+  const s = data?.status;
+  return (
+    <section className="rounded-xl border border-white/10 p-4 text-sm space-y-2">
+      <div className="flex justify-between">
+        <strong>Контроль кассы</strong>
+        <button type="button" onClick={refresh} className="underline">
+          Обновить
+        </button>
+      </div>
+      {error && <p role="alert">Не удалось обновить данные проверки</p>}
+      {data?.local && s && (
+        <>
+          <p>
+            Локальный учёт · расхождений при движении {s.discrepancies} · в очереди CRM {s.pending}
+          </p>
+          <p className={s.import_failure || s.stale ? "text-amber-400" : ""}>
+            {!data.importEnabled
+              ? "Автозагрузка отключена"
+              : s.import_failure || s.stale
+                ? "Загрузка задерживается"
+                : "Автозагрузка включена"}
+            {s.last_import && " · последняя загрузка " + new Date(s.last_import).toLocaleString("ru-RU")}
+          </p>
+          {issues("Требует проверки в CRM", data.review)}
+          {issues("Старые заявки для сверки. Не повторяй оплату", data.history)}
+        </>
+      )}
+      {data && (
+        <details>
+          <summary className="cursor-pointer">Просроченные задачи · {data.overdue.length}</summary>
+          {data.overdue.map((t) => (
+            <p key={t.id}>
+              {t.number ? link(t.number) : "Без заявки"} ·{" "}
+              {t.kind === "reserve" ? "Отложить" : t.kind === "movement" ? "Отправить" : "Принять"} ·{" "}
+              {t.deadline.slice(0, 10)}
+            </p>
+          ))}
+        </details>
+      )}
+    </section>
+  );
 }
 
 function PriceAuditCard() {
@@ -312,7 +377,8 @@ function PriceAuditCard() {
     setBusy(true);
     setError(null);
     try {
-      await api.post("/admin/sync/products", {});
+      const sync=await api.post<{disabled?:boolean}>("/admin/sync/products", {});
+      if(sync.disabled)throw new Error("Импорт отключён. В кассе сохранён последний загруженный каталог.");
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Синк не прошёл");
@@ -329,9 +395,9 @@ function PriceAuditCard() {
   return (
     <div className="card p-4 space-y-3">
       <div>
-        <div className="text-white font-semibold">Цены и синк номенклатуры</div>
+        <div className="text-white font-semibold">Цены и обновление каталога</div>
         <div className="hint-only text-[12px] text-mute mt-1">
-          Прайс правится в МойСклад. После обновления прогони синк и проверь, что позиций без цены нет.
+          После загрузки проверь позиции без цены.
         </div>
       </div>
       {data && (

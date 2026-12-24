@@ -30,6 +30,7 @@ const schema = z.object({
 
   // МойСклад
   KASSA_MODE: z.enum(["legacy", "local"]).default("legacy"),
+  LOCAL_CRM_ENABLED: z.enum(["true","false"]).default("true"),
   MS_IMPORT_ENABLED: z.enum(["true", "false"]).default("false"),
   MOYSKLAD_API_BASE: z.string().optional(),
   MOYSKLAD_API_TOKEN: z.string().optional(),

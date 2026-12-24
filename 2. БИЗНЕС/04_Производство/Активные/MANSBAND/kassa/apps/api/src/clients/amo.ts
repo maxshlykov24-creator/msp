@@ -238,13 +238,14 @@ export async function listLeadsInPipelineStatuses(
   return all;
 }
 
-export async function getLead(id: number): Promise<AmoLead | null> {
+export async function getLead(id: number, strict=false): Promise<AmoLead | null> {
   try {
     const lead = await http.get<AmoLead>(`/leads/${id}?with=contacts`);
     // amo иногда отвечает 200 с пустым телом / без id — для вебхука это «не найдено».
     if (!lead || !Number.isFinite(Number(lead.id)) || Number(lead.id) <= 0) return null;
     return lead;
-  } catch {
+  } catch (error) {
+    if(strict)throw error;
     return null;
   }
 }
@@ -371,7 +372,7 @@ export async function getLeadsByIds(ids: number[]): Promise<AmoLead[]> {
 export function pickOpenSalesLead(
   leads: AmoLead[],
   pipelineId: number,
-  opts?: { excludeStatusIds?: number[]; closedOrJunkIds?: Set<number>; claimedLeadIds?: Set<number> }
+  opts?: { excludeStatusIds?: number[]; closedOrJunkIds?: Set<number>; claimedLeadIds?: Set<number>; requireUnique?: boolean }
 ): AmoLead | null {
   const closed = opts?.closedOrJunkIds ?? new Set([142, 143]);
   const exclude = new Set(opts?.excludeStatusIds ?? []);
@@ -384,6 +385,7 @@ export function pickOpenSalesLead(
   );
   if (candidates.length === 0) return null;
   if (candidates.length === 1) return candidates[0]!;
+  if(opts?.requireUnique)throw new Error("У контакта несколько открытых сделок");
   candidates.sort((a, b) => (b.updated_at ?? b.created_at ?? 0) - (a.updated_at ?? a.created_at ?? 0));
   return candidates[0]!;
 }
@@ -396,11 +398,19 @@ export interface AmoCompany {
   custom_fields_values?: Array<{ field_id?: number; field_code?: string; values: Array<{ value: unknown }> }> | null;
 }
 
-export async function findCompanyByName(name: string): Promise<AmoCompany | null> {
+export async function findCompanyByName(name: string, verifiedPhone?:string): Promise<AmoCompany | null> {
   const res = await http.get<AmoListResponse<AmoCompany>>(
     `/companies?query=${encodeURIComponent(name)}&limit=10`
   );
   const companies = res._embedded?.companies ?? [];
+  if(verifiedPhone!==undefined){
+    const exact=companies.filter(c=>c.name.trim().toLowerCase()===name.trim().toLowerCase());
+    const phone=phoneTail(verifiedPhone);
+    if(!exact.length)return null;
+    if(exact.length!==1 || !phone || !exact[0]?.custom_fields_values?.some(f=>f.field_code==="PHONE" &&
+      f.values.some(v=>phoneTail(String(v.value))===phone)))throw new Error("Компания требует сверки");
+    return exact[0];
+  }
   return companies.find((c) => c.name.toLowerCase() === name.toLowerCase()) ?? companies[0] ?? null;
 }
 

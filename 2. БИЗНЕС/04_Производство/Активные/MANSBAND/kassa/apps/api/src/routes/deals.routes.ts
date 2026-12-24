@@ -38,7 +38,7 @@ import { getUserById } from "../services/auth.js";
 import { canAccessTask } from "./tasks.routes.js";
 import { filterBoard, isDealOverdue, isDealRelevantToUser, moscowTodayYmd, taskTitle } from "@kassa/shared";
 import type { Deal } from "@kassa/shared";
-import { jobState, savedByKey, retrySave } from "../services/dealSaveJobs.js";
+import { jobState, savedByKey, retrySave, checkoutSignature, markLocalSaved } from "../services/dealSaveJobs.js";
 import * as deals from "../services/deals.js";
 import * as sale from "../services/sale.js";
 import type { PhotoInput } from "../services/sale.js";
@@ -305,8 +305,9 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
       if (until) requested.reservedUntil = until;
     }
     const background = (req.query as {background?:string}).background === "1";
+    const signature=localMode()?checkoutSignature(requested):undefined;
     if (background || localMode()) {
-      const prior = await savedByKey(idempotencyKey,req.user.sub);
+      const prior = await savedByKey(idempotencyKey,req.user.sub,signature);
       if (prior) return prior;
       const invalid = financialDealError(requested as Deal, photos?.length ?? 0);
       if (invalid) return reply.code(400).send({message:invalid});
@@ -327,12 +328,12 @@ export default async function dealsRoutes(app: FastifyInstance, dependencies: {
           saveJob:{actorId:req.user.sub,who:req.user.name,role:req.user.role,photos:[],fulfill:fulfillNow}
         });
         if(duplicate){
-          const owned=await savedByKey(idempotencyKey,req.user.sub);
+          const owned=await savedByKey(idempotencyKey,req.user.sub,signature);
           if(!owned) throw Object.assign(new Error("Ключ сохранения уже занят"),{statusCode:409});
           return {saved:owned,duplicate};
         }
         const saved=await sale.postLocal(deal,req.user.name,photos??[]);
-        await localSql`update deal_save_jobs set state='done' where deal_number=${deal.number}`;
+        await markLocalSaved(deal.number,signature!);
         await appendAudit({actor:{id:req.user.sub,name:req.user.name,role:req.user.role},
           action:"deal.created",entityType:"deal",entityId:String(deal.number),after:saved});
         return {saved,duplicate};

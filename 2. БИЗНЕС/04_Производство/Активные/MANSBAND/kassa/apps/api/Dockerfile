@@ -32,6 +32,7 @@ COPY --from=build /app/apps/api/scripts/crm-analytics-touch.mjs ./scripts/crm-an
 COPY --from=build /app/apps/api/scripts/crm-analytics-calls.mjs ./scripts/crm-analytics-calls.mjs
 COPY --from=build /app/apps/api/scripts/sync-telphin.mjs ./scripts/sync-telphin.mjs
 COPY --from=build /app/apps/api/scripts/stage-sla-sync.mjs ./scripts/stage-sla-sync.mjs
+COPY --from=build /app/apps/api/scripts/local-cutover.mjs ./scripts/local-cutover.mjs
 COPY --from=build /app/apps/api/drizzle ./drizzle
 COPY --from=build /app/apps/api/package.json ./package.json
 COPY --from=build /app/packages/shared/dist ./node_modules/@kassa/shared/dist

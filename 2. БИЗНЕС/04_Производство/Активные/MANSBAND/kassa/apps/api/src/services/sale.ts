@@ -84,60 +84,94 @@ function saleLineItems(deal: Deal) {
 }
 
 // The original snapshot is immutable. A historical payment is never re-created by editing a deal.
-export async function postLocal(deal:Deal, who:string, photos:PhotoInput[]=[], before?:Deal) {
-  return atomic(async()=>{
-    const [row]=await pg`select data from deals where number=${deal.number} for update`;
-    const current=row?.data as Deal | undefined;
-    if(!current || current.moneyCancellation || deal.moneyCancellation)
-      throw Object.assign(new Error("Заявка недоступна для проведения"),{statusCode:409});
-    if(current.id!==deal.id || before && (!isDeepStrictEqual(current.history??[],before.history??[]) ||
-       current.localPostedAt!==before.localPostedAt || !isDeepStrictEqual(current.payments,before.payments)))
-      throw Object.assign(new Error("Заявка уже изменилась. Обновите карточку."),{statusCode:409});
-    if(current.amoLeadId)deal.amoLeadId=current.amoLeadId;
-    if(current.crmState)deal.crmState=current.crmState;
-    if(deal.isTest) return deals.persist({...deal,syncStatus:"synced"});
-    const baseline=before ? (await pg`select snapshot,sync_status,reconciled_at from local_baseline where deal_number=${deal.number}`)[0] : undefined;
-    const historical=baseline?.snapshot as Deal|undefined;
-    const closedBefore=historical && ["Успех","Товар выдан","Сертификат оплачен","Сертификат продан"].includes(historical.stage);
-    const unresolved=baseline && baseline.sync_status!=="synced" && !baseline.reconciled_at;
-    const commentOnly=before && deal.history?.at(-1)?.action.startsWith("Комментарий: ");
-    const validation=commentOnly ? null : financialDealError(deal,photos.length);
-    if(validation)throw Object.assign(new Error(validation),{statusCode:400});
-    await keepPhotos(deal,photos);
-    deal.paymentStatus=paymentStatusLabel(deal);
-    if(deal.stage==="Успех")deal.completedAt??=new Date().toISOString();
-    if(!before && deal.kind==="company" && deal.invoiceStatus==="paid")
-      throw Object.assign(new Error("Оплату счёта подтверждают из очереди проверки"),{statusCode:409});
-    if(closedBefore && before && (!isDeepStrictEqual(deal.items,before.items) || !isDeepStrictEqual(deal.payments,before.payments)))
-      throw Object.assign(new Error("Для завершённой заявки нужна отдельная корректировка"),{statusCode:409});
-    const confirmAccount=deal.kind==="company" && deal.invoiceStatus==="paid" && before?.invoiceStatus!=="paid";
-    const prior=confirmAccount && before ? {...before,payments:before.payments.filter(p=>paymentKind(p.methodId)!=="account")}:before;
-    if(!commentOnly)await recordIncoming(deal,who,prior);
-    if(!commentOnly && !closedBefore && !deal.localPostedAt && !deal.msDemandId && !deal.msOrderId) {
+export async function postLocal(deal: Deal, who: string, photos: PhotoInput[] = [], before?: Deal) {
+  return atomic(async () => {
+    const [row] = await pg`select data from deals where number=${deal.number} for update`;
+    const current = row?.data as Deal | undefined;
+    if (!current || current.moneyCancellation || deal.moneyCancellation)
+      throw Object.assign(new Error("Заявка недоступна для проведения"), { statusCode: 409 });
+    if (
+      current.id !== deal.id ||
+      (before &&
+        (!isDeepStrictEqual(current.history ?? [], before.history ?? []) ||
+          current.localPostedAt !== before.localPostedAt ||
+          !isDeepStrictEqual(current.payments, before.payments)))
+    )
+      throw Object.assign(new Error("Заявка уже изменилась. Обновите карточку."), { statusCode: 409 });
+    if (current.amoLeadId) deal.amoLeadId = current.amoLeadId;
+    if (current.crmState) deal.crmState = current.crmState;
+    if (deal.isTest) return deals.persist({ ...deal, syncStatus: "synced" });
+    const baseline = before
+      ? (
+          await pg`select snapshot,sync_status,reconciled_at from local_baseline where deal_number=${deal.number}`
+        )[0]
+      : undefined;
+    const historical = baseline?.snapshot as Deal | undefined;
+    const closedBefore =
+      historical &&
+      ["Успех", "Товар выдан", "Сертификат оплачен", "Сертификат продан"].includes(historical.stage);
+    const unresolved = baseline && baseline.sync_status !== "synced" && !baseline.reconciled_at;
+    const commentOnly = before && deal.history?.at(-1)?.action?.startsWith("Комментарий: ");
+    const validation = commentOnly ? null : financialDealError(deal, photos.length);
+    if (validation) throw Object.assign(new Error(validation), { statusCode: 400 });
+    await keepPhotos(deal, photos);
+    const unconfirmed =
+      deal.kind === "company" && deal.invoiceStatus !== "paid"
+        ? deal.payments
+            .filter((p) => paymentKind(p.methodId) === "account")
+            .reduce((sum, p) => sum + p.amount, 0)
+        : 0;
+    deal.paymentStatus = paymentStatusLabel({ ...deal, paid: deal.paid - unconfirmed });
+    if (deal.stage === "Успех") deal.completedAt ??= new Date().toISOString();
+    if (!before && deal.kind === "company" && deal.invoiceStatus === "paid")
+      throw Object.assign(new Error("Оплату счёта подтверждают из очереди проверки"), { statusCode: 409 });
+    if (
+      closedBefore &&
+      before &&
+      (!isDeepStrictEqual(deal.items, before.items) || !isDeepStrictEqual(deal.payments, before.payments))
+    )
+      throw Object.assign(new Error("Для завершённой заявки нужна отдельная корректировка"), {
+        statusCode: 409,
+      });
+    const confirmAccount =
+      deal.kind === "company" && deal.invoiceStatus === "paid" && before?.invoiceStatus !== "paid";
+    const prior =
+      confirmAccount && before
+        ? { ...before, payments: before.payments.filter((p) => paymentKind(p.methodId) !== "account") }
+        : before;
+    if (!commentOnly) await recordIncoming(deal, who, prior);
+    if (!commentOnly && !closedBefore && !deal.localPostedAt && !deal.msDemandId && !deal.msOrderId) {
       await issueCertificateIfNeeded(deal);
-      const fulfill=["sale","company","delivery","refund","exchange"].includes(deal.kind)
-        && (deal.stage==="Успех" || deal.kind==="company" && deal.stage==="Товар выдан")
-        && (deal.kind!=="company" || deal.issued && (deal.invoiceStatus==="paid" || !deal.invoiceNo && !deal.payments.some(p=>paymentKind(p.methodId)==="account")))
-        && (deal.total<=0 || deal.paid>=deal.total);
-      if(fulfill) {
-        await postGoods(deal,who);
-        await processCashOuts(deal,undefined,undefined,who);
+      const fulfill =
+        ["sale", "company", "delivery", "refund", "exchange"].includes(deal.kind) &&
+        (deal.stage === "Успех" || (deal.kind === "company" && deal.issued && deal.stage !== "Провал")) &&
+        (deal.kind !== "company" ||
+          (deal.issued &&
+            (deal.invoiceStatus === "paid" ||
+              (!deal.invoiceNo && !deal.payments.some((p) => paymentKind(p.methodId) === "account"))))) &&
+        (deal.total <= 0 || deal.paid >= deal.total);
+      if (fulfill) {
+        await postGoods(deal, who);
+        await processCashOuts(deal, undefined, undefined, who);
         await noteSuitBreaks(deal);
       }
-      await enqueueOperationalTasks(deal,who);
+      await enqueueOperationalTasks(deal, who);
       await enqueueEdwin(deal);
-      await enqueueSary(deal,who);
+      await enqueueSary(deal, who);
     }
-    if(!commentOnly)await taskFlow.cancelObsoleteStageTasks(deal,who);
-    await enqueueCrm(deal,who,before,Boolean(unresolved && !deal.amoLeadId));
-    if(!unresolved){
-      deal.syncStatus="synced";
-      deal.syncError=undefined;
-      deal.financialSyncRequired=false;
+    if (!commentOnly) await taskFlow.cancelObsoleteStageTasks(deal, who);
+    await enqueueCrm(deal, who, before, Boolean(unresolved && !deal.amoLeadId));
+    if (!unresolved) {
+      deal.syncStatus = "synced";
+      deal.syncError = undefined;
+      deal.financialSyncRequired = false;
     }
-    if(!commentOnly && !closedBefore && (!before || !isDeepStrictEqual(before.payments,deal.payments))){
-      const oldIds=new Set(before?.payments.map(p=>p.id));
-      await redeemCertificatesFromPayments({...deal,payments:deal.payments.filter(p=>!oldIds.has(p.id))});
+    if (!commentOnly && !closedBefore && (!before || !isDeepStrictEqual(before.payments, deal.payments))) {
+      const oldIds = new Set(before?.payments.map((p) => p.id));
+      await redeemCertificatesFromPayments({
+        ...deal,
+        payments: deal.payments.filter((p) => !oldIds.has(p.id)),
+      });
     }
     return deals.persist(deal);
   });
@@ -647,7 +681,9 @@ export async function ensureAmoLead(deal: Deal): Promise<number | null> {
   try {
     let contactId: number | undefined;
     if (deal.clientPhone) {
-      const existing = await amo.findContactByPhone(deal.clientPhone);
+      const matches=await amo.findContactsByPhone(deal.clientPhone);
+      if(localMode() && matches.length>1)throw new Error("Нужно сверить контакты CRM");
+      const existing = matches[0];
       const contact = existing ?? (await withIdempotency(`amo:${deal.id}:contact`, "amo", () => amo.createContact(deal.clientName, deal.clientPhone, deal.email))).result;
       contactId = contact.id;
     } else if (!deal.contactDeclined && deal.clientName && deal.clientName !== "—") {
@@ -702,7 +738,7 @@ export async function ensureAmoLead(deal: Deal): Promise<number | null> {
         const linked = await amo.getLeadsByIds(await amo.listLeadIdsByContact(contactId));
         const open = amo.pickOpenSalesLead(linked, pipelineId, {
           excludeStatusIds: certStatusIds, closedOrJunkIds: CLOSED_OR_JUNK_STATUS_IDS,
-          claimedLeadIds: claimed,
+          claimedLeadIds: claimed, requireUnique:localMode(),
       });
       if (open) {
         await updateLeadResilient(open.id, { statusId, price: deal.total, customFields });

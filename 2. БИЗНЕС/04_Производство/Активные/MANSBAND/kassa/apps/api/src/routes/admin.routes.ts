@@ -15,30 +15,31 @@ import { syncEnterDates } from "../services/stockStats.js";
 
 // Ручной запуск синхронизаций (только админ).
 export default async function adminRoutes(app: FastifyInstance) {
-  app.get("/admin/operations", {preHandler:[app.requireRoles(["rop","admin"])]}, async (_req,reply)=>{
-    reply.header("Cache-Control","no-store");
-    const overdue=await sql`
-      with due as (select t.id,t.kind,t.deal_number as number,
-        coalesce(nullif(t.metadata->>'dueAt',''),nullif(t.metadata->>'dueDate',''),
-          case when t.kind='reserve' then coalesce(d.data->>'reservedUntil',d.data->>'deferredUntil') end) as deadline
-        from tasks t left join deals d on d.number=t.deal_number
-        where t.status='pending' and t.kind in ('reserve','movement','movement_accept')
-          and coalesce(d.data->>'isTest','false')<>'true' and not coalesce(d.data?'moneyCancellation',false))
-      select * from due where
-        case when deadline like '%T%Z' then deadline<to_char(now() at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
-        else left(deadline,10)<to_char(now() at time zone 'Europe/Moscow','YYYY-MM-DD') end order by deadline`;
-    if(!localMode())return {local:false,overdue};
-    const [status]=await sql`select started_at,last_import,import_failure,
-      coalesce(last_import,started_at)<now()-interval '35 minutes' as stale,
-      (select count(*)::int from local_movements where discrepancy) as discrepancies,
-      (select count(*)::int from local_crm_queue where state='pending') as pending
-      from local_cutover`;
-    const review=await sql`select deal_number as number, coalesce(reason,'binding') as reason from local_crm_queue
-      where state='review' or state='pending' and due<now()-interval '10 minutes' order by due`;
-    const history=await sql`select deal_number as number,coalesce(error_class,'review') as reason
-      from local_baseline where sync_status<>'synced' and reconciled_at is null
-      and coalesce(snapshot->>'isTest','false')<>'true' order by deal_number`;
-    return {local:true,importEnabled:importEnabled(),status,overdue,review,history};
+  app.get("/admin/operations", { preHandler: [app.requireRoles(["rop", "admin"])] }, async (_req, reply) => {
+    reply.header("Cache-Control", "no-store");
+    const overdue = await sql`
+        with due as (select t.id,t.kind,t.deal_number as number,
+          coalesce(nullif(t.metadata->>'dueAt',''),nullif(t.metadata->>'dueDate',''),
+            case when t.kind='reserve' then coalesce(d.data->>'reservedUntil',d.data->>'deferredUntil') end) as deadline
+          from tasks t left join deals d on d.number=t.deal_number
+          where t.status='pending' and t.kind in ('reserve','movement','movement_accept')
+            and coalesce(d.data->>'isTest','false')<>'true' and not coalesce(d.data?'moneyCancellation',false))
+        select * from due where
+          case when deadline like '%T%Z' then deadline<to_char(now() at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+          else left(deadline,10)<to_char(now() at time zone 'Europe/Moscow','YYYY-MM-DD') end order by deadline`;
+    if (!localMode()) return { local: false, overdue };
+    const [status] = await sql`select started_at,last_import,import_failure,
+        coalesce(last_import,started_at)<now()-interval '35 minutes' as stale,
+        (select count(*)::int from local_movements where discrepancy) as discrepancies,
+        (select count(*)::int from local_crm_queue where state='pending') as pending
+        from local_cutover`;
+    const review =
+      await sql`select deal_number as number, coalesce(reason,'binding') as reason from local_crm_queue
+        where state='review' or state='pending' and due<now()-interval '10 minutes' order by due`;
+    const history = await sql`select deal_number as number,coalesce(error_class,'review') as reason
+        from local_baseline where sync_status<>'synced' and reconciled_at is null
+        and coalesce(snapshot->>'isTest','false')<>'true' order by deal_number`;
+    return { local: true, importEnabled: importEnabled(), status, overdue, review, history };
   });
 
   app.post("/admin/sync", { preHandler: [app.requireAdmin] }, async () => {

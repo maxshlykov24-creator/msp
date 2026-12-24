@@ -25,8 +25,12 @@ export const db = new Proxy(root, {
   },
 });
 export const sql = new Proxy(pool, {
-  apply(target, self, args) { return Reflect.apply(current.getStore()?.sql ?? target, self, args); },
-  get(target, key) { return Reflect.get(current.getStore()?.sql ?? target, key); },
+  apply(target, self, args) {
+    return Reflect.apply(current.getStore()?.sql ?? target, self, args);
+  },
+  get(target, key) {
+    return Reflect.get(current.getStore()?.sql ?? target, key);
+  },
 });
 export function afterCommit(event: () => void) {
   const tx = current.getStore();
@@ -34,17 +38,21 @@ export function afterCommit(event: () => void) {
   tx.events.push(event);
   return true;
 }
-export function inTransaction() { return !!current.getStore(); }
+export function inTransaction() {
+  return !!current.getStore();
+}
 export async function atomic<T>(run: () => Promise<T>): Promise<T> {
   if (inTransaction()) return run();
   const events: Session["events"] = [];
-  const result = await pool.begin(async connection => {
+  const result = await pool.begin(async (connection) => {
     const session = connection as unknown as typeof pool;
-    Object.defineProperty(session,"options",{value:pool.options});
+    Object.defineProperty(session, "options", { value: pool.options });
     const executor = drizzle(session, { schema });
     // Nested repositories join this transaction. Any SQL error aborts the whole checkout.
-    Object.defineProperty(executor, "transaction", {value: (fn: (tx:typeof executor)=>Promise<unknown>) => fn(executor)});
-    return current.run({db:executor,sql:session,events},run);
+    Object.defineProperty(executor, "transaction", {
+      value: (fn: (tx: typeof executor) => Promise<unknown>) => fn(executor),
+    });
+    return current.run({ db: executor, sql: session, events }, run);
   });
   for (const event of events) event();
   return result as T;

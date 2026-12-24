@@ -1,4 +1,6 @@
 import type { Deal } from "@kassa/shared";
+import { createHash } from "node:crypto";
+import { localMode } from "../env.js";
 import { sql } from "../db/index.js";
 import { withOperationLock } from "../lib/idempotency.js";
 import { getByNumber } from "./deals.js";
@@ -6,9 +8,41 @@ import { processSale, type PhotoInput } from "./sale.js";
 import { notifyDeal } from "./notify.js";
 import { broadcast } from "../ws/hub.js";
 
-export async function savedByKey(key: string, user: string): Promise<Deal | undefined> {
-  const [row] = await sql<{data:Deal}[]>`select d.data from deal_save_jobs j join deals d on d.number=j.deal_number
+type Checkout = Pick<
+  Deal,
+  "store" | "kind" | "total" | "paid" | "items" | "payments" | "linkedDealNumber" | "clientPhone"
+>;
+export function checkoutSignature(d: Checkout) {
+  const data = [
+    d.kind,
+    d.store,
+    d.linkedDealNumber,
+    d.clientPhone?.replace(/\D/g, "") || "",
+    d.total,
+    d.paid,
+    d.items.map((i) => [i.productId, i.qty, i.price, i.discountPct, i.discountRub, !!i.isReturn]),
+    d.payments.map((p) => [p.id, p.methodId, p.amount, p.certificateNumber]),
+  ];
+  return createHash("sha256").update(JSON.stringify(data)).digest("hex");
+}
+export async function markLocalSaved(number: number, signature: string) {
+  await sql`insert into idempotency_keys(key,scope,result) values(${"checkout:" + number},'checkout',${JSON.stringify({ signature })})`;
+  await sql`update deal_save_jobs set state='done' where deal_number=${number}`;
+}
+export async function savedByKey(key: string, user: string, signature?: string): Promise<Deal | undefined> {
+  const [row] = await sql<
+    { data: Deal }[]
+  >`select d.data from deal_save_jobs j join deals d on d.number=j.deal_number
     where d.idempotency_key=${key} and j.actor_id=${user}`;
+  if (row && signature && localMode()) {
+    const [prior] =
+      await sql`select result->>'signature' as signature from idempotency_keys where key=${"checkout:" + row.data.number}`;
+    if (prior?.signature && prior.signature !== signature)
+      throw Object.assign(
+        new Error("Заявка с этим ключом уже сохранена с другими данными. Откройте сохранённую заявку."),
+        { statusCode: 409 },
+      );
+  }
   return row?.data;
 }
 
