@@ -1,3 +1,4 @@
+import { getDayStore } from "./dayStore.js";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { and, desc, eq, gte, lt, sql } from "drizzle-orm";
@@ -285,9 +286,21 @@ export async function cashShift(store: string, cutoff = new Date().toISOString()
     .where(and(sql`${dealsTable.data}->>'store' = ${store}`,sql`${ledger.kind} in ('cash','cash_out')`,sql`${ledger.createdAt} > ${from}::timestamptz and ${ledger.createdAt} <= ${cutoff}::timestamptz`));
   return {store,from,cutoff,previousId:previous?.id??null,openingCash:previous?.countedCash==null?null:previous.countedCash/100,movement:movements.filter(row=>!isTestDeal(row.deal as Deal)).reduce((sum,row)=>sum+row.amount,0)/100,operations:movements.filter(row=>!isTestDeal(row.deal as Deal)).length};
 }
-export async function closeCashShift(input: {store:string;cutoff:string;previousId:string|null;openingCash:number;countedCash:number;adjustment:number;reason:string}, actor: {name:string;role:string}) {
+type ShiftActor = { sub?: string; role: string };
+
+export async function requireShiftStore(
+  actor: ShiftActor, store: string, tx?: Parameters<typeof getDayStore>[1]
+) {
+  if (["admin", "rop"].includes(actor.role)) return;
+  if (actor.sub && ["consultant", "seller"].includes(actor.role) &&
+      (await getDayStore(actor.sub, tx)).store === store) return;
+  throw Object.assign(new Error("Доступен только ваш магазин на сегодня"), { statusCode: 403 });
+}
+
+export async function closeCashShift(input: {store:string;cutoff:string;previousId:string|null;openingCash:number;countedCash:number;adjustment:number;reason:string}, actor: ShiftActor & {name:string}) {
   return db.transaction(async tx=>{
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${"cash-close:"+input.store},717))`);
+    await requireShiftStore(actor, input.store, tx);
     const current=await cashShift(input.store,input.cutoff);
     if(new Date(input.cutoff).valueOf()<=new Date(current.from).valueOf())throw Object.assign(new Error("Период сверки уже закрыт"),{statusCode:409});
     if(current.previousId!==input.previousId)throw Object.assign(new Error("Смена уже сверена другим сотрудником. Обновите данные."),{statusCode:409});

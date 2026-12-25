@@ -29,9 +29,11 @@ function response(day: string, store: Store | null) {
   return { day, store, validForMs: Math.max(0, Date.parse(day + "T21:00:00Z") - Date.now()) };
 }
 
-export async function getDayStore(userId: string) {
-  const [row] = await db.select({ value: appSettings.value }).from(appSettings)
+export async function getDayStore(userId: string, tx?: Tx) {
+  const query = (tx ?? db).select({ value: appSettings.value }).from(appSettings)
     .where(eq(appSettings.key, prefix + userId));
+  // При закрытии смены назначение не должно поменяться между проверкой и записью.
+  const [row] = await (tx ? query.for("share") : query);
   const day = moscowTodayYmd();
   return response(day, todayStore(row?.value, day));
 }

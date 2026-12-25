@@ -111,9 +111,23 @@ try {
     await app.register(auth, { accountAllowsSession: async () => true });
     await app.register(routes, { prefix: "/api" });
     await app.register((await import("../dist/routes/admin.routes.js")).default, { prefix: "/api" });
+    await app.register((await import("../dist/routes/stats.routes.js")).default, { prefix: "/api" });
     await app.register(legacySale, { prefix: "/api" });
     await app.ready();
     const headers = { authorization: "Bearer " + app.jwt.sign({ sub: user, role: "consultant", name: "QA" }) };
+    const shift = (shop) => app.inject({ url: "/api/shifts/current?store=" + encodeURIComponent(shop), headers });
+    assert.equal((await shift(store)).statusCode, 200);
+    const otherShop = "На Пятницкой";
+    assert.equal((await shift(otherShop)).statusCode, 403);
+    const wrongClose = await app.inject({ method: "POST", url: "/api/shifts/close", headers,
+      payload: {store:otherShop, cutoff:new Date().toISOString(), previousId:null,
+        openingCash:0, countedCash:0, adjustment:0, reason:"QA"} });
+    assert.equal(wrongClose.statusCode, 403);
+    assert.match(wrongClose.json().message, /магазин/);
+    const setDay = (day) => sql`update app_settings set value=${JSON.stringify({ day, store })} where key=${"day_store:" + user}`;
+    await setDay("2000-01-01");
+    assert.equal((await shift(store)).statusCode, 403);
+    await setDay(moscowTodayYmd());
     const [p] =
       await sql`select * from products where barcode in (select barcode from products group by barcode having count(*)=1) and barcode ~ '^[0-9]{13}$' and price>0 and ms_type='variant' and not exists(select 1 from local_movements where product_id=products.ms_id) order by random() limit 1`;
     const [s] = await sql`select * from ms_refs where kind='store' and name=${store}`;
