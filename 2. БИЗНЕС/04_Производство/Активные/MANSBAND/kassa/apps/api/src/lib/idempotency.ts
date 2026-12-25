@@ -8,7 +8,31 @@ import { HttpError } from "./http.js";
 
 // Длинная внешняя операция не должна занимать соединение пула бизнес-запросов.
 // Вложенные блокировки используют ту же сессию, поэтому не исчерпывают пул.
-const lockSql = postgres(getEnv().DATABASE_URL, {max:8,idle_timeout:1,connect_timeout:10});
+// reserve() может зависнуть, когда postgres.js одновременно закрывает свободное
+// соединение по таймеру. Пул малый, отдельный. В скриптах закрываем его явно.
+const lockSql = postgres(getEnv().DATABASE_URL, {
+  max: 8, idle_timeout: 0, max_lifetime: null, connect_timeout: 10,
+});
+
+function reserveLockSession() {
+  return new Promise<Awaited<ReturnType<typeof lockSql.reserve>>>((resolve, reject) => {
+    let expired = false;
+    const timeout = setTimeout(() => {
+      expired = true;
+      reject(Object.assign(new Error("Касса занята. Повторите операцию через несколько секунд."), { statusCode: 503 }));
+    }, 12_000);
+    lockSql.reserve().then(connection => {
+      clearTimeout(timeout);
+      // The callback must never run after the caller received a timeout.
+      if (expired) connection.release();
+      else resolve(connection);
+    }, error => {
+      clearTimeout(timeout);
+      reject(error);
+    });
+  });
+}
+
 type LockContext = { connection: Awaited<ReturnType<typeof sql.reserve>>; keys: Set<string> };
 const lockContext = new AsyncLocalStorage<LockContext>();
 
@@ -16,7 +40,7 @@ const lockContext = new AsyncLocalStorage<LockContext>();
 export async function withOperationLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const current = lockContext.getStore();
   if (!current) {
-    const connection = await lockSql.reserve();
+    const connection = await reserveLockSession();
     try { return await lockContext.run({connection,keys:new Set()}, () => withOperationLock(key,fn)); }
     finally { connection.release(); }
   }

@@ -22,7 +22,7 @@ globalThis.fetch = async () => {
   throw new Error("Forbidden network");
 };
 const { sql, atomic } = await import("../dist/db/index.js");
-const { closeOperationLocks } = await import("../dist/lib/idempotency.js");
+const { closeOperationLocks, withOperationLock } = await import("../dist/lib/idempotency.js");
 const { verifyMode, postTransfer, applyMovement } = await import("../dist/services/localOperations.js");
 const { acceptReceipt } = await import("../dist/services/localImport.js");
 const { localLabel } = await import("../dist/services/localLabel.js");
@@ -104,6 +104,17 @@ try {
     assert.deepEqual({ ...(await current()) }, { price, qty });
     console.log("Read-only import, new SKU, price, receipt, duplicate, partial page and recovery OK");
   } else {
+    const lockKey = randomUUID();
+    for (const delay of [0, 999, 1000, 1001]) {
+      await new Promise(resolve => setTimeout(resolve, delay));
+      assert.equal(await withOperationLock(lockKey, async () => "ready"), "ready");
+    }
+    const concurrent = await Promise.allSettled(Array.from({ length: 10 }, () =>
+      withOperationLock(lockKey, () => new Promise(resolve => setTimeout(resolve, 200)))));
+    assert.equal(concurrent.filter(x => x.status === "fulfilled").length, 1);
+    assert.ok(concurrent.every(x => x.status === "fulfilled" || x.reason.statusCode === 409));
+    assert.equal(await withOperationLock(lockKey, () => withOperationLock(lockKey + ":inner", async () => 1)), 1);
+    console.log("Session reuse, conflicting requests and nested locks OK");
     const user = randomUUID(),
       store = "На Бауманской";
     await sql`insert into users(id,name,login,password_hash,role) values(${user},'QA',${user},'none','consultant')`;

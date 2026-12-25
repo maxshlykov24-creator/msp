@@ -73,13 +73,18 @@ await hooks.register(webhooks,{
 });
 for(const route of ['amo','ms']) {
  assert((await hooks.inject({method:'POST',url:'/webhooks/'+route+'?secret=wrong',payload:{}})).statusCode===403,'webhook secret required');checks++;
- assert((await hooks.inject({method:'POST',url:'/webhooks/'+route+'?secret=change-me',payload:{}})).statusCode===503,'webhook failure must be retryable');checks++;
+ const r=await hooks.inject({method:'POST',url:'/webhooks/'+route+'?secret=change-me',payload:{}});
+ if(route==='ms' && process.env.KASSA_MODE==='local')
+   assert(r.statusCode===200 && r.json().scheduled===true,'local MS hook only acknowledges scheduled import');
+ else assert(r.statusCode===503,'webhook failure must be retryable');
+ checks++;
 }
-assert(calls===2,'invalid hook never invokes providers');checks++;
+assert(calls===(process.env.KASSA_MODE==='local'?1:2),'invalid or disabled hook never invokes providers');checks++;
 failSync=false;
 for(const route of ['amo','ms']) {
  assert((await hooks.inject({method:'POST',url:'/webhooks/'+route+'?secret=change-me',payload:{}})).statusCode===200,'webhook retry succeeds');checks++;
 }
+assert(calls===(process.env.KASSA_MODE==='local'?2:4),'local hook cannot reload external stock on retry');checks++;
 await hooks.close();console.log(JSON.stringify({checks,result:'passed',scope:'including webhook failures and retries'}));
 
 const {default:dealRoutes}=await import(new URL('../src/routes/deals.routes.ts',import.meta.url));
@@ -118,9 +123,19 @@ const financeApi=Fastify();await financeApi.register(auth,fixtureAccounts);
 await financeApi.register((await import('../src/routes/settings.routes.ts')).default);
 await financeApi.register((await import('../src/routes/stats.routes.ts')).default);
 assert((await financeApi.inject({method:'GET',url:'/shifts/current?store='+encodeURIComponent('На Бауманской')})).statusCode===401,'anonymous shift read');checks++;
-const sellerHeaders={authorization:'Bearer '+financeApi.jwt.sign({sub:'test',name:'Продавец',role:'consultant',store:'На Бауманской'})};
+const sellerHeaders={authorization:'Bearer '+financeApi.jwt.sign({sub:'test',name:'Продавец',role:'consultant',store:'На Пятницкой'})};
 assert((await financeApi.inject({method:'PUT',url:'/payroll/workdays',headers:sellerHeaders,payload:{}})).statusCode===403,'consultant cannot confirm payroll');checks++;
-assert((await financeApi.inject({method:'GET',url:'/shifts/current?store='+encodeURIComponent('На Пятницкой'),headers:sellerHeaders})).statusCode===403,'consultant cannot read another cashbox');checks++;
+// The account's old store claim cannot override the store selected today.
+const { mock } = await import("node:test");
+const { moscowTodayYmd } = await import("@kassa/shared");
+const { db: shiftDb } = await import("../src/db/index.ts");
+const dayRead = mock.method(shiftDb, "select", () => ({
+  from: () => ({where: () => [{value:{day:moscowTodayYmd(),store:"На Бауманской"}}]})
+}));
+try {
+  assert((await financeApi.inject({method:'GET',url:'/shifts/current?store='+encodeURIComponent('На Пятницкой'),headers:sellerHeaders})).statusCode===403,'consultant cannot read another cashbox');checks++;
+  assert(dayRead.mock.callCount()===1,'check current assignment in database');checks++;
+} finally {dayRead.mock.restore();}
 const managerHeaders={authorization:'Bearer '+financeApi.jwt.sign({sub:'test',name:'Руководитель',role:'admin'})};
 assert((await financeApi.inject({method:'PUT',url:'/payroll/workdays',headers:managerHeaders,payload:{consultant:'A',date:'2026-99-99',store:'На Бауманской',active:true,reason:'Проверка'}})).statusCode===400,'invalid date returns 400, not server failure');checks++;
 assert((await financeApi.inject({method:'POST',url:'/shifts/close',headers:managerHeaders,payload:{store:'На Бауманской',cutoff:'2099-01-01T00:00:00Z',previousId:null,openingCash:0,countedCash:0,adjustment:0,reason:'Проверка'}})).statusCode===409,'future cash cutoff rejected');checks++;
@@ -136,6 +151,16 @@ assert((await cancelApi.inject({method:'POST',url:'/deals/1/money-cancellation',
 await cancelApi.close();console.log(JSON.stringify({checks,result:'passed',scope:'including cancellation roles'}));
 // Контракт МС: product=entity/variant возвращает 400 (живой ответ 03.11.2026).
 const msClient=await import('../src/clients/ms.ts');
+if(process.env.KASSA_MODE==='local'){
+ let externalCalls=0;
+ globalThis.fetch=async()=>{externalCalls++;throw new Error('unexpected network')};
+ const {rejects}=await import('node:assert/strict');
+ for(const type of ['product','variant','bundle','service']){
+   await rejects(msClient.getStockForProduct('00000000-0000-4000-8000-000000000001',type),/запрещён/);checks++;
+ }
+ await rejects(msClient.createCounterparty('QA'),/запрещён/);checks++;
+ assert(externalCalls===0,'local mode cannot read MS stock or create counterparties');checks++;
+}else{
 globalThis.fetch=async(url)=>{
  const u=new URL(String(url));const filter=u.searchParams.get('filter');assert(filter.includes(';stockMode=all'),'zero stock included');const [key,href]=filter.split(';')[0].split('=');const type=new URL(href).pathname.split('/').at(-2);
  const valid=type==='variant'?key==='variant':key==='product';
@@ -144,6 +169,7 @@ globalThis.fetch=async(url)=>{
 for(const type of ['product','variant','bundle','service']){
  const rows=await msClient.getStockForProduct('00000000-0000-4000-8000-000000000001',type);
  assert(rows.length===1 && rows[0].meta.type===type && rows[0].stockByStore[0].stock===3,'MS stock filter for '+type);checks++;
+}
 }
 console.log(JSON.stringify({checks,result:'passed',scope:'including MS stock filters'}));
 
