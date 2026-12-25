@@ -74,6 +74,21 @@ globalThis.fetch=async (input,opts={})=>{
 };
 const {runSync,enqueue,documentAllowed,validNotice}=await import("../src/services/cdekSync.ts");
 try{
+  const hold={number:23451,amoLeadId:crmLead.id,kind:"delivery",stage:"Собран",crmState:"pending",syncStatus:"synced"};
+  await sql`insert into deals(number,amo_lead_id,data,stage) values(${hold.number},${crmLead.id},${JSON.stringify(hold)}::jsonb,'Собран')`;
+  await enqueue([crmLead.id]);
+  for(let n=0;n<2;n++){
+    const [blocked]=await runSync(true,false);
+    assert.equal(blocked.action,"local_work_pending");
+    assert.equal(blocked.retry,true);
+    assert.equal(writes,0);assert.equal(notices,0);
+  }
+  await sql`update deals set data=jsonb_set(data,'{crmState}','"review"'::jsonb) where number=${hold.number}`;
+  assert.equal((await runSync(true,false))[0].action,"local_work_pending");
+  assert.equal(writes,0);assert.equal(notices,0);
+  await sql`update deals set data=jsonb_set(data,'{crmState}','"synced"'::jsonb) where number=${hold.number}`;
+  assert.notEqual((await runSync(false))[0].action,"local_work_pending");
+  await sql`delete from deals where number=${hold.number}`;
   duplicate=true;await runSync(true);assert.equal(writes,0);duplicate=false;
   await runSync(false);assert.equal(writes,0);await runSync(true);assert.equal(writes,1);assert.equal(notices,1);
   assert.equal(await validNotice(crmLead.id,uid),sale);assert.ok(await documentAllowed(crmLead.id,uid));
@@ -96,7 +111,10 @@ try{
     assert.equal((await server.inject(file)).statusCode,401);
     const getFile=(url,token)=>server.inject({url,headers:{authorization:"Bearer "+token}});
     assert.equal((await getFile(file,await loginAsStaff(initial))).statusCode,403);
-    assert.equal((await changePassword(user.id,initial,password)).ok,true);
+    const updated=await changePassword(user.id,initial,password);
+    assert.equal(updated?.user.id,user.id);
+    assert.equal(updated.user.mustChangePassword,false);
+    assert.ok(updated.version);
     const session=await loginAsStaff(password);
     await mkdir(join(directory,"prints"),{recursive:true});
     for(const kind of ["invoice","barcode"]) {

@@ -13,6 +13,7 @@ import json
 import logging
 import re
 import uuid
+from time import sleep as _scan_delay
 from datetime import date, datetime, timedelta, timezone
 from typing import Literal, Optional, Union
 
@@ -540,10 +541,42 @@ def render(lead, r):
     return body
 
 
+def _scan_page(c, path, **params):
+    """Retry a transient CRM page read once. Never replay a delivery or a whole scan."""
+    if path not in {"/api/v4/leads", "/api/v4/leads/pipelines", "/api/v4/leads/custom_fields", "/api/v4/events"}:
+        return c.get(path, **params)
+    try:
+        return c.get(path, **params)
+    except (httpx.NetworkError, httpx.RemoteProtocolError, httpx.HTTPStatusError) as exc:
+        # The worker creates one client per tick. Bound delays across all rules and pages.
+        retries = getattr(c, "_scan_retries", 0)
+        if retries >= 2:
+            raise
+        delay = 0.5
+        if isinstance(exc, httpx.HTTPStatusError):
+            if exc.response.status_code not in {429, 500, 502, 503, 504}:
+                raise
+            delay = 1.0
+            after = exc.response.headers.get("Retry-After")
+            if after is not None:
+                if after.strip() not in {"0", "1", "2"}:
+                    raise
+                delay = max(delay, float(after))
+        c._scan_retries = retries + 1
+        _scan_delay(delay)
+    return c.get(path, **params)
+
+
+def _scan_error(exc):
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    return type(exc).__name__
+
+
 def all_pages(c, path, key, **params):
     result = []
     for page in range(1, 101):
-        d = c.get(path, page=page, limit=250, **params)
+        d = _scan_page(c, path, page=page, limit=250, **params)
         rows = d.get("_embedded", {}).get(key, []); result.extend(rows)
         if not d.get("_links", {}).get("next") and len(rows) < 250: return result
     raise ValueError("Справочник или выборка получены не полностью")
@@ -893,7 +926,7 @@ def recover_stage_events(db, c, stamp):
     end = int(stamp.timestamp())
     events = []
     for page in range(1, 101):
-        data = c.get("/api/v4/events", page=page, limit=100, **{
+        data = _scan_page(c, "/api/v4/events", page=page, limit=100, **{
             "filter[entity]": "lead", "filter[type]": "lead_status_changed",
             "filter[created_at][from]": start, "filter[created_at][to]": end})
         rows = data.get("_embedded", {}).get("events", [])
@@ -1531,14 +1564,14 @@ def tick():
                 last_event_scan=now()
                 try:recover_stage_events(db,c,now())
                 except Exception as exc:
-                    db.rollback();log.error("Managed event recovery failed: %s",type(exc).__name__)
+                    db.rollback();log.error("Managed event recovery failed: %s",_scan_error(exc))
             if last_scan is None or (now()-last_scan).total_seconds()>=30:
                 last_scan=now()
                 try:
                     synchronize(db,c,now())
                     last_successful_calendar_scan=now()
                 except Exception as exc:
-                    db.rollback();log.error("Managed calendar scan failed: %s",type(exc).__name__)
+                    db.rollback();log.error("Managed calendar scan failed: %s",_scan_error(exc))
             for j in list(db.scalars(select(Job).where(Job.state.in_(["ready","blocked"]),Job.due_at<=now()).order_by(Job.due_at).limit(100))):
                 try:send(db,j,c,now())
                 except Exception as exc:db.rollback();log.error("Managed message failed: %s",type(exc).__name__)

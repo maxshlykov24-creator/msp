@@ -907,7 +907,7 @@ export function ProductPicker({
                       <div className="text-[12px] text-mute">
                         {allowedMap
                           ? `из сделки · ещё можно ${fmtQty(remainingQty(p.id) ?? 0)} шт`
-                          : [p.sku, `доступно ${fmtQty(p.stock)}`].filter(Boolean).join(" · ")}
+                          : [p.sku, `по учёту ${fmtQty(p.stock)}`].filter(Boolean).join(" · ")}
                       </div>
                     </div>
                     {!noPrice && <div className="whitespace-nowrap text-gold-soft font-semibold">{money(p.price)}</div>}
@@ -1078,7 +1078,7 @@ export function ProductPicker({
                                     : "text-emerald-300/90"
                               }
                             >
-                              доступно {fmtQty(avail)}
+                              по учёту {fmtQty(avail)}
                             </span>
                           )}
                           {it.isGift && <span>подарок (−100%)</span>}
@@ -1229,7 +1229,7 @@ export function ProductPicker({
         {stockModal?.data && (stockModal.loading || stockModal.data.source === "cache") && <div className="text-xs text-mute">По данным кассы{stockModal.loading ? " · уточняем" : ""}</div>}
         {stockModal?.loading && !stockModal.data && (
           <div className="flex items-center gap-2 text-mute text-sm py-6 justify-center">
-            <Loader2 size={16} className="animate-spin" /> Загрузка из МойСклад…
+            <Loader2 size={16} className="animate-spin" /> Загружаем остатки кассы…
           </div>
         )}
         {stockModal?.error && (
@@ -1272,7 +1272,9 @@ export function ProductPicker({
               </tbody>
             </table>
             <p className="hint-only mt-3 text-[12px] text-mute">
-              Доступно = остаток − резерв. {stockModal.data.preliminary && "До инвентаризации остатки предварительные."} СДЭК касса считает сама: товар в доставке клиенту, это не «В пути» между своими складами.
+              {stockModal.data.preliminary
+                ? "До инвентаризации остатки предварительные. Нулевой или отрицательный остаток не мешает провести операцию."
+                : "Доступно = остаток − резерв."} «СДЭК» означает доставку клиенту, «В пути» — перемещение между складами.
             </p>
           </div>
         )}

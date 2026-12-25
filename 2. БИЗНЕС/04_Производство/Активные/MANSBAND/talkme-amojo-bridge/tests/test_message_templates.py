@@ -1489,3 +1489,49 @@ def test_review_whatsapp_callback_lag(db, transport, monkeypatch, lag, owners, s
     m.reconcile(db,transport)
     assert j.state == (("sent" if status == "sent" else "delivered") if confirmed else "pending")
     assert bool(a.message_id) == confirmed and not transport.posts
+
+
+def test_calendar_transient_get_retries_same_page_only(monkeypatch):
+    waits, pages = [], []
+    monkeypatch.setattr(m, "_scan_delay", waits.append)
+    def get(path, **params):
+        pages.append(params["page"])
+        if pages == [1, 2]:
+            raise httpx.RemoteProtocolError("interrupted")
+        data = {"_embedded": {"leads": [{"id": params["page"]}]}}
+        if params["page"] == 1:
+            data["_links"] = {"next": True}
+        return data
+    assert m.all_pages(SimpleNamespace(get=get), "/api/v4/leads", "leads") == [{"id": 1}, {"id": 2}]
+    assert pages == [1, 2, 2] and waits == [0.5]
+
+
+@pytest.mark.parametrize("status,after,attempts", [
+    (429, "2", 2), (429, "35", 1), (503, None, 2), (401, None, 1), (403, None, 1), (404, None, 1)
+])
+def test_calendar_get_retry_limits(monkeypatch, status, after, attempts):
+    calls, waits = [], []
+    monkeypatch.setattr(m, "_scan_delay", waits.append)
+    def get(path, **params):
+        calls.append(path)
+        httpx.Response(status, request=httpx.Request("GET", "https://test.invalid"),
+                       headers={"Retry-After": after} if after else {}).raise_for_status()
+    with pytest.raises(httpx.HTTPStatusError) as error:
+        m.all_pages(SimpleNamespace(get=get), "/api/v4/leads", "leads")
+    assert len(calls) == attempts and len(waits) == attempts-1
+    assert m._scan_error(error.value) == f"HTTP {status}"
+    if after == "2":
+        assert waits == [2.0]
+
+
+def test_calendar_retry_budget_and_unrelated_reads(monkeypatch):
+    waits, calls = [], []
+    monkeypatch.setattr(m, "_scan_delay", waits.append)
+    def get(path, **params):
+        calls.append(path)
+        raise httpx.ConnectError("unavailable")
+    c = SimpleNamespace(get=get)
+    for path in ("/api/v4/chats/templates", "/api/v4/events", "/api/v4/leads", "/api/v4/leads"):
+        with pytest.raises(httpx.ConnectError):
+            m._scan_page(c, path)
+    assert len(waits) == 2 and len(calls) == 6 and calls.count("/api/v4/chats/templates") == 1

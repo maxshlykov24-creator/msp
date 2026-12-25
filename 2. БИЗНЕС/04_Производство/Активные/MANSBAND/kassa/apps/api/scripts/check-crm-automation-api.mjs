@@ -61,6 +61,14 @@ try {
     const send=()=>app.inject({method:'POST',url,headers,payload:{task_id:777,occurrence}});
     const snapshot=await app.inject({method:'GET',url:`/internal/crm-automation/leads/${lid}`,headers});
     assert.equal(snapshot.statusCode,200);assert.equal(snapshot.json().bindings.length,1);
+    assert.equal(snapshot.json().bindings[0].edit_pending,false);
+    for(const crmState of ['pending','review','synced']){
+      await sql`update deals set data=jsonb_set(data,'{crmState}',to_jsonb(${crmState}::text)) where number=${number}`;
+      const state=await app.inject({method:'GET',url:`/internal/crm-automation/leads/${lid}`,headers});
+      assert.equal(state.json().bindings[0].edit_pending,crmState!=='synced');
+      if(crmState!=='synced')assert.equal((await send()).statusCode,409);
+    }
+    assert.equal((await sql`select * from tasks where deal_number=${number}`).length,0);
     crmTask.is_completed=false;assert.equal((await send()).statusCode,409);
     crmTask.is_completed=true;crmTask.text='manual';assert.equal((await send()).statusCode,409);crmTask.text='Вызвать курьера\n'+marker;
     crmLead._embedded={tags:[{name:'MB_MIGRATION_IN_PROGRESS'}]};assert.equal((await send()).statusCode,409);delete crmLead._embedded;

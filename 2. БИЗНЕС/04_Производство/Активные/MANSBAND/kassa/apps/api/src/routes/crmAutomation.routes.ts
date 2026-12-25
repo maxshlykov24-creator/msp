@@ -7,6 +7,10 @@ import { getEnv } from "../env.js";
 import { sql } from "../db/index.js";
 
 /** Authenticated automation contract. Promise details are requested separately. */
+function awaitingCrm(data?: { amoEditOutbox?: unknown; crmState?: string }) {
+  return !!data?.amoEditOutbox || data?.crmState === "pending" || data?.crmState === "review";
+}
+
 export default async function crmAutomationRoutes(app: FastifyInstance) {
   app.get("/internal/crm-automation/stage-sla", async(req,reply)=>{
     const supplied=String(req.headers["x-automation-key"]??"");
@@ -47,11 +51,11 @@ export default async function crmAutomationRoutes(app: FastifyInstance) {
             (lead.pipeline_id === 11482377 && lead.status_id === 89900829)))
         return reply.code(409).send({ message: "Этап сделки изменился" });
       const rows = await sql`select number, data from deals where amo_lead_id=${leadId}`;
-      if (rows.length !== 1 || rows[0]!.data?.isTest || rows[0]!.data?.amoEditOutbox)
+      if (rows.length !== 1 || rows[0]!.data?.isTest || awaitingCrm(rows[0]!.data))
         return reply.code(409).send({ message: "Связь с кассой требует проверки" });
       const { getByNumber } = await import("../services/deals.js");
       const deal = await getByNumber(Number(rows[0]!.number));
-      if (!deal || deal.amoLeadId !== leadId || deal.kind !== "delivery" || deal.stage !== "Собран")
+      if (!deal || awaitingCrm(deal) || deal.amoLeadId !== leadId || deal.kind !== "delivery" || deal.stage !== "Собран")
         return reply.code(409).send({ message: "Заявка кассы не готова к передаче" });
       const { enqueueCourierHandoff } = await import("../services/taskFlow.js");
       await enqueueCourierHandoff(deal, `amoCRM: задача ${taskId}`);
@@ -79,7 +83,8 @@ export default async function crmAutomationRoutes(app: FastifyInstance) {
                coalesce(data->>'id' like 'amo-%', false) as mirror,
                coalesce(data->'moneyCancellation' <> 'null'::jsonb, false) as cancelled,
                coalesce(data->'isTest' = 'true'::jsonb, false) as "isTest",
-               coalesce(data->'amoEditOutbox' <> 'null'::jsonb, false) as edit_pending
+               (coalesce(data->'amoEditOutbox' <> 'null'::jsonb, false)
+                or coalesce(data->>'crmState','') in ('pending','review')) as edit_pending
         from deals where amo_lead_id = ${leadId} order by number`;
       const tasks = await tx`
         select t.id, t.deal_number, t.kind, t.status, t.assignee_role,

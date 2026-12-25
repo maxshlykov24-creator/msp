@@ -109,8 +109,13 @@ async function rememberRemainder(l:AmoLead,n:string,p:Parcel) {
   const local=await getByAmoLeadId(l.id);
   await save(key,{leadId:l.id,number:n,uuid:p.uuid,rows:p.missing,store:storeOf(l,local?.store),handled:old?.handled??[]});
 }
+async function pendingCheckout(id: number) {
+  const local = await getByAmoLeadId(id);
+  return local?.crmState === "pending" || local?.crmState === "review";
+}
+
 async function processRemainder(key:string,r:Remainder) {
-  if(r.done)return;
+  if(r.done || await pendingCheckout(r.leadId))return;
   const d=await getOrder(r.uuid,true);
   const p=interpret(d,r.number);
   if(p.outcome!=="success" || !p.returns.length)return;
@@ -159,7 +164,7 @@ export async function validNotice(id:number,uuid:string) {
   const c=await configuration(), state=await read<State>(stateKey(id)), l=await getLead(id);
   if(!c?.enabled || !l || !eligible(l) || !state || state.uuid!==uuid || state.issue || l.status_id!==pipelines[l.pipeline_id]?.shipped)return null;
   const n=value(l,field.number), old=value(l,field.oldTrack);
-  if(n!==state.number || (old && old!==n))return null;
+  if(n!==state.number || (old && old!==n) || await pendingCheckout(id))return null;
   const p=interpret(await getOrder(n),n);
   return p.uuid===uuid && p.outcome==="transit" && (p.firstMovement??0)>=c.activatedAt?n:null;
 }
@@ -183,6 +188,8 @@ async function one(id:number, duplicate:Set<string>, c:CdekConfig, apply:boolean
     return {action:"closed"};
   }
   const local=await getByAmoLeadId(id);
+  if(local?.crmState==="pending" || local?.crmState==="review")
+    return {action:"local_work_pending",retry:local.crmState==="pending"};
   if(local?.isTest || local?.moneyCancellation || local?.amoEditOutbox || ["pending","failed"].includes(local?.syncStatus??""))return {action:"local_work_pending"};
   if(state.pending){
     for(const [k,v] of Object.entries(state.pending)) if(equal(+k,value(l,+k),v))state.owned[k]=v;
@@ -212,6 +219,8 @@ async function one(id:number, duplicate:Set<string>, c:CdekConfig, apply:boolean
   const stage=targetStage(l,p,!!state.held || (state.protectedStage===pp.refused && l.status_id!==pp.refused));
   const result={id,outcome:p.outcome,stage:stage??l.status_id,fields:Object.keys(changes).map(Number),partial:p.partial};
   if(!apply)return result;
+  // A checkout could have started while waiting for the carrier.
+  if(await pendingCheckout(id))return {action:"local_work_pending",retry:true};
   // Persist the return obligation and intended CRM values before a possibly ambiguous response.
   if(p.partial) await rememberRemainder(l,n,p);
   state.uuid=p.uuid;state.pending=changes;state.issue=undefined;

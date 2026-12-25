@@ -483,7 +483,7 @@ export function MovementModal({
                           <div className="flex-1 min-w-0">
                             <div className="text-[14px] text-white break-words whitespace-normal leading-snug">{p.name}</div>
                             <div className="text-[12px] text-mute">
-                              {[p.sku, `доступно ${fmtQty(p.stock)}`].filter(Boolean).join(" · ")}
+                              {[p.sku, `по учёту ${fmtQty(p.stock)}`].filter(Boolean).join(" · ")}
                             </div>
                           </div>
                           <div className="text-gold-soft font-semibold shrink-0">{money(p.price)}</div>
@@ -639,7 +639,9 @@ export function MovementModal({
               </tbody>
             </table>
             <p className="hint-only mt-3 text-[12px] text-mute">
-              Доступно = остаток − резерв. {stockFor.preliminary && "До инвентаризации остатки предварительные."} СДЭК касса считает сама: товар в доставке клиенту, это не «В пути» между своими складами.
+              {stockFor.preliminary
+                ? "До инвентаризации остатки предварительные. Нулевой или отрицательный остаток не мешает провести операцию."
+                : "Доступно = остаток − резерв."} «СДЭК» означает доставку клиенту, «В пути» — перемещение между складами.
             </p>
           </div>
         )}

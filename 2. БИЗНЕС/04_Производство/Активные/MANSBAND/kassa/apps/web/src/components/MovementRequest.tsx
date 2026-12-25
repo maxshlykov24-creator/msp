@@ -70,7 +70,7 @@ export function MovementRequest({
         const fromStoreMsId = warehouseId(source);
         const toStoreMsId = warehouseId(target);
         if (!fromStoreMsId || !toStoreMsId) {
-          setError("Не найдены склады МойСклад — обновите справочники");
+          setError("Касса не нашла склад отправления или получения. Проверьте выбранные магазины.");
           return;
         }
         await api.post("/tasks/movement", {
